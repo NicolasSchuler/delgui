@@ -36,7 +36,16 @@ pub const HUNK_LABEL: &str = "␟";
 /// -- and `new` the right one, the candidate being taken from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hunk {
+    /// The lines this difference replaces in the left buffer, the result.
+    ///
+    /// Empty for a pure insertion, and its start is then the index the
+    /// candidate's lines are inserted at: `@@ -5,0 +6,2 @@`, an append after
+    /// git's line 5, is `5..5`.
     pub old: Range<usize>,
+    /// The candidate's lines that replace them, in the right buffer.
+    ///
+    /// Empty for a pure deletion, so taking it removes [`old`](Self::old) and
+    /// puts nothing in its place.
     pub new: Range<usize>,
     /// What git named as the enclosing context on the header line, if anything:
     /// the `fn main() {` in `@@ -2,1 +2,1 @@ fn main() {`. Taken from the diff
@@ -52,9 +61,11 @@ pub fn parse(unified_diff: &[u8]) -> Vec<Hunk> {
         .collect()
 }
 
-/// `@@ -l,s +m,t @@ context` as two ranges. Anything else is `None`, including
-/// every body line: they are prefixed, so a line of content that reads like a
-/// header arrives here as `+@@ …` and does not match.
+/// `@@ -l,s +m,t @@ context` as two ranges.
+///
+/// Anything else is `None`, including every body line: they are prefixed, so
+/// a line of content that reads like a header arrives here as `+@@ …` and does
+/// not match.
 pub fn parse_header(line: &str) -> Option<Hunk> {
     let rest = line.strip_prefix("@@ -")?;
     let (old, rest) = rest.split_once(" +")?;
@@ -91,9 +102,9 @@ fn side(spec: &str) -> Option<Range<usize>> {
 /// reported: a mismatch means we cannot say which rows belong to which hunk, and
 /// a control row placed by guesswork would act on lines it does not sit beside.
 ///
-/// `rows` must be the same slice that gets drawn -- `render::body` trims the
-/// blank row delta prints between files, and indices taken before that trim are
-/// off by one.
+/// `rows` must be the same slice that gets drawn -- [`ansi::body`](crate::ansi::body)
+/// trims the blank row delta prints between files, and indices taken before
+/// that trim are off by one.
 pub fn locate(rows: &[Line], hunks: usize) -> Option<Vec<Range<usize>>> {
     let marks: Vec<usize> = rows
         .iter()

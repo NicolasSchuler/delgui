@@ -20,3 +20,25 @@ anstyle-parse = "1.0"
 [profile.dist]
 inherits = "release"
 lto = "thin"
+
+# The documentation convention (RFC 1574 and the API guidelines' C-DOC items),
+# enforced the way rustc and clippy already know how to: every public item has
+# a doc comment, a `Result` has an `# Errors` section, a possible panic has a
+# `# Panics` section, identifiers in prose are backticked, and every intra-doc
+# link resolves to something the reader can see. CI runs with `-D warnings`,
+# so a missing doc fails the build rather than drifting.
+[workspace.lints.rust]
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+missing_safety_doc = "warn"
+doc_markdown = "warn"
+too_long_first_doc_paragraph = "warn"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "warn"
+private_intra_doc_links = "warn"
+bare_urls = "warn"
+missing_crate_level_docs = "warn"

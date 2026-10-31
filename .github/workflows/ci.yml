@@ -71,6 +71,14 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets
 
+      # The rustdoc lints in Cargo.toml (broken or private intra-doc links,
+      # bare URLs, a missing crate-level doc) only run under rustdoc, which
+      # clippy does not invoke. RUSTFLAGS does not reach rustdoc either.
+      - name: Docs
+        run: cargo doc --locked --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
       # Not `cargo fmt --check`: the tree is hand-formatted in a deliberately
       # compact style with no rustfmt.toml, so it does not and should not pass.
 

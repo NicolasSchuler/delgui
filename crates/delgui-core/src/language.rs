@@ -23,6 +23,16 @@ const MAX_SAMPLE_LINES: usize = 400;
 
 /// Returns an extension token suitable for `--default-language`, or `None` when
 /// the text does not look like code.
+///
+/// # Examples
+///
+/// ```
+/// use delgui_core::language::detect;
+///
+/// let code = "fn main() {\n    let mut x: Vec<u8> = vec![];\n    x.push(1);\n}";
+/// assert_eq!(detect(code), Some("rs"));
+/// assert_eq!(detect("The quick brown fox jumps over the lazy dog."), None);
+/// ```
 pub fn detect(text: &str) -> Option<&'static str> {
     let sample = sample(text);
     let trimmed = sample.trim_start();

@@ -10,13 +10,29 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// delta options as git reported them, from option name to raw value.
+///
+/// Names carry neither the `delta.` prefix nor a feature name (`side-by-side`,
+/// `syntax-theme`). Values stay the trimmed strings git printed, because only
+/// a few are ever interpreted here and those have to follow git's boolean
+/// spellings; a valueless entry, which git treats as true, is stored as
+/// `"true"`.
 pub type Settings = BTreeMap<String, String>;
 
 /// View modes inherited when the corresponding command-line flag is omitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InheritedViewModes {
+    /// Whether delta would draw side by side: `side-by-side` resolves true and
+    /// `color-only` does not, since delta's `color-only` turns side-by-side off.
     pub side_by_side: bool,
+    /// Whether delta would draw line numbers. Turning `side-by-side` on
+    /// anywhere turns this on as well, because delta's side-by-side mode
+    /// always draws them.
     pub line_numbers: bool,
+    /// Whether long lines wrap: true unless `wrap-max-lines` resolves to `0`,
+    /// which is how delta switches wrapping off. An unset value, or one that
+    /// is not a number such as `unlimited`, counts as wrapping; delta's own
+    /// default is two wrapped lines.
     pub wrap: bool,
 }
 
@@ -31,6 +47,12 @@ const BUILTIN_FEATURES: &[&str] = &[
     "side-by-side",
 ];
 
+/// The `[delta]` configuration git reports, split the way delta reads it.
+///
+/// Built by [`discover`]. delta still reads the gitconfig itself whenever it
+/// is inherited; this copy exists so the app can show where the settings came
+/// from, offer the feature presets, and work out whether a toolbar choice
+/// contradicts them.
 #[derive(Debug, Default, Clone)]
 pub struct DeltaConfig {
     /// Plain `[delta]` entries, keyed without the `delta.` prefix.
@@ -45,6 +67,11 @@ pub struct DeltaConfig {
 }
 
 impl DeltaConfig {
+    /// Whether there is nothing for delta to inherit.
+    ///
+    /// True when git reported no `[delta]` settings and no feature sections,
+    /// and neither `delta.features` nor `DELTA_FEATURES` activates anything;
+    /// the settings panel then says delta's own defaults are in force.
     pub fn is_empty(&self) -> bool {
         self.settings.is_empty() && self.features.is_empty() && self.active.is_empty()
     }
@@ -153,6 +180,10 @@ fn parse_bool(value: &str) -> Option<bool> {
 
 /// Ask git what delta would see. `cwd` decides whether a repo-local `[delta]`
 /// section is included, which is why the caller has to choose it explicitly.
+///
+/// If `git` cannot be started the whole result is empty, `DELTA_FEATURES`
+/// included, rather than an error: the app then behaves as if there were no
+/// configuration to inherit.
 pub fn discover(cwd: Option<&Path>) -> DeltaConfig {
     let mut cmd = Command::new("git");
     cmd.args(["config", "--show-origin", "--get-regexp", r"^delta\."]);

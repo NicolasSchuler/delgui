@@ -92,7 +92,7 @@ pub fn baseline_chip(ui: &mut Ui, label: &str, selected: bool) -> egui::Response
     response
 }
 
-/// AccessKit's macOS adapter maps ScrollView to AXUnknown. A named Group keeps
+/// AccessKit's macOS adapter maps `ScrollView` to `AXUnknown`. A named Group keeps
 /// these regions discoverable there without changing their scrolling or focus.
 pub fn scroll_region_role() -> egui::accesskit::Role {
     if cfg!(target_os = "macos") {
@@ -149,7 +149,7 @@ pub fn icon(ui: &mut Ui, glyph: &str, name: &str, tint: Option<Color32>) -> egui
 /// A slider is the one control whose *fill* is the affordance -- a button has
 /// its label and a checkbox its mark, but a track with no contrast is just an
 /// empty box. egui paints the rail with `widgets.inactive.bg_fill`
-/// (egui-0.36.1/src/widgets/slider.rs:775), which [`crate::theme::widget`] sets
+/// (egui-0.36.1/src/widgets/slider.rs:775), which [`crate::theme::visuals`] sets
 /// to `surface_overlay` for every widget; the settings drawer's own ground is
 /// `surface_raised`. Measured, that is `#1E2126` on `#191B1F` in dark -- and in
 /// light both tokens are `#FFFFFF`, so the rail was drawn in exactly its own

@@ -21,6 +21,7 @@ cargo test -p delgui-core --test merge                        # the take arithme
 cargo test -p delgui-core --test fidelity parser_understands   # one test by name substring
 cargo test -p delgui-core watch::tests                         # unit tests inside a module
 cargo clippy --workspace --all-targets
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps        # intra-doc links, crate docs
 DELGUI_BLESS=1 cargo test -p delgui docs::                # regenerate docs/reference.md
 ```
 
@@ -316,6 +317,15 @@ Comments explain *why*, especially where a line encodes a measured finding about
 platform; the existing code is dense with these and matching that density is the house style.
 Commit messages follow the same rule — a short imperative subject, then prose explaining the
 reasoning and what a test now pins down.
+
+Doc comments follow the standard Rust convention (RFC 1574 and the API Guidelines), and the
+workspace `[lints]` table in `Cargo.toml` enforces it: every public item, field and variant has a
+`///` comment whose first line is a standalone summary sentence; a `pub fn` returning `Result`
+has an `# Errors` section, one that can panic has `# Panics`, an `unsafe fn` has `# Safety`;
+identifiers in prose are backticked; intra-doc links resolve and public docs do not link to
+private items. CI runs clippy and `cargo doc` with warnings denied, so an undocumented item fails
+the build. A field doc that restates the field name is worse than none; say what the value means
+and when it arises. `# Examples` are welcome only where the doctest needs no delta binary.
 
 ## Open items
 

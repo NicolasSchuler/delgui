@@ -16,3 +16,6 @@ categories = ["development-tools", "parser-implementations"]
 anstyle-parse.workspace = true
 libc = "0.2"
 notify = "8"
+
+[lints]
+workspace = true

@@ -13,7 +13,7 @@
 //! `performClose:` travels up the responder chain to the key window and asks
 //! it to close, which is exactly the path ⌘W already takes.
 //!
-//! The item keeps its ⌘Q key equivalent, so AppKit still claims the chord and
+//! The item keeps its ⌘Q key equivalent, so `AppKit` still claims the chord and
 //! `Action::Quit` in the keymap is the live path only where there is no such
 //! menu -- Linux and Windows. Both end in the same guarded close.
 

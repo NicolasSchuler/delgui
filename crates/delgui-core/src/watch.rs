@@ -203,8 +203,21 @@ pub struct FileWatcher {
 }
 
 impl FileWatcher {
+    /// Start a watcher with nothing registered yet.
+    ///
     /// `wake` is called from the watcher thread whenever an event arrives, so
     /// an event-driven UI can schedule a repaint instead of polling.
+    ///
+    /// Only events for watched files and backend errors call it, and calls are
+    /// coalesced: once it has fired it is not called again until
+    /// [`Self::poll`] has drained the signal, so a save storm wakes the UI once
+    /// per poll rather than once per event.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's error if the platform watcher cannot be created --
+    /// on Linux, for example, when the per-user inotify instance limit has been
+    /// reached.
     pub fn new(wake: impl Fn() + Send + 'static) -> notify::Result<Self> {
         let (tx, rx) = sync_channel(SIGNAL_CAPACITY);
         let pending = Arc::new(Mutex::new(Pending::default()));
@@ -246,6 +259,26 @@ impl FileWatcher {
         })
     }
 
+    /// Start reporting changes to `path`.
+    ///
+    /// What is registered with the OS is the file's parent directory, plus the
+    /// directories along its chain when it is a symlink, never the file
+    /// itself -- see [`FileWatcher`]. Only the directory has to exist; a file
+    /// created there later is reported like any other change. Watching a path
+    /// already watched only retries whatever part of its registration was
+    /// lost, and a path with no file name is ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's error when a directory cannot be registered, for
+    /// example because it does not exist or the platform's watch limit is
+    /// reached. Registration is all or nothing: directories this call had
+    /// newly registered are unwatched again and the path is not recorded.
+    ///
+    /// For a path that is already watched, an error means a lost directory
+    /// watch still cannot be re-established. The path stays registered, and
+    /// [`Self::is_watching`] keeps answering `false` until a later call
+    /// succeeds.
     pub fn watch(&mut self, path: &Path) -> notify::Result<()> {
         let Some(key) = key_for(path) else {
             return Ok(());
@@ -402,6 +435,15 @@ impl FileWatcher {
         Ok(())
     }
 
+    /// Stop reporting changes to `path`, releasing any directory no other
+    /// watched path still needs.
+    ///
+    /// `path` is matched by canonical parent directory and file name, the way
+    /// it was registered, so any spelling that reaches the same directory entry
+    /// works, and a path that is not watched is ignored. A failure to remove an
+    /// OS watch is queued for [`Self::poll_errors`] rather than returned --
+    /// except when the OS had already dropped it because the directory was
+    /// deleted, which is the state being asked for anyway.
     pub fn unwatch(&mut self, path: &Path) {
         let Some(key) = key_for(path) else {
             return;
@@ -460,6 +502,13 @@ impl FileWatcher {
         lock(&self.pending).errors.drain(..).collect()
     }
 
+    /// Whether `path` is registered and every directory it depends on has a
+    /// live OS watch.
+    ///
+    /// `false` after a directory watch was lost and could not be rebound, or a
+    /// changed symlink target could not register its new directory: the cases
+    /// in which events would silently stop arriving. Calling [`Self::watch`]
+    /// again for such a path is how it is retried.
     pub fn is_watching(&self, path: &Path) -> bool {
         key_for(path)
             .filter(|key| !self.failed_targets.contains(key))
@@ -503,7 +552,7 @@ mod tests {
     static LIVE_WATCH: Mutex<()> = Mutex::new(());
 
     /// Let the watch take effect and discard anything the platform reports
-    /// from just before it did. macOS FSEvents delivers with latency and will
+    /// from just before it did. macOS `FSEvents` delivers with latency and will
     /// happily hand over an event for a write that happened moments earlier.
     fn settle(w: &mut FileWatcher) {
         std::thread::sleep(Duration::from_millis(400));

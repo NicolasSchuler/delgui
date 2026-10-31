@@ -9335,7 +9335,7 @@ mod tests {
         );
     }
 
-    /// Test against actual TextEdit galleys, including physical-pixel rounding.
+    /// Test against actual `TextEdit` galleys, including physical-pixel rounding.
     #[test]
     fn an_editor_viewport_ends_on_a_row_boundary() {
         for size in [10.0, 12.5, 16.0, 24.0] {

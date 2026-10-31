@@ -8,35 +8,90 @@
 
 use anstyle_parse::{DefaultCharAccumulator, Params, Parser, Perform};
 
+/// A colour as delta named it, before any palette has been applied.
+///
+/// Resolving it is the frontend's job, because indices 0-15 are the terminal's
+/// own theme colours: delta uses them for structural elements such as hunk
+/// rules and line numbers, and a GUI has to supply them from its own theme.
+/// Keeping the index rather than guessing an RGB value here is what lets it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Color {
     /// 4-bit and 256-colour palette entries, both normalised to a palette index.
+    ///
+    /// SGR 30-37 and 40-47 become 0-7, the bright 90-97 and 100-107 become
+    /// 8-15, and `38;5;n`/`48;5;n` are `n` as given, so all three forms share
+    /// the xterm 256-colour index space.
     Indexed(u8),
+    /// A 24-bit `38;2;r;g;b` or `48;2;r;g;b` colour, as red, green and blue.
+    ///
+    /// delta emits these only when `COLORTERM=truecolor` is set. A GUI process
+    /// has no `COLORTERM`, and without it delta silently falls back to
+    /// [`Indexed`](Self::Indexed) 256-colour approximations.
     Rgb(u8, u8, u8),
 }
 
+/// The SGR attributes in force when a span's text was printed.
+///
+/// Only what delta actually emits is tracked. `Style::default()` is the state
+/// after `ESC[0m` or a bare `ESC[m`: terminal-default colours, no attributes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Style {
+    /// Foreground as delta emitted it; `None` means the terminal default (SGR
+    /// 39, or a reset), which the frontend maps to its own text colour.
     pub fg: Option<Color>,
+    /// Background as delta emitted it; `None` means none at all (SGR 49, or a
+    /// reset), so whatever the diff is drawn on shows through. An `ESC[K`
+    /// copies this into [`Line::fill_to_eol`].
     pub bg: Option<Color>,
+    /// SGR 1. SGR 22 clears it together with [`dim`](Self::dim), because the
+    /// two share a single "normal intensity" reset.
     pub bold: bool,
+    /// SGR 2, faint text. Cleared by SGR 22 along with [`bold`](Self::bold).
     pub dim: bool,
+    /// SGR 3, cleared by SGR 23.
     pub italic: bool,
+    /// SGR 4, cleared by SGR 24.
     pub underline: bool,
+    /// SGR 7, reverse video: draw with [`fg`](Self::fg) and [`bg`](Self::bg)
+    /// swapped.
+    ///
+    /// The swap is left to the renderer rather than done here, because when
+    /// `bg` is `None` the new foreground has to be whatever the text is drawn
+    /// on, and only the frontend knows that colour.
     pub reverse: bool,
+    /// SGR 9, strikethrough; cleared by SGR 29.
     pub strike: bool,
 }
 
+/// A run of text printed under one [`Style`] and one hyperlink target.
+///
+/// A new span starts at every SGR, `ESC[K` or OSC 8 sequence, even one that
+/// changes nothing, and nothing merges them afterwards: neighbouring spans can
+/// carry identical styles.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Span {
+    /// The printed characters: never empty, and never an escape or a newline.
+    ///
+    /// A tab arrives as a literal `\t`; a carriage return is dropped.
     pub text: String,
+    /// The attributes in force for every character of [`text`](Self::text).
     pub style: Style,
     /// Target of the enclosing OSC 8 hyperlink, if any (`--hyperlinks`).
     pub link: Option<String>,
 }
 
+/// One row of delta's output, as the styled spans between two newlines.
+///
+/// One `Line` is one row on screen: delta has already wrapped long lines to
+/// `--width`, so a renderer that wraps them again breaks the column layout.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Line {
+    /// The row's text in print order.
+    ///
+    /// Empty for a blank row, but empty spans alone do not make one: a changed
+    /// empty line still carries the [`fill_to_eol`](Self::fill_to_eol) that
+    /// paints its background, which is why [`body_range`] and
+    /// [`merge::locate`](crate::merge::locate) test both.
     pub spans: Vec<Span>,
     /// Background to paint from the last span to the right edge, set by `ESC[K`.
     ///
@@ -48,6 +103,12 @@ pub struct Line {
 }
 
 impl Line {
+    /// The row's text with every style dropped: its spans concatenated.
+    ///
+    /// This is the row as it reads when copied out of a terminal --
+    /// `parsing_preserves_visible_text_exactly` pins it to delta's output with
+    /// the escapes stripped -- and [`fill_to_eol`](Self::fill_to_eol)
+    /// contributes nothing to it, being a colour rather than characters.
     pub fn plain_text(&self) -> String {
         self.spans.iter().map(|s| s.text.as_str()).collect()
     }
@@ -78,6 +139,24 @@ pub fn body(lines: &[Line]) -> &[Line] {
 }
 
 /// Parse delta's stdout into styled lines.
+///
+/// Every `\n` ends a [`Line`], and a final row without one is kept if it has
+/// any content. Sequences the parser does not recognise are dropped;
+/// [`parse_reporting_unknown`] is the same parse with the unrecognised SGR,
+/// CSI and ESC sequences listed.
+///
+/// # Examples
+///
+/// ```
+/// use delgui_core::ansi::{Color, parse};
+///
+/// let lines = parse(b"\x1b[32mok\x1b[0m done\n\x1b[48;2;0;40;0m+x\x1b[K\n");
+/// assert_eq!(lines.len(), 2);
+/// assert_eq!(lines[0].plain_text(), "ok done");
+/// assert_eq!(lines[0].spans[0].style.fg, Some(Color::Indexed(2)));
+/// // `ESC[K` carries the background in force out to the right edge.
+/// assert_eq!(lines[1].fill_to_eol, Some(Color::Rgb(0, 40, 0)));
+/// ```
 pub fn parse(bytes: &[u8]) -> Vec<Line> {
     let mut parser = Parser::<DefaultCharAccumulator>::new();
     let mut sink = Sink::default();

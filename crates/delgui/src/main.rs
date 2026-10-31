@@ -1,3 +1,23 @@
+//! delgui, a paste-first GUI frontend for the real delta binary.
+//!
+//! It opens two editable panels by default and up to six; one is the reference,
+//! and each of the others is diffed against it as its own pair. Every render
+//! runs `git diff --no-index` over the pair, pipes that patch through delta,
+//! and parses delta's ANSI output back into styled spans for egui. Because the
+//! real delta draws every line, the user's `[delta]` gitconfig applies. delta
+//! is a hard dependency rather than a fallback: [`main`] looks for it and for
+//! git before opening a window, and exits with the reason if either is missing.
+//! The same binary is git's difftool and, with `--mergetool`, its mergetool;
+//! [`usage`] has the recipe.
+//!
+//! The git and delta subprocesses, the ANSI parser and the hunk arithmetic live
+//! in [`delgui_core`], which has no GUI dependency. This crate is the egui
+//! frontend over it: [`app`] holds all state and the frame loop, [`render`]
+//! places parsed lines by arithmetic and shapes only the rows near the
+//! viewport, [`theme`], [`fonts`] and [`ui`] are how it looks, [`keys`] is the
+//! single keymap, [`settings`] is what survives a restart, and [`hotkey`] and
+//! [`menu`] reach past the window into the platform -- a system-wide paste
+//! shortcut and the macOS Quit item.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
@@ -209,6 +229,12 @@ fn cannot_start<T>(error: DeltaError) -> T {
     std::process::exit(1);
 }
 
+/// The clipboard's contents as text, or `None` if the clipboard cannot be
+/// opened or holds no text.
+///
+/// Every failure folds into `None` because both callers -- `--paste` at launch
+/// and pasting into a fresh panel -- have the same answer to all of them: there
+/// is nothing to paste. The second says so, and points at dropping a file.
 pub fn clipboard_text() -> Option<String> {
     arboard::Clipboard::new().ok()?.get_text().ok()
 }

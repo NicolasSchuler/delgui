@@ -11,12 +11,16 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
-/// Oldest delta we are willing to drive. 0.18 is where the flags this app
-/// depends on (`--file-style=omit`, `--default-language`) are all present and
-/// stable. Releases are infrequent -- 0.18.2 (Sep 2024) to 0.19.0 (Mar 2026) --
-/// so pinning a floor costs little.
+/// Oldest delta we are willing to drive, as `(major, minor)`.
+///
+/// 0.18 is where the flags this app depends on (`--file-style=omit`,
+/// `--default-language`) are all present and stable. Releases are
+/// infrequent -- 0.18.2 (Sep 2024) to 0.19.0 (Mar 2026) -- so pinning a floor
+/// costs little.
 pub const MINIMUM_VERSION: (u32, u32) = (0, 18);
 
+/// The ceilings every child process starts from.
+///
 /// Public so a frontend can state the ceilings it renders under.
 ///
 /// `timeout` is the floor. A child handed input is allowed
@@ -44,41 +48,71 @@ const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// A request to stop a render nobody is waiting for any more.
 ///
 /// Shared between whoever may change their mind and the thread running the
-/// render. The running child is polled every [`PROCESS_POLL_INTERVAL`] anyway,
-/// so a cancelled one is killed as a process group within about that long --
-/// the same way a timeout is -- and the thread returns
-/// [`DeltaError::Cancelled`]. Nothing else is shared: the thread that spawned
-/// the child is the only one that kills or reaps it, so the pid cannot have been
-/// reused by the time the signal is sent.
+/// render. The running child is polled every 10 ms anyway, for its timeout, so
+/// a cancelled one is killed as a process group within about that long -- the
+/// same way a timeout is -- and the thread returns [`DeltaError::Cancelled`].
+/// Nothing else is shared: the thread that spawned the child is the only one
+/// that kills or reaps it, so the pid cannot have been reused by the time the
+/// signal is sent.
 #[derive(Clone, Debug, Default)]
 pub struct Cancel(Arc<AtomicBool>);
 
 impl Cancel {
+    /// Raise the request, for this handle and every clone of it.
+    ///
+    /// There is no lowering it again, so a `Cancel` serves one render. A render
+    /// handed one that is already raised returns [`DeltaError::Cancelled`]
+    /// without spawning anything.
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Release);
     }
 
+    /// Whether [`Cancel::cancel`] has been called on this handle or any clone.
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
 }
 
+/// Every way locating or running delta, or the `git diff` step in front of it,
+/// can fail.
+///
+/// `Display` is written for a person: it names the program, quotes the first
+/// line of its complaint, and for a missing delta says how to install one.
+/// [`DeltaError::Cancelled`] is the one that should not reach a person at all.
 #[derive(Debug)]
 pub enum DeltaError {
     /// `delta` is not on PATH. Per the non-goals, this is fatal and loud: we do
     /// not fall back to rendering diffs ourselves.
+    ///
+    /// Also what [`Delta::discover_at`] reports for a path with nothing there,
+    /// and what a render reports if [`Delta::path`] has since gone.
     NotFound,
+    /// delta answered `--version` with a release older than
+    /// [`MINIMUM_VERSION`].
     TooOld {
+        /// What `delta --version` printed, trimmed -- `delta 0.17.0`, say -- so
+        /// the message can quote the version it found.
         found: String,
     },
+    /// `delta --version` succeeded but printed no `major.minor` number, so
+    /// there is nothing to hold against [`MINIMUM_VERSION`].
     UnreadableVersion {
+        /// What it printed, trimmed, for the message to quote.
         output: String,
     },
     /// delta ran and refused the patch-rendering invocation. The owned Git step
     /// is where exit 1 means "the inputs differ"; delta itself must exit 0 after
     /// consuming that patch.
+    ///
+    /// Also how [`Delta::discover_at`] reports a `delta --version` that exits
+    /// non-zero.
     Refused {
+        /// delta's exit status; `None` when a signal killed it.
         code: Option<i32>,
+        /// The first non-blank line of delta's stderr, colour escapes stripped,
+        /// or a stock sentence if there was none. clap follows its one-line
+        /// error with a usage block naming every flag, which is not something to
+        /// put in front of a user.
         message: String,
     },
     /// `git` is not on PATH. Every render owns its `git diff --no-index` step,
@@ -87,22 +121,45 @@ pub enum DeltaError {
     /// `git diff --no-index` refused. Exit 1 with a produced patch means the
     /// inputs differ; exit 1 without one is still a failure such as a vanished
     /// input.
+    ///
+    /// Also how [`require_git`] reports a `git --version` that exits non-zero.
     GitRefused {
+        /// Git's exit status; `None` when a signal killed it.
         code: Option<i32>,
+        /// The first non-blank line of Git's stderr, trimmed the way
+        /// [`DeltaError::Refused`] trims delta's.
         message: String,
     },
+    /// A child ran past its timeout and was killed along with its process
+    /// group, so any helper it launched went with it.
     TimedOut {
+        /// Which child: `"delta"`, `"git diff"` for the diff step, or `"git"`
+        /// for [`require_git`].
         program: &'static str,
+        /// The timeout it overran, not a measured run time. For a render that
+        /// is [`PROCESS_LIMITS`] scaled by [`ProcessLimits::for_input`] for what
+        /// the child was handed.
         after: Duration,
     },
+    /// A child printed more on one stream than [`ProcessLimits`] allows, and
+    /// was killed along with its process group rather than buffered without
+    /// bound.
     OutputTooLarge {
+        /// Which child, named as in [`DeltaError::TimedOut`].
         program: &'static str,
+        /// `"stdout"` or `"stderr"`.
         stream: &'static str,
+        /// The cap it went over, in bytes: [`ProcessLimits::stdout_bytes`] or
+        /// [`ProcessLimits::stderr_bytes`], which no input size changes.
         limit: usize,
     },
     /// The caller withdrew the request through a [`Cancel`]. Not a failure of
     /// delta or of the inputs, so not something to put in front of a user.
     Cancelled,
+    /// The operating system failed in some other way: spawning a child for a
+    /// reason other than its absence, setting up a `/dev/fd` pipe, feeding a
+    /// child its input, or waiting on it. A helper thread that panics is
+    /// reported here too.
     Io(std::io::Error),
 }
 
@@ -155,19 +212,57 @@ impl std::fmt::Display for DeltaError {
 
 impl std::error::Error for DeltaError {}
 
+/// A located delta binary and the version it reported.
+///
+/// [`Delta::discover`] is how one is meant to be made, because it is what holds
+/// the version against [`MINIMUM_VERSION`]; the fields are public, so tests
+/// build one around a stand-in script and nothing checks it then. It holds no
+/// process -- every call spawns a fresh child -- so it is cheap to clone onto a
+/// render thread.
 #[derive(Clone, Debug)]
 pub struct Delta {
+    /// The program every call spawns, exactly as it was given. From
+    /// [`Delta::discover`] that is the bare name `delta`, so it is looked up on
+    /// `PATH` at each spawn rather than resolved once.
     pub path: PathBuf,
+    /// `(major, minor, patch)` parsed out of `version_string`; a missing or
+    /// unparseable patch number reads as 0.
     pub version: (u32, u32, u32),
+    /// What `delta --version` printed, trimmed -- `delta 0.19.2`, say. The
+    /// frontend shows it as it is.
     pub version_string: String,
 }
 
 impl Delta {
     /// Probe `delta --version` and check it against [`MINIMUM_VERSION`].
+    ///
+    /// `delta` is looked up on this process's `PATH`, at every spawn. A GUI
+    /// launched from Finder inherits launchd's `PATH`, and would not find a
+    /// Homebrew delta.
+    ///
+    /// # Errors
+    ///
+    /// As [`Delta::discover_at`]; [`DeltaError::NotFound`] means `delta` is not
+    /// on `PATH`.
     pub fn discover() -> Result<Self, DeltaError> {
         Self::discover_at(Path::new("delta"))
     }
 
+    /// Probe the delta at `path` and check it against [`MINIMUM_VERSION`].
+    ///
+    /// `path` is kept as given: a bare name is looked up on `PATH` at every
+    /// spawn, as [`Delta::discover`] does with `delta`. Only the major and minor
+    /// versions are compared; the patch number is recorded, not checked.
+    ///
+    /// # Errors
+    ///
+    /// - [`DeltaError::NotFound`] if there is no program at `path`.
+    /// - [`DeltaError::Refused`] if `--version` exits non-zero or is killed.
+    /// - [`DeltaError::UnreadableVersion`] if it prints no `major.minor` number.
+    /// - [`DeltaError::TooOld`] if that number is below [`MINIMUM_VERSION`].
+    /// - [`DeltaError::TimedOut`] or [`DeltaError::OutputTooLarge`] if it
+    ///   overruns [`PROCESS_LIMITS`], and [`DeltaError::Io`] if it cannot be run
+    ///   for any other reason.
     pub fn discover_at(path: &Path) -> Result<Self, DeltaError> {
         let mut cmd = Command::new(path);
         cmd.arg("--version");
@@ -194,6 +289,8 @@ impl Delta {
     }
 
     /// Syntax themes this delta build knows about, as `(name, is_dark)`.
+    ///
+    /// Empty, rather than an error, if delta fails to list them.
     pub fn syntax_themes(&self) -> Vec<(String, bool)> {
         let mut cmd = Command::new(&self.path);
         cmd.arg("--list-syntax-themes");
@@ -214,6 +311,16 @@ impl Delta {
     }
 
     /// Render a comparison, returning delta's raw ANSI stdout.
+    ///
+    /// [`Delta::diff`] and then [`Delta::render_patch`] over its result, with no
+    /// way to cancel. The frontend calls the two `_cancellable` forms itself,
+    /// because it keeps the patch as well as the rendering and abandons a
+    /// render whose panels have changed under it.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`Delta::diff`] or [`Delta::render_patch`] returns. When the
+    /// diff step fails, delta is never run.
     pub fn render(
         &self,
         left: &Input,
@@ -233,12 +340,33 @@ impl Delta {
     /// here and piping the result to [`Delta::render_patch`] leaves exactly one
     /// diff in play instead of two that can disagree: `delta A B` is
     /// byte-identical to `git diff --no-index A B | delta` (research.md §7).
+    ///
+    /// Empty when `git diff` finds no differences, which takes the ignores in
+    /// `opts` into account.
+    ///
+    /// # Errors
+    ///
+    /// - [`DeltaError::GitNotFound`] if `git` is not on `PATH`.
+    /// - [`DeltaError::GitRefused`] if `git diff` exits above 1, is killed, or
+    ///   exits 1 without a patch, which is how it reports a missing input.
+    /// - [`DeltaError::TimedOut`] past [`PROCESS_LIMITS`] scaled by
+    ///   [`ProcessLimits::for_input`] for the two sides' combined size.
+    /// - [`DeltaError::OutputTooLarge`] if the patch outgrows
+    ///   [`ProcessLimits::stdout_bytes`], or Git's stderr
+    ///   [`ProcessLimits::stderr_bytes`].
+    /// - [`DeltaError::Io`] if a `/dev/fd` pipe cannot be set up, a buffer
+    ///   cannot be written into one, or `git` cannot be run for another reason.
     pub fn diff(&self, left: &Input, right: &Input, opts: &Options) -> Result<Vec<u8>, DeltaError> {
         self.diff_cancellable(left, right, opts, &Cancel::default())
     }
 
     /// [`Delta::diff`], stopped early -- child and all -- if `cancel` is
     /// raised while it runs.
+    ///
+    /// # Errors
+    ///
+    /// As [`Delta::diff`], and [`DeltaError::Cancelled`] once `cancel` is
+    /// raised -- at once, with nothing spawned, if it already was.
     pub fn diff_cancellable(
         &self,
         left: &Input,
@@ -273,12 +401,37 @@ impl Delta {
     }
 
     /// Render a diff we already hold, rather than one delta computes for itself.
+    ///
+    /// `patch` is a unified diff, normally what [`Delta::diff`] returned. It
+    /// reaches delta on stdin, so `opts` supplies everything else delta is told.
+    ///
+    /// # Errors
+    ///
+    /// - [`DeltaError::NotFound`] if there is no program at [`Delta::path`].
+    /// - [`DeltaError::Refused`] if delta exits non-zero or is killed -- given
+    ///   a flag in [`Options::extra_args`] it does not know, for one.
+    /// - [`DeltaError::TimedOut`] past [`PROCESS_LIMITS`] scaled by
+    ///   [`ProcessLimits::for_input`] for the size of `patch`.
+    /// - [`DeltaError::OutputTooLarge`] past [`ProcessLimits::stdout_bytes`] or
+    ///   [`ProcessLimits::stderr_bytes`].
+    /// - [`DeltaError::Io`] if delta cannot be run for another reason, or the
+    ///   patch cannot be written to its stdin.
     pub fn render_patch(&self, patch: &[u8], opts: &Options) -> Result<Vec<u8>, DeltaError> {
         self.render_patch_cancellable(patch, opts, &Cancel::default())
     }
 
     /// [`Delta::render_patch`], stopped early -- child and all -- if `cancel`
     /// is raised while it runs.
+    ///
+    /// # Errors
+    ///
+    /// As [`Delta::render_patch`], and [`DeltaError::Cancelled`] once `cancel`
+    /// is raised -- at once, with nothing spawned, if it already was.
+    ///
+    /// # Panics
+    ///
+    /// Only if the operating system refuses to start a thread, as
+    /// [`std::thread::spawn`] does: the patch is fed to delta's stdin from one.
     pub fn render_patch_cancellable(
         &self,
         patch: &[u8],
@@ -330,6 +483,13 @@ impl Delta {
 /// fatal as a missing delta. Asking once at startup is the difference between a
 /// message that names the problem and a diff area that fails identically on
 /// every keystroke.
+///
+/// # Errors
+///
+/// [`DeltaError::GitNotFound`] if `git` is not on `PATH`, and
+/// [`DeltaError::GitRefused`] if `git --version` exits non-zero or is killed.
+/// [`DeltaError::TimedOut`], [`DeltaError::OutputTooLarge`] and
+/// [`DeltaError::Io`] arise as they do for any child.
 pub fn require_git() -> Result<(), DeltaError> {
     let mut cmd = Command::new("git");
     cmd.arg("--version");
@@ -381,18 +541,43 @@ fn over_two_inputs(
     capture_child(child, pumps, pipes.readers, program, limits, cancel)
 }
 
+/// Ceilings on one child process: how long it may run and how much it may
+/// print.
+///
+/// A child that goes past any of them is killed along with its process group,
+/// and the call returns [`DeltaError::TimedOut`] or
+/// [`DeltaError::OutputTooLarge`]. [`PROCESS_LIMITS`] holds the values every
+/// child starts from.
 #[derive(Clone, Copy)]
 pub struct ProcessLimits {
+    /// How long the child may run. In [`PROCESS_LIMITS`] this is the floor
+    /// that [`ProcessLimits::for_input`] adds to for each megabyte of input.
     pub timeout: Duration,
+    /// How many bytes of the child's stdout are read before it is killed,
+    /// rather than buffered without bound.
     pub stdout_bytes: usize,
+    /// The same cap on stderr, set far lower: only its first non-blank line is
+    /// ever used, as the message of a refusal.
     pub stderr_bytes: usize,
 }
 
 impl ProcessLimits {
-    /// These limits for a child handed `bytes` of input: the timeout grows by
-    /// [`TIMEOUT_PER_MEGABYTE`] for each (decimal) megabyte, pro rata, and
-    /// nothing else changes. The one place the allowance is computed, so that
-    /// what a frontend documents and what a render is given cannot drift apart.
+    /// These limits for a child handed `bytes` of input.
+    ///
+    /// The timeout grows by [`TIMEOUT_PER_MEGABYTE`] for each (decimal)
+    /// megabyte, pro rata, and nothing else changes. The one place the
+    /// allowance is computed, so that what a frontend documents and what a
+    /// render is given cannot drift apart.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use delgui_core::delta::{PROCESS_LIMITS, TIMEOUT_PER_MEGABYTE};
+    ///
+    /// let limits = PROCESS_LIMITS.for_input(2_000_000);
+    /// assert_eq!(limits.timeout, PROCESS_LIMITS.timeout + 2 * TIMEOUT_PER_MEGABYTE);
+    /// assert_eq!(limits.stdout_bytes, PROCESS_LIMITS.stdout_bytes);
+    /// ```
     pub fn for_input(self, bytes: u64) -> Self {
         Self {
             timeout: self.timeout + TIMEOUT_PER_MEGABYTE.mul_f64(bytes as f64 / 1e6),
@@ -748,11 +933,15 @@ impl Input {
 /// on dark chrome is otherwise easy to produce by accident.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Appearance {
+    /// `--dark`: the `#002800`/`#3f0001` backgrounds, and what delta falls back
+    /// to when there is no terminal to ask.
     Dark,
+    /// `--light`: the `#d0ffd0`/`#ffe0e0` backgrounds.
     Light,
 }
 
 impl Appearance {
+    /// Whether this is [`Appearance::Dark`].
     pub fn is_dark(self) -> bool {
         self == Self::Dark
     }
@@ -833,13 +1022,30 @@ impl Granularity {
     }
 }
 
+/// Everything that decides what a render looks like, for both halves of the
+/// pipeline.
+///
+/// [`Options::git_diff_args`] carries what shapes the diff -- the ignores,
+/// `context` and `pin_hunk_structure` -- and [`Options::to_args`] what delta
+/// draws with. [`Options::fingerprint`] is both, which is why the render cache
+/// is keyed off it and not off either half.
 #[derive(Clone, Debug)]
 pub struct Options {
     /// Terminal columns. delta's whole layout keys off this, so the GUI must
     /// translate its pixel width into a column count and re-render on resize.
     pub width: u16,
+    /// `--side-by-side`: removed lines on the left, added on the right. delta
+    /// forces line numbers on in this layout; see `line_numbers`.
     pub side_by_side: bool,
+    /// `--line-numbers`. Off in the unified view is simply the flag left out.
+    /// Side by side, delta switches numbers on for itself and has no flag to
+    /// refuse, so [`Options::to_args`] empties both line-number column formats
+    /// instead, which takes the column separators with them.
     pub line_numbers: bool,
+    /// Whether delta may wrap a line that does not fit the width. Off is
+    /// `--wrap-max-lines=0`; on emits nothing, so delta's default or an
+    /// inherited `wrap-max-lines` applies -- the frontend overrides an
+    /// inherited zero through `extra_args`.
     pub wrap: bool,
     /// delta's `@@ …` replacement: a boxed line number above each hunk. Useful
     /// on a long diff and pure noise on a two-buffer comparison of ten lines,
@@ -880,6 +1086,8 @@ pub struct Options {
     /// above this is presentation only -- it reaches delta, never the diff -- so
     /// merge mode leaves it exactly as the user set it.
     pub granularity: Granularity,
+    /// `--ignore-blank-lines`: a change whose lines are all blank is not a
+    /// difference.
     pub ignore_blank_lines: bool,
     /// `--ignore-cr-at-eol`. The cheap half of the CRLF problem: a file saved on
     /// Windows against one saved anywhere else differs on every single line.
@@ -896,6 +1104,8 @@ pub struct Options {
     /// Wide enough to mean "the whole file": `u8` would cap the offer at 255
     /// lines of context, which is not the same offer.
     pub context: u32,
+    /// `--syntax-theme`, by a name [`Delta::syntax_themes`] lists. `None`
+    /// passes nothing, which leaves delta's default or an inherited one.
     pub syntax_theme: Option<String>,
     /// Colour scheme to pin delta to. `None` leaves the choice to delta and to
     /// gitconfig, which is what the tests want; the GUI always states it so the
@@ -915,6 +1125,10 @@ pub struct Options {
     /// Directory delta runs in. This is load-bearing: a repo-local `[delta]`
     /// section is picked up from here when `inherit_gitconfig` is set.
     pub working_dir: Option<PathBuf>,
+    /// Appended to delta's argv verbatim, after everything the fields above
+    /// produce. It is for flags they do not cover: repeating a flag
+    /// [`Options::to_args`] already emits is not an override, and delta exits 2
+    /// on a repeated `--hunk-header-style`, for instance.
     pub extra_args: Vec<String>,
 }
 
@@ -1012,6 +1226,12 @@ impl Options {
         (!what.is_empty()).then(|| format!("ignoring {}", what.join(", ")))
     }
 
+    /// delta's argv for this render; the patch itself arrives on stdin.
+    ///
+    /// Only what delta draws with: settings that shape the diff are in
+    /// [`Options::git_diff_args`], so this alone is not a cache key -- use
+    /// [`Options::fingerprint`]. Public so a frontend can show the command it
+    /// actually runs.
     pub fn to_args(&self) -> Vec<String> {
         let mut a = vec![
             "--paging=never".into(),
