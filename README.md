@@ -72,7 +72,7 @@ delgui a.rs b.rs            # compare two files
 delgui --paste file.rs      # clipboard into panel A, file into panel B
 delgui --watch a.rs b.rs    # re-compare whenever either file is saved
 delgui --combine a.rs b.rs  # start a result you can take differences into
-delgui --hotkey             # also register a system-wide paste hotkey
+delgui --hotkey             # enable clipboard capture from other apps (macOS or Linux X11)
 delgui --help               # every flag, and the git recipe
 ```
 
@@ -87,11 +87,13 @@ Two panels to start; <kbd>⌘N</kbd> adds more, up to six. delta compares two th
 one panel is the **baseline** — click a panel's letter to choose it — and every other panel is
 diffed against it, one tab per pair. The strip under the panels names the pair on screen, and
 **Swap** (<kbd>⌘⇧R</kbd>) reads the same pair the other way round: what was removed is now added.
+Opening or dropping a file into a candidate panel selects its comparison.
 
 A panel is a buffer that may be backed by a file. Type into it and it is marked *edited*, and
 your buffer is what gets compared; its ⋯ menu can reload the file or discard your edits.
-**Follow changes on disk**, in the same menu, re-compares whenever the file is saved, and leaves
-an edited panel alone rather than overwrite your typing.
+**Follow changes on disk**, in the same menu, re-compares whenever the file is saved.
+The panel header says **following** while active, **follow paused** when you edit the buffer,
+and **reload failed** if the file could not be read.
 
 Each panel shows the syntax delta will use as a small chip: the file's extension, what pasted
 content looks like, or `prose`, which is left unhighlighted. Click the chip to choose another.
@@ -108,7 +110,7 @@ content looks like, or `prose`, which is left unhighlighted. Click the chip to c
    between them. Switch candidate with the tabs, and type into the result for anything no panel
    supplies. <kbd>⌘Z</kbd> undoes a take when no text field has focus.
 5. **Save** with <kbd>⌘S</kbd> (the first save asks where), **Save as…** with <kbd>⌘⇧S</kbd>, or
-   **Copy** it.
+   **Copy** it. If the file-backed inputs share a folder, the first Save dialog opens there.
 
 ![delgui building a result: each difference carries a Use B's version button, and the result panel sits along the bottom](docs/images/merge.png)
 
@@ -128,7 +130,9 @@ git config --global mergetool.delgui.trustExitCode true
 ```
 
 **As a diff tool**, `git difftool` opens one window per changed file, old version against new,
-and moves on to the next file when you close it. `difftool.prompt false` above stops git asking
+and moves on to the next file when you close it. Each filename is marked **Before** or **After**.
+For an addition or deletion, the missing side reads **Absent before** or **Absent after**
+beside the filename. `difftool.prompt false` above stops git asking
 before each file; `git difftool -y` does the same for one run.
 
 **As a merge tool**, `git mergetool` opens one window per conflicted file:
@@ -140,17 +144,23 @@ before each file; `git difftool -y` does the same for one run.
    sides changed the same lines, take one and edit the result by hand.
 4. <kbd>⌘S</kbd> writes the merge to git's file. Saving a result you have not changed asks first.
    **Export copy…** writes somewhere else and does not resolve the conflict.
-5. Close the window. With `trustExitCode`, delgui exits 0 if git's file holds your merge, and git
+5. When the banner says the result is saved, close the window to return to Git.
+   With `trustExitCode`, delgui exits 0 if git's file holds your merge, and git
    stages it; if you closed without saving, or edited again after saving, it exits 1 and git
    leaves the file conflicted. The [reference](docs/reference.md#as-gits-diff-and-merge-tool)
    has the details.
 
 ## Reading the diff
 
+- **Wrap** shows up to eight continuation rows per side-by-side line. Longer lines end
+  with a truncation marker. Turn wrapping off to truncate at the column edge.
 - **Differences**: <kbd>⌘⌥↓</kbd> / <kbd>⌘⌥↑</kbd> or the Previous/Next buttons walk them, with an
   *n of m* counter, in every comparison.
 - **Find**: <kbd>⌘F</kbd> searches the rendered diff for literal, case-sensitive text;
-  <kbd>⌘G</kbd> / <kbd>⌘⇧G</kbd> walk the matches.
+  <kbd>⌘G</kbd> / <kbd>⌘⇧G</kbd> walk the matches. The count names the displayed context.
+  After a miss, **Search whole file** expands a limited-context comparison and keeps the query.
+- **Copy diff** copies the displayed pair as a unified diff with panel names. Removed lines
+  start with `-` and added lines start with `+` in either layout.
 - **Highlight**, in Settings → delta: how much of a changed line is picked out — single
   characters (the default, so a `<` that became `<=` is not missed), whole words (delta's own
   default), or nothing within the line.
@@ -164,6 +174,7 @@ before each file; `git difftool -y` does the same for one run.
 | | |
 | --- | --- |
 | <kbd>⌘Enter</kbd> | Compare: re-read files from disk and render now |
+| <kbd>⌘⇧V</kbd> | paste into the first empty panel, or add one if space allows |
 | <kbd>⌘⇧R</kbd> | swap the two sides |
 | <kbd>⌘⌥↓</kbd> · <kbd>⌘⌥↑</kbd> | next · previous difference |
 | <kbd>⌘F</kbd> · <kbd>⌘G</kbd> · <kbd>⌘⇧G</kbd> | find · next match · previous match |
@@ -181,8 +192,13 @@ list, for both platforms, is in [`docs/reference.md`](docs/reference.md#keyboard
 | click a panel's letter (A, B, …) | make that panel the baseline |
 | ⋯ on a panel | open, reload, follow on disk, clear, remove |
 
-`--hotkey` registers <kbd>⌘⇧D</kbd> (<kbd>Super</kbd><kbd>⇧</kbd><kbd>D</kbd> on Linux)
-system-wide, while delgui runs: it brings the window forward and pastes into a fresh panel.
+Start delgui with `--hotkey` to capture the clipboard while another app has focus. While delgui
+is running, press <kbd>⌘⇧D</kbd> on macOS or <kbd>Super+Shift+D</kbd> in a Linux X11 session
+to bring delgui forward and paste into a fresh panel.
+
+If the global shortcut is unavailable, including on Wayland, use <kbd>⌘⇧V</kbd> on macOS or
+<kbd>Ctrl+Shift+V</kbd> on Linux with delgui focused. delgui shows a message if it cannot
+register the global shortcut.
 
 ## Configuration
 

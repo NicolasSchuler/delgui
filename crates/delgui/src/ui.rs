@@ -276,6 +276,7 @@ pub fn choice<T: PartialEq + Copy>(
 
 #[derive(Clone, Copy)]
 pub enum Tone {
+    Info,
     Error,
     /// Something the user asked for did not happen. Never fatal, always
     /// dismissible, and never in place of the diff.
@@ -286,6 +287,7 @@ pub enum Tone {
 /// could not start is no reason to hide a perfectly good diff.
 pub fn banner(ui: &mut Ui, t: &Tokens, tone: Tone, text: &str) -> bool {
     let (fill, edge, fg) = match tone {
+        Tone::Info => (t.surface_raised, t.border_strong, t.text_primary),
         Tone::Error => (t.danger_quiet, t.danger, t.danger),
         Tone::Warning => (t.surface_raised, t.warning, t.warning),
     };
@@ -328,12 +330,12 @@ pub fn banner(ui: &mut Ui, t: &Tokens, tone: Tone, text: &str) -> bool {
     response.ctx.accesskit_node_builder(response.id, |node| {
         node.set_role(match tone {
             Tone::Error => egui::accesskit::Role::Alert,
-            Tone::Warning => egui::accesskit::Role::Status,
+            Tone::Info | Tone::Warning => egui::accesskit::Role::Status,
         });
         node.set_label(text);
         node.set_live(match tone {
             Tone::Error => egui::accesskit::Live::Assertive,
-            Tone::Warning => egui::accesskit::Live::Polite,
+            Tone::Info | Tone::Warning => egui::accesskit::Live::Polite,
         });
     });
     dismissed

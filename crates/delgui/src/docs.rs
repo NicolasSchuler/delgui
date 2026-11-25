@@ -22,7 +22,7 @@ use std::fmt::Write as _;
 
 use delgui_core::delta::{
     Appearance, DeltaError, Granularity, MINIMUM_VERSION, Options, PROCESS_LIMITS,
-    TIMEOUT_PER_MEGABYTE, Whitespace,
+    TIMEOUT_PER_MEGABYTE, WRAP_MAX_LINES, Whitespace,
 };
 
 use crate::app;
@@ -38,7 +38,7 @@ fn describe_flag(flag: &str) -> Option<(&'static str, &'static str)> {
     Some(match flag {
         "--paste" => (
             "",
-            "Load the clipboard into the first panel at startup. Nothing happens if the clipboard holds no text.",
+            "Load the clipboard into the first panel at startup. If the clipboard holds no text, nothing is loaded and the window says so.",
         ),
         "--combine" => (
             "",
@@ -46,11 +46,11 @@ fn describe_flag(flag: &str) -> Option<(&'static str, &'static str)> {
         ),
         "--watch" => (
             "",
-            "Follow every file given on the command line, re-reading and re-diffing when it changes on disk.",
+            "Follow every file given on the command line. The panel header shows when following is active, paused by local edits, or a reload failed.",
         ),
         "--hotkey" => (
             "",
-            "Register a system-wide hotkey that focuses the window and pastes into a fresh panel. It works only while delgui is running. Failure to register is reported and the app continues without it.",
+            "Enable clipboard capture from other apps while delgui runs on macOS or Linux X11. If registration fails, delgui shows a message in the window. See [Keyboard](#keyboard) for the shortcuts.",
         ),
         "--mergetool" => (
             "BASE LOCAL REMOTE MERGED",
@@ -71,7 +71,7 @@ fn describe_flag(flag: &str) -> Option<(&'static str, &'static str)> {
 /// compiles.
 fn describe_action(action: Action) -> &'static str {
     match action {
-        Action::OpenFile => "File picker for the input panel whose diff is on screen. If the result is selected, choose an input panel first; opening a file never replaces the result.",
+        Action::OpenFile => "Open a file in the selected input panel. Loading a candidate selects its comparison. If the result is selected, choose an input panel first.",
         Action::CloseWindow => "Close the window. Unsaved panel or result text is confirmed first.",
         Action::Quit => {
             "Quit, confirming unsaved panel or result text first — the same guarded path as closing the window. On macOS the application menu's Quit item claims this chord; delgui repoints that item from `terminate:`, which tears the process down without asking any window to close, at the window itself, so that both routes reach the confirmation."
@@ -80,19 +80,19 @@ fn describe_action(action: Action) -> &'static str {
             "Re-read any file-backed panels from disk and render now. This is also how a pair too large to render automatically gets rendered."
         }
         Action::Find => {
-            "Open the find bar over the rendered diff. A literal, case-sensitive substring scan; Esc closes it."
+            "Search the rendered rows for literal, case-sensitive text. Pressed again while the bar is open, it selects the query so typing replaces it. The count shows the current context. After a miss outside merge mode, Search whole file switches the Show setting to Whole file and repeats the query when the displayed context is limited. Esc closes Find."
         }
         Action::NextMatch => "Move to the next find match, wrapping at the end.",
         Action::PreviousMatch => "Move to the previous find match, wrapping at the start.",
         Action::NextChange => {
-            "Scroll to the next difference. Works in every comparison, not only while building a result."
+            "Scroll to the next difference. Works in every comparison, not only while building a result. A difference is a block as Git reports it; when context joins several changes into one block, the counter also says how many changes the blocks hold, and in Whole file view there is a single block."
         }
         Action::PreviousChange => "Scroll to the previous difference.",
         Action::AddPanel => "Add an empty panel, up to the panel limit.",
         Action::RemovePanel => {
             "Remove the panel whose diff is on screen, confirming if it holds unsaved text."
         }
-        Action::PasteIntoNewPanel => "Add a panel and paste the clipboard into it.",
+        Action::PasteIntoNewPanel => "Paste into the first empty panel, adding one if all are occupied and space allows. Pasting a candidate selects its comparison.",
         Action::ShowDiff(_) => {
             "Show that panel's diff against the baseline. One chord per panel, matching the panel limit."
         }
@@ -108,10 +108,10 @@ fn describe_action(action: Action) -> &'static str {
         Action::ToggleSettings => "Open or close the settings drawer.",
         Action::ToggleHelp => "Open or close the keyboard overlay.",
         Action::SaveResult => {
-            "Write the result to its file. With `--mergetool` this writes MERGED and answers Git. Saving an unchanged starting result first asks for confirmation."
+            "Write the result to its file. The first Save dialog starts in the shared folder of the file-backed inputs, when there is one. With `--mergetool` this writes MERGED and answers Git. Saving an unchanged starting result first asks for confirmation."
         }
         Action::SaveResultAs => {
-            "Write the result to a file chosen in a dialog. In mergetool mode, choosing a destination other than Git's MERGED target exports a copy without retargeting later saves or marking the conflict resolved; explicitly choosing MERGED writes and resolves it."
+            "Write the result to a file chosen in a dialog, which starts from the result's current file once it has one. In mergetool mode the dialog starts beside Git's MERGED target with a copy name such as `notes.copy.txt`; choosing a destination other than MERGED exports a copy without retargeting later saves or marking the conflict resolved, and explicitly choosing MERGED writes and resolves it."
         }
         Action::TakeCurrentDifference => {
             "While building a result, take the currently selected difference from the shown candidate into the result."
@@ -328,7 +328,8 @@ pub fn reference() -> String {
          key, no environment override and no bundled copy — and `delta --version` is parsed at \
          startup. Git is required because delgui runs its own `git diff --no-index` step \
          before every render rather than letting delta shell out to one.\n\n\
-         If either is missing, delgui prints to stderr, shows a dialog, and exits 1.\n\n"
+         If either is missing, delgui prints to stderr and exits 1. It also shows a dialog \
+         when stderr is not a terminal, which is how a double-clicked app gets to say why.\n\n"
     );
     d.push_str("| condition | what happens |\n| --- | --- |\n");
     // One of each variant, so the exhaustive match above is actually reached.
@@ -389,7 +390,9 @@ pub fn reference() -> String {
          stderr and the exit status is 2 — rather than being ignored, because a silently \
          dropped `--wach` starts an app that never watches.\n\n\
          Remaining arguments are file paths. They fill panels from the first empty one, adding \
-         panels as needed up to the limit of {}. A file larger than {} is refused.\n\n",
+         panels as needed up to the limit of {}; files beyond it are not loaded and the window \
+         names them. A file larger than {} is refused, and so is a folder: delgui compares one \
+         pair of files at a time, so under Git use `git difftool` without `--dir-diff`.\n\n",
         app::MAX_PANELS,
         bytes(app::MAX_PANEL_BYTES)
     );
@@ -397,7 +400,8 @@ pub fn reference() -> String {
     d.push_str("### As Git's diff and merge tool\n\n```sh\n");
     d.push_str("git config --global diff.tool delgui\ngit config --global difftool.delgui.cmd 'delgui \"$LOCAL\" \"$REMOTE\"'\ngit config --global merge.tool delgui\ngit config --global mergetool.delgui.cmd \\\n    'delgui --mergetool \"$BASE\" \"$LOCAL\" \"$REMOTE\" \"$MERGED\"'\ngit config --global mergetool.delgui.trustExitCode true\n```\n\n");
     d.push_str(
-        "`--mergetool` takes exactly four paths and binds them **by position**, because an empty \
+        "Git difftool labels each filename **Before** or **After**. When Git reports an added or deleted file, the missing version is labelled **Absent before** or **Absent after** beside the filename.\n\n\
+         `--mergetool` takes exactly four paths and binds them **by position**, because an empty \
          ancestor is an ordinary both-sides-added conflict and must not be filled in by \
          \"the first empty panel\". BASE, LOCAL and REMOTE become panels; MERGED is the write \
          target and never a panel.\n\n\
@@ -410,8 +414,8 @@ pub fn reference() -> String {
          | status | meaning |\n| --- | --- |\n\
          | 0 | MERGED holds the merge. Git stages the file. |\n\
          | 1 | It does not. Git leaves the conflict. |\n\n\
-         Whether MERGED currently holds the result is recomputed every frame, because a save \
-         followed by more typing no longer does.\n\n",
+         When MERGED holds the saved result, the status says to close the window to return to Git. \
+         Editing the result or changing the saved file on disk updates that status.\n\n",
     );
 
     // ---- Settings ---------------------------------------------------------
@@ -607,7 +611,7 @@ pub fn reference() -> String {
          refined at all, `--word-diff-regex` what a token is. Each choice states only the one \
          that defines it, so a `max-line-distance` set in your own gitconfig keeps working.\n\n",
     );
-    d.push_str("Turning off gitconfig inheritance is the only way to get output that does not depend on your gitconfig or working directory: delta ignores `GIT_CONFIG_GLOBAL`. The toolbar preserves inheritance unless switching off a mode requires negating an inherited setting that delta cannot override: side-by-side, or line numbers in unified view. It announces that exception. Numbers off in side-by-side and Wrap off have explicit overrides; Wrap on overrides a configured zero wrapping limit while retaining positive limits.\n\n");
+    d.push_str("Turning off gitconfig inheritance is the only way to get output that does not depend on your gitconfig or working directory: delta ignores `GIT_CONFIG_GLOBAL`. The toolbar preserves inheritance unless switching off a mode requires negating an inherited setting that delta cannot override: side-by-side, or line numbers in unified view. It announces that exception. Numbers off in side-by-side has an explicit override. Wrap sets its own wrapping limit in both positions.\n\n");
 
     // ---- Toolbar ----------------------------------------------------------
     d.push_str("## Toolbar\n\n| control | default | maps to |\n| --- | --- | --- |\n");
@@ -623,7 +627,7 @@ pub fn reference() -> String {
     );
     let _ = writeln!(
         d,
-        "| Wrap | {} | off is `--wrap-max-lines=0` |",
+        "| Wrap | {} | Side-by-side view shows up to {WRAP_MAX_LINES} continuations per line and marks longer lines as truncated. Off truncates at the column edge. Unified view scrolls horizontally. |",
         onoff(wrap)
     );
     let _ = writeln!(
@@ -648,7 +652,7 @@ pub fn reference() -> String {
     d.push_str(
         "### Per-panel\n\n\
          | control | where | notes |\n| --- | --- | --- |\n\
-         | Syntax | the chip under each panel | The file's extension, a sniff of the content, or `prose`. Click to override; becomes `--default-language=NAME`. Note this is a *fallback* — it cannot override a real file extension, and delta infers syntax from the right-hand path only. |\n\
+         | Syntax | the chip under each panel | The file's extension, a sniff of the content, or `prose`. Click to enter a file extension such as `rs`; becomes `--default-language=rs`. delta uses it as a fallback when it cannot infer syntax from the right-hand path. |\n\
          | Follow changes on disk | the panel's ⋯ menu | File-backed panels only, and what `--watch` presets. Not remembered across restarts. |\n\n\
          Language detection is deliberately biased towards answering \"don't know\": prose is a \
          normal thing to paste, delta renders it fine unhighlighted, and prose sprayed with \
@@ -695,6 +699,7 @@ pub fn reference() -> String {
     // groups), and a settings path would advertise a platform it does not support.
     d.push_str("| Linux | `~/.local/share/delgui/app.ron` |\n\n");
     d.push_str("RON, written on exit and on a 30-second timer. Unknown and missing fields are tolerated, so an older file keeps working.\n\n");
+    d.push_str("An unreadable profile is backed up as `app.unreadable.ron` (or a numbered copy if that name is taken) before delgui replaces it. The window reports the damage and uses defaults. Text sizes outside the supported range are corrected with a notice, and missing fonts are replaced with fallbacks. Each save locks, rereads and atomically replaces the profile, preserving preferences this window left alone. eframe stores window state separately in `window.ron`.\n\n");
     d.push_str("Saved:\n\n");
     for field in [
         "theme",
@@ -770,12 +775,15 @@ pub fn reference() -> String {
         let _ = writeln!(d, "| {} | {} |", row.label, row.describe);
     }
     d.push_str("| `Combine…` | build a result you can take differences into |\n");
-    d.push_str("\nEsc closes the help overlay and the find bar. Every binding carries a modifier, so none can fire while you are typing into a panel — which is also why F7, what the IDEs bind to \"next difference\", is not available. No binding steals a standard text-editing chord; the two that look like exceptions, undo and redo, are ignored while a text field has focus, where they remain that field's own undo.\n\n");
-    let _ = write!(
-        d,
-        "With `--hotkey`, `⌘⇧D` (`Super+Shift+D` off macOS) is registered system-wide and pastes \
-         the clipboard into a fresh panel. It works only while delgui is already running: an \
-         application cannot arrange to be *launched* by a hotkey.\n\n"
+    d.push_str("| `Copy diff` | copy the current comparison as a unified diff, including panel names, removed lines (`-`) and added lines (`+`), with the selected context and ignores |\n");
+    d.push_str("\nEsc closes the help overlay and the find bar. Every app shortcut carries a modifier. Plain paste, undo and redo act on the focused text field. The fresh-panel paste shortcut works even when text is selected in an editor.\n\n");
+    d.push_str(
+        "Start delgui with `--hotkey` to capture the clipboard while another app has focus. While \
+         delgui is running, press `⌘⇧D` on macOS or `Super+Shift+D` in a Linux X11 session to bring \
+         delgui forward and paste into a fresh panel.\n\n\
+         If the global shortcut is unavailable, including on Wayland, use `⌘⇧V` on macOS or \
+         `Ctrl+Shift+V` on Linux with delgui focused. delgui shows a message if it cannot register \
+         the global shortcut.\n\n",
     );
 
     // ---- Environment -------------------------------------------------------
@@ -825,6 +833,11 @@ pub fn reference() -> String {
     );
     let _ = writeln!(
         d,
+        "| Followed-folder check | {} s | Removing or renaming a folder above a followed file's own is not reported by the filesystem watcher, so while a file is followed its folder is checked for still existing. |",
+        app::WATCH_LIVENESS.as_secs()
+    );
+    let _ = writeln!(
+        d,
         "| Undo history | {} takes or {} | Snapshots of a buffer that may be megabytes, so it is bounded twice. |",
         app::UNDO_DEPTH,
         bytes(app::UNDO_BYTES)
@@ -851,7 +864,7 @@ pub fn reference() -> String {
         bytes(PROCESS_LIMITS.stderr_bytes)
     );
     d.push('\n');
-    d.push_str("Rendering is single-flight: one render runs at a time, and one whose inputs change while it runs is abandoned as soon as a render of the current inputs is due to start. A result that arrives for inputs that have since changed is dropped without being drawn, unless the pair is over the auto-render ceiling and nothing will replace it until Compare. Only the rows on screen and about a screen above and below them are laid out for drawing, and while a result is being built only the take controls near the screen are drawn, so a long diff costs a frame and memory about what a short one does; find, Copy diff and screen readers still see every row. Comparison inputs reach delta as `/dev/fd/N` pipes, without temporary files. Only an explicit Save writes result contents to disk; preferences and window geometry are persisted separately as described above.\n\n");
+    d.push_str("Rendering is single-flight: one render runs at a time, and one whose inputs change while it runs is abandoned as soon as a render of the current inputs is due to start. A result that arrives for inputs that have since changed is dropped without being drawn, unless the pair is over the auto-render ceiling and nothing will replace it until Compare. Only the rows on screen and about a screen above and below them are laid out for drawing, and while a result is being built only the take controls near the screen are drawn, so a long diff costs a frame and memory about what a short one does. Find and screen readers use the parsed rows. Copy diff uses the cached Git patch for the current pair. Comparison inputs reach delta as `/dev/fd/N` pipes, without temporary files. Only an explicit Save writes result contents to disk; preferences and window geometry are persisted separately as described above.\n\n");
 
     // ---- Colophon ----------------------------------------------------------
     let _ = write!(

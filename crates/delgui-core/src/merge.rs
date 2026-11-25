@@ -61,6 +61,36 @@ pub fn parse(unified_diff: &[u8]) -> Vec<Hunk> {
         .collect()
 }
 
+/// How many separate changes a unified diff holds: runs of added and removed
+/// lines with nothing unchanged between them.
+///
+/// The same as the number of hunks at zero context, and more than it at any
+/// other width -- far more when the context is the whole file, where git
+/// reports a single hunk however many places the two sides differ in. Counted
+/// from the diff, like everything else here, so no rendering option can change
+/// it. Where each one was *drawn* is not known and is not derived: side by
+/// side, delta decides how removed and added lines share rows.
+pub fn change_count(unified_diff: &[u8]) -> usize {
+    let (mut count, mut in_hunk, mut in_change) = (0, false, false);
+    for line in unified_diff.split(|byte| *byte == b'\n') {
+        match line.first() {
+            // The two file-name lines above the first hunk begin with `-` and
+            // `+` as well, which is what `in_hunk` is for. Inside a hunk a
+            // header is the only line that can begin with `@`.
+            Some(b'@') if line.starts_with(b"@@ -") => (in_hunk, in_change) = (true, false),
+            Some(b'+' | b'-') if in_hunk => {
+                count += usize::from(!in_change);
+                in_change = true;
+            }
+            // `\ No newline at end of file` annotates the line above it, so a
+            // removed line and its replacement on either side are one change.
+            Some(b'\\') => {}
+            _ => in_change = false,
+        }
+    }
+    count
+}
+
 /// `@@ -l,s +m,t @@ context` as two ranges.
 ///
 /// Anything else is `None`, including every body line: they are prefixed, so
@@ -297,6 +327,19 @@ pub fn verify(base: &str, cand: &str, hunks: &[Hunk]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changes_are_counted_within_and_across_hunks() {
+        let diff = b"--- a/dev/fd/3\n+++ b/dev/fd/4\n@@ -1,7 +1,7 @@\n one\n-two\n+2\n three\n\
+                     -four\n-five\n+4\n six\n seven\n@@ -20 +20 @@ fn main() {\n-old\n\
+                     \\ No newline at end of file\n+new\n\\ No newline at end of file\n";
+        assert_eq!(parse(diff).len(), 2);
+        assert_eq!(change_count(diff), 3);
+        assert_eq!(change_count(b""), 0);
+        // A removed line of content that reads like a file header is a change.
+        assert_eq!(change_count(b"--- a\n+++ b\n@@ -1,2 +1 @@\n keep\n--- gone\n"), 1);
+        assert_eq!(change_count(b"Binary files a and b differ\n"), 0);
+    }
 
     #[test]
     fn a_length_of_one_may_be_written_without_the_comma() {

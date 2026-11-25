@@ -43,6 +43,10 @@ pub const PROCESS_LIMITS: ProcessLimits = ProcessLimits {
 /// time seen, while a 50 KB patch gets 15.4 s where it had 15 (research.md §20).
 pub const TIMEOUT_PER_MEGABYTE: Duration = Duration::from_secs(8);
 
+/// Maximum side-by-side continuations per line when Wrap is on. Unlimited
+/// wrapping of a single minified line can exhaust the render budget.
+pub const WRAP_MAX_LINES: u32 = 8;
+
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// A request to stop a render nobody is waiting for any more.
@@ -90,8 +94,9 @@ pub enum DeltaError {
     /// delta answered `--version` with a release older than
     /// [`MINIMUM_VERSION`].
     TooOld {
-        /// What `delta --version` printed, trimmed -- `delta 0.17.0`, say -- so
-        /// the message can quote the version it found.
+        /// The version it reported, as `major.minor.patch` -- `0.17.0`, say.
+        /// The number alone, not the line `delta --version` printed: that line
+        /// starts with the program's name, and the message supplies its own.
         found: String,
     },
     /// `delta --version` succeeded but printed no `major.minor` number, so
@@ -279,7 +284,9 @@ impl Delta {
             output: text.clone(),
         })?;
         if (version.0, version.1) < MINIMUM_VERSION {
-            return Err(DeltaError::TooOld { found: text });
+            return Err(DeltaError::TooOld {
+                found: format!("{}.{}.{}", version.0, version.1, version.2),
+            });
         }
         Ok(Self {
             path: path.to_path_buf(),
@@ -308,6 +315,22 @@ impl Delta {
             })
             .filter(|(name, _)| !name.is_empty())
             .collect()
+    }
+
+    /// The file extensions delta lists for `--default-language`, sorted and
+    /// lowercased for case-insensitive lookup.
+    ///
+    /// Empty, rather than an error, if delta fails to list them.
+    pub fn languages(&self) -> Vec<String> {
+        let mut cmd = Command::new(&self.path);
+        cmd.args(["--no-gitconfig", "--list-languages"]);
+        let Ok(out) = run_simple_command(cmd, "delta", PROCESS_LIMITS) else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        parse_languages(&strip_sgr(&String::from_utf8_lossy(&out.stdout)))
     }
 
     /// Render a comparison, returning delta's raw ANSI stdout.
@@ -438,6 +461,31 @@ impl Delta {
         opts: &Options,
         cancel: &Cancel,
     ) -> Result<Vec<u8>, DeltaError> {
+        self.render_patch_reporting(patch, opts, cancel)
+            .map(|rendering| rendering.output)
+    }
+
+    /// [`Delta::render_patch_cancellable`], keeping what delta said on stderr
+    /// while it succeeded.
+    ///
+    /// delta can exit 0 having ignored part of what it was asked: a
+    /// `syntax-theme` it does not know is answered with `[bat warning]: Unknown
+    /// theme 'x', using default.` and a rendering in some other theme. Nothing
+    /// in the rendering says so, which is why the frontend asks for this form.
+    ///
+    /// # Errors
+    ///
+    /// As [`Delta::render_patch_cancellable`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Delta::render_patch_cancellable`].
+    pub fn render_patch_reporting(
+        &self,
+        patch: &[u8],
+        opts: &Options,
+        cancel: &Cancel,
+    ) -> Result<Rendering, DeltaError> {
         if cancel.is_cancelled() {
             return Err(DeltaError::Cancelled);
         }
@@ -473,9 +521,30 @@ impl Delta {
         if let Some(error) = out.input_error {
             return Err(DeltaError::Io(error));
         }
-        Ok(out.stdout)
+        Ok(Rendering {
+            warnings: complaints(&out.stderr),
+            output: out.stdout,
+        })
     }
 }
+
+/// What a delta that exited successfully produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rendering {
+    /// delta's raw ANSI stdout, as [`Delta::render_patch`] returns it.
+    pub output: Vec<u8>,
+    /// What delta printed on stderr although it succeeded: one entry per
+    /// distinct non-blank line, colour escapes stripped, in the order printed
+    /// and at most [`MAX_WARNINGS`] of them. Empty for a render delta had
+    /// nothing to say about, which is nearly all of them.
+    pub warnings: Vec<String>,
+}
+
+/// How many stderr lines of a successful render are kept as warnings.
+///
+/// They are shown to a person, and a child that repeats itself per input line
+/// could otherwise fill [`ProcessLimits::stderr_bytes`] with them.
+pub const MAX_WARNINGS: usize = 4;
 
 /// Confirm Git is present, before a render needs it.
 ///
@@ -826,6 +895,45 @@ fn first_complaint(stderr: &[u8]) -> String {
         .to_string()
 }
 
+/// Extensions from `delta --list-languages`, with colours already stripped.
+/// A long list of extensions continues on rows with a blank name column.
+fn parse_languages(listing: &str) -> Vec<String> {
+    // Infer the column from a padded name. A name that fills the column
+    // (such as HTTP Request and Response) may have only one space after it.
+    let Some(column) = listing.lines().find_map(|line| {
+        let (name, rest) = line.split_once("  ")?;
+        (!name.is_empty() && !rest.trim().is_empty())
+            .then(|| line.len() - rest.trim_start().len())
+    }) else {
+        return Vec::new();
+    };
+    let mut extensions = listing.lines()
+        .filter_map(|line| line.get(column..))
+        .flat_map(|row| row.split(','))
+        .map(str::trim)
+        .filter(|extension| !extension.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>();
+    extensions.sort();
+    extensions.dedup();
+    extensions
+}
+
+/// Every distinct non-blank line of a child's stderr, up to [`MAX_WARNINGS`].
+fn complaints(stderr: &[u8]) -> Vec<String> {
+    let plain = strip_sgr(&String::from_utf8_lossy(stderr));
+    let mut lines: Vec<String> = Vec::new();
+    for line in plain.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if lines.len() == MAX_WARNINGS {
+            break;
+        }
+        if !lines.iter().any(|seen| seen == line) {
+            lines.push(line.to_string());
+        }
+    }
+    lines
+}
+
 /// delta colours its own error messages, and they are quoted back into a GUI
 /// that has no terminal to interpret them.
 fn strip_sgr(text: &str) -> String {
@@ -1042,10 +1150,8 @@ pub struct Options {
     /// refuse, so [`Options::to_args`] empties both line-number column formats
     /// instead, which takes the column separators with them.
     pub line_numbers: bool,
-    /// Whether delta may wrap a line that does not fit the width. Off is
-    /// `--wrap-max-lines=0`; on emits nothing, so delta's default or an
-    /// inherited `wrap-max-lines` applies -- the frontend overrides an
-    /// inherited zero through `extra_args`.
+    /// Whether delta wraps side-by-side lines up to [`WRAP_MAX_LINES`] continuations.
+    /// Off truncates each side at its column edge.
     pub wrap: bool,
     /// delta's `@@ …` replacement: a boxed line number above each hunk. Useful
     /// on a long diff and pure noise on a two-buffer comparison of ten lines,
@@ -1255,9 +1361,8 @@ impl Options {
             a.push("--line-numbers-left-format=".into());
             a.push("--line-numbers-right-format=".into());
         }
-        if !self.wrap {
-            a.push("--wrap-max-lines=0".into());
-        }
+        let wrap_limit = if self.wrap { WRAP_MAX_LINES } else { 0 };
+        a.push(format!("--wrap-max-lines={wrap_limit}"));
         // One `--hunk-header-style` or none: delta exits 2 on a repeated flag,
         // and the app emits `=omit` by default, so an out-of-band `=raw` on top
         // of it would kill the whole diff rather than just the take controls.
@@ -1369,6 +1474,22 @@ mod tests {
             stdout_bytes,
             stderr_bytes: 1024,
         }
+    }
+
+    #[test]
+    fn a_language_listing_yields_extensions_including_continuations() {
+        let listing = concat!(
+            "Plain Text                txt\n",
+            "SQL (Rails)               erbsql, sql.erb,\n",
+            "                          another, ERBSQL\n",
+            "HTTP Request and Response http\n",
+            "Rust                      rs\n",
+            "Extensionless\n",
+        );
+        assert_eq!(
+            parse_languages(listing),
+            ["another", "erbsql", "http", "rs", "sql.erb", "txt"]
+        );
     }
 
     #[test]

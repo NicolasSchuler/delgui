@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 type TargetKey = (PathBuf, OsString);
@@ -132,8 +133,26 @@ fn signal(tx: &SyncSender<()>, wake: &impl Fn()) {
     }
 }
 
+/// Whether an event of this kind can mean the path it names is no longer
+/// there: it was removed, or renamed away.
+fn takes_the_path_away(kind: &EventKind) -> bool {
+    matches!(kind, EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)))
+}
+
+/// Queue the watched files that the events for `paths` concern, and wake the
+/// UI if that added any.
+///
+/// `gone` says the event may have taken each path away (see
+/// [`takes_the_path_away`]). It matters for one case: a path that is a watched
+/// file's *directory*. Removing or renaming a whole directory is reported
+/// against the directory and nothing else -- measured on `FSEvents`, where
+/// `rm -r out` yields `Remove(Folder)` for `out` and no event at all for
+/// `out/actual.txt` -- so matching events to files by name alone dropped it,
+/// and a UI following that file was never woken to find it gone. Every file
+/// watched in such a directory is therefore reported as changed.
 fn queue_paths(
     paths: impl IntoIterator<Item = PathBuf>,
+    gone: bool,
     targets: &Mutex<EventTargets>,
     pending: &Mutex<Pending>,
     tx: &SyncSender<()>,
@@ -145,7 +164,17 @@ fn queue_paths(
         if let Some(event_key) = key_for(&path)
             && let Some(watched) = targets.get(&event_key)
         {
-            relevant.push((event_key, watched.clone()));
+            relevant.push((Some(event_key), watched.clone()));
+        }
+        if gone {
+            // Compared as reported: the directory cannot be canonicalised once
+            // it is gone, and the backend names it the way it was registered,
+            // which is canonically.
+            for ((dir, _), watched) in targets.iter() {
+                if *dir == path {
+                    relevant.push((None, watched.clone()));
+                }
+            }
         }
     }
     drop(targets);
@@ -156,7 +185,9 @@ fn queue_paths(
     let mut pending = lock(pending);
     let before = (pending.changed.len(), pending.event_keys.len());
     for (event_key, watched) in relevant {
-        if !pending.event_keys.contains(&event_key) {
+        if let Some(event_key) = event_key
+            && !pending.event_keys.contains(&event_key)
+        {
             pending.event_keys.push(event_key);
         }
         for key in watched {
@@ -235,6 +266,7 @@ impl FileWatcher {
                 {
                     queue_paths(
                         event.paths,
+                        takes_the_path_away(&event.kind),
                         &callback_targets,
                         &callback_pending,
                         &callback_tx,
@@ -1061,19 +1093,99 @@ mod tests {
 
         queue_paths(
             [sibling, first.clone(), first],
+            false,
             &targets,
             &pending,
             &tx,
             &wake,
         );
         // A second target is retained even though the single wake slot is full.
-        queue_paths([second], &targets, &pending, &tx, &wake);
+        queue_paths([second], false, &targets, &pending, &tx, &wake);
 
         assert_eq!(pending.lock().unwrap().changed, vec![first_key, second_key]);
         assert_eq!(wakes.load(Ordering::Relaxed), 1);
         assert_eq!(rx.try_recv(), Ok(()));
         assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The whole of what the OS says when a watched file's folder is removed
+    /// or renamed is an event naming the folder. It has to reach every file
+    /// watched in it -- and an event that leaves the folder where it is, such
+    /// as a change to its permissions, must not.
+    #[test]
+    fn an_event_that_takes_a_watched_directory_away_reports_its_files() {
+        let dir = std::env::temp_dir().join(format!("dpw-queue-dir-{}", std::process::id()));
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let (first, second, other) = (
+            dir.join("a.txt"),
+            dir.join("b.txt"),
+            elsewhere.join("c.txt"),
+        );
+        let keys = [&first, &second, &other].map(|path| key_for(path).unwrap());
+        let targets = Mutex::new(
+            keys.iter()
+                .map(|key| (key.clone(), vec![key.clone()]))
+                .collect::<HashMap<_, _>>(),
+        );
+        let pending = Mutex::new(Pending::default());
+        let (tx, _rx) = sync_channel(1);
+        let wakes = AtomicUsize::new(0);
+        let wake = || {
+            wakes.fetch_add(1, Ordering::Relaxed);
+        };
+        let watched_dir = keys[0].0.clone();
+
+        queue_paths([watched_dir.clone()], false, &targets, &pending, &tx, &wake);
+        assert!(pending.lock().unwrap().changed.is_empty());
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+
+        queue_paths([watched_dir], true, &targets, &pending, &tx, &wake);
+        let mut changed = pending.lock().unwrap().changed.clone();
+        changed.sort();
+        let mut expected = keys[..2].to_vec();
+        expected.sort();
+        assert_eq!(changed, expected, "only the files in that directory");
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A UI that follows a file redraws only when woken. Removing the file's
+    /// folder, or renaming it away, used to wake nothing: the panel went on
+    /// saying it was following a file that was no longer there.
+    #[test]
+    fn removing_or_renaming_a_watched_files_folder_wakes_the_ui() {
+        let _serial = LIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+        for rename in [false, true] {
+            let root = std::env::temp_dir()
+                .join(format!("dpw-folder-gone-{rename}-{}", std::process::id()));
+            let dir = root.join("out");
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("actual.txt");
+            std::fs::write(&file, "one").unwrap();
+
+            let wakes = std::sync::Arc::new(AtomicUsize::new(0));
+            let counter = std::sync::Arc::clone(&wakes);
+            let mut w = FileWatcher::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+            w.watch(&file).unwrap();
+            settle(&mut w);
+            wakes.store(0, Ordering::SeqCst);
+
+            if rename {
+                std::fs::rename(&dir, root.join("out.gone")).unwrap();
+            } else {
+                std::fs::remove_dir_all(&dir).unwrap();
+            }
+            let seen = wait_for(&mut w, &file, 5);
+            let woken = wakes.load(Ordering::SeqCst);
+            std::fs::remove_dir_all(&root).ok();
+            assert!(woken >= 1, "rename={rename}: nothing woke the UI");
+            assert!(seen, "rename={rename}: the followed file was not reported");
+        }
     }
 
     #[test]

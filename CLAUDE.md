@@ -188,9 +188,10 @@ Each of these is load-bearing and pinned by a test or documented in `docs/resear
   chunks within one viewport height of the screen and drops galleys more than four away. Shaping
   the whole diff up front cost the UI thread 0.87 s at 41,200 rows and 3.5 s at 163,000, and held
   1.4 GB for a pair of 1 MB files; the first frame is now ~8 ms and +7 MB at either size
-  (`research.md` §21). Find, *Copy diff* and the AccessKit value of an undrawn chunk read the
-  parsed rows — `Cached::lines` is an `Arc<[Line]>` the layout shares — never a galley, which may
-  not exist. Merge mode is the same layout cut into one section per hunk, each below a control row
+  (`research.md` §21). Find and the AccessKit value of an undrawn chunk read the parsed
+  rows shared by the layout. *Copy diff* reads the fresh comparison's cached Git patch and
+  labels the baseline and candidate, so panel identity and line signs survive either layout.
+  Merge mode is the same layout cut into one section per hunk, each below a control row
   whose height is measured (`hunk_control_height`), and only the control rows near the viewport
   are drawn: at 4,208 hunks a frame went from 11.7 ms to 0.3 ms. `hunk_boxes`, the "n of m"
   counter and Previous/Next still cover every hunk, by arithmetic; a culled control is simply

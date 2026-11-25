@@ -324,6 +324,83 @@ fn parser_understands_every_escape_delta_emits() {
 }
 
 #[test]
+fn wrapping_reveals_both_comparison_operators_in_a_narrow_diff() {
+    let prefix = "allow_dispatch = order.is_paid and address.is_verified and warehouse.has_stock and carrier.is_available and order.total_eur ";
+    let left = Input::Buffer(format!("{prefix}> 100\n").into_bytes());
+    let right = Input::Buffer(format!("{prefix}>= 100\n").into_bytes());
+    let d = delta();
+    let mut opts = Options {
+        width: 60,
+        side_by_side: true,
+        inherit_gitconfig: false,
+        // A highlighting cutoff must not hide the suffix either.
+        extra_args: vec!["--max-syntax-highlighting-length=40".into()],
+        ..Options::default()
+    };
+    let patch = d.diff(&left, &right, &opts).expect("diff");
+    for wrap in [false, true] {
+        opts.wrap = wrap;
+        let out = d.render_patch(&patch, &opts).expect("render patch");
+        let rows = ansi::parse(&out);
+        for operator in ["> 100", ">= 100"] {
+            assert_eq!(rows.iter().any(|row| row.plain_text().contains(operator)), wrap,
+                "{operator} in the rendered side-by-side rows with wrap={wrap}");
+        }
+    }
+}
+
+#[test]
+fn default_wrapping_renders_long_minified_lines_within_the_budget() {
+    let payload = "abcde".repeat(46_200);
+    let input = |value| Input::Buffer(format!(
+        "{{\"payload\":\"{payload}\",\"value\":{value}}}\n"
+    ).into_bytes());
+    let opts = Options {
+        width: 60,
+        side_by_side: true,
+        inherit_gitconfig: false,
+        default_language: Some("json".into()),
+        ..Options::default()
+    };
+    let out = delta().render(&input(1), &input(2), &opts).expect("render within its normal budget");
+    let rows: Vec<_> = ansi::parse(&out).iter().map(|row| row.plain_text())
+        .filter(|text| text.contains("abcde")).collect();
+    assert!(rows.iter().any(|text| text.contains('→')));
+    assert_eq!(rows.len(), 1 + delgui_core::delta::WRAP_MAX_LINES as usize);
+}
+
+#[test]
+fn listed_language_extensions_control_real_pasted_text_highlighting() {
+    let d = delta();
+    let known = d.languages();
+    for extension in ["rs", "py", "json", "txt", "md", "http", "ipynb"] {
+        assert!(known.iter().any(|language| language == extension), "{extension} is missing");
+    }
+    for unknown in ["rust", "plain text", "xtt"] {
+        assert!(!known.iter().any(|language| language == unknown));
+    }
+    assert!(known.iter().all(|language| {
+        !language.contains('\u{1b}') && *language == language.to_lowercase()
+    }));
+
+    let render = |left: &str, right: &str, language: &str| d.render(
+        &Input::Buffer(left.as_bytes().to_vec()),
+        &Input::Buffer(right.as_bytes().to_vec()),
+        &Options {
+            inherit_gitconfig: false,
+            default_language: Some(language.into()),
+            syntax_theme: Some("Monokai Extended".into()),
+            ..Options::default()
+        },
+    ).expect("render with a language override");
+    let rust = |language| render("fn main() { let x = 1; }\n", "fn main() { let x = 2; }\n", language);
+    assert_ne!(rust("rs"), rust("txt"));
+    assert_eq!(rust("Rust"), rust("txt"));
+    let notebook = |language| render("{\"answer\": 41}\n", "{\"answer\": 42}\n", language);
+    assert_ne!(notebook("ipynb"), notebook("txt"));
+}
+
+#[test]
 fn parsing_preserves_visible_text_exactly() {
     let d = delta();
     for (name, opts) in all_modes() {
@@ -886,6 +963,62 @@ fn version_floor_is_enforced() {
         (d.version.0, d.version.1) >= delgui_core::delta::MINIMUM_VERSION,
         "discover() should have rejected {}",
         d.version_string
+    );
+}
+
+/// delta exits 0 for a syntax theme it does not know and draws in another one.
+/// Its stderr is the only place that says so, and a successful render used to
+/// throw it away.
+#[test]
+fn a_successful_render_keeps_what_delta_warned_about() {
+    let d = delta();
+    let opts = Options {
+        inherit_gitconfig: false,
+        syntax_theme: Some("no-such-theme".into()),
+        ..Options::default()
+    };
+    let (left, right) = (
+        Input::Buffer(LEFT.as_bytes().to_vec()),
+        Input::Buffer(RIGHT.as_bytes().to_vec()),
+    );
+    let patch = d.diff(&left, &right, &opts).unwrap();
+    let rendering = d
+        .render_patch_reporting(&patch, &opts, &Cancel::default())
+        .expect("delta falls back to its default theme and succeeds");
+    assert!(!rendering.output.is_empty());
+    assert!(
+        rendering.warnings.iter().any(|w| w.contains("no-such-theme")),
+        "{:?}",
+        rendering.warnings
+    );
+    assert!(rendering.warnings.len() <= delgui_core::delta::MAX_WARNINGS);
+    assert!(rendering.warnings.iter().all(|w| !w.contains('\u{1b}')));
+
+    let quiet = Options {
+        inherit_gitconfig: false,
+        ..Options::default()
+    };
+    let rendering = d
+        .render_patch_reporting(&patch, &quiet, &Cancel::default())
+        .unwrap();
+    assert_eq!(rendering.warnings, Vec::<String>::new());
+}
+
+/// `delta --version` prints `delta 0.17.0`, and the message used to quote that
+/// whole line after its own "delta": "found delta delta 0.17.0".
+#[test]
+fn a_delta_below_the_floor_is_named_by_its_version_number_alone() {
+    let dir = unique_test_dir("old-delta");
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = dir.join("delta");
+    write_executable(&old, "#!/bin/sh\nprintf 'delta 0.17.0\\n'\n");
+    let error = Delta::discover_at(&old).expect_err("0.17 is below the floor");
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(matches!(error, DeltaError::TooOld { .. }), "got {error:?}");
+    let (major, minor) = delgui_core::delta::MINIMUM_VERSION;
+    assert_eq!(
+        error.to_string(),
+        format!("found delta 0.17.0, but delgui needs at least {major}.{minor}")
     );
 }
 

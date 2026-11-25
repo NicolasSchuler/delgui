@@ -81,6 +81,21 @@ pub(crate) const ABANDON_AFTER: Duration = Duration::from_millis(250);
 /// truncated, so watch events are coalesced before re-reading.
 pub(crate) const WATCH_DEBOUNCE: Duration = Duration::from_millis(180);
 
+/// How often a followed file's folder is checked for still being there.
+///
+/// The one thing following cannot hear about. Removing or renaming the folder
+/// itself is reported, against the folder; removing or renaming one *above* it
+/// is not reported at all -- measured on `FSEvents`, `rm -r` and `mv` of the
+/// parent of a watched directory both deliver nothing to its watch within
+/// three seconds. So `rm -rf build/` under a panel following
+/// `build/out/report.txt` would leave it saying "following" for good. An
+/// existence check on a handful of directories, and only while something is
+/// followed; every other change still arrives as an event.
+pub(crate) const WATCH_LIVENESS: Duration = Duration::from_secs(2);
+
+/// Refresh Git's saved-result status even when no input wakes the window.
+const MERGE_STATUS_REFRESH: Duration = Duration::from_secs(1);
+
 /// delta is a two-way tool. More panels means more pairs against one reference,
 /// and past a handful the columns are too narrow to read anyway.
 pub(crate) const MAX_PANELS: usize = 6;
@@ -99,6 +114,15 @@ const MIN_DIFF_OUTER_HEIGHT: f32 = 128.0;
 // monospace row. Below this the result's Save/Copy actions are reduced to a
 // clipped sliver at the supported 720×480 / 20 pt combination.
 const MIN_RESULT_OUTER_HEIGHT: f32 = 128.0;
+
+/// What the toolbar says when it has had to switch gitconfig inheritance off.
+/// A constant because switching it back on takes exactly this notice down.
+const VIEW_OVERRIDES_GITCONFIG: &str =
+    "The view controls now override your gitconfig; config inheritance was turned off.";
+
+/// Why `+ Panel` and `Combine…` are disabled at [`MAX_PANELS`]. One string, so
+/// the two controls that need a free slot give the same reason for lacking one.
+const PANELS_FULL: &str = "All six panels are in use";
 
 pub(crate) const UNDO_DEPTH: usize = 100;
 pub(crate) const UNDO_BYTES: usize = 64_000_000;
@@ -150,16 +174,33 @@ impl MergeTargetAtLaunch {
 #[derive(Default)]
 pub struct Launch {
     pub preload: Option<String>,
+    /// `--paste` was given and the clipboard held no text. Said in the window,
+    /// because otherwise the only sign is a file sitting in panel A where the
+    /// paste was expected.
+    pub paste_skipped: bool,
+    /// What loading the preferences had to repair, a sentence each.
+    pub notices: Vec<String>,
+    /// The preferences file, for keeping what another window saved to it while
+    /// this one was open. `None` leaves every save as this window's own view,
+    /// which is what a test wants: it must not read the real profile.
+    pub settings_file: Option<PathBuf>,
+    /// Baseline from disk before startup repairs, so the first save keeps them.
+    pub settings_before_repairs: Option<Settings>,
     pub files: Vec<PathBuf>,
     pub watch: bool,
     pub combine: bool,
     pub mergetool: Option<MergeTool>,
-    pub hotkey: Option<Hotkey>,
+    pub hotkey: Option<Result<Hotkey, String>>,
 }
 
 pub struct Panel {
     pub text: String,
     pub path: Option<PathBuf>,
+    /// Git supplies the comparison direction, but does not identify a blob as the index or a revision.
+    git_diff_label: Option<String>,
+    /// Git's source when there is no editable file binding, including its
+    /// `/dev/null` sentinel for an absent input.
+    git_diff_source: Option<PathBuf>,
     /// The buffer has drifted from the file it came from.
     ///
     /// This is the difference between handing delta a path and handing it the
@@ -179,6 +220,22 @@ pub struct Panel {
     /// "identical" claim until a reload succeeds or the user takes local
     /// control by editing it.
     disk_stale: bool,
+    /// The file as it was when its text was last read into this panel: how a
+    /// buffer typed back to what was loaded, and a file rewritten under an
+    /// edited panel, are both recognised without keeping a second copy of the
+    /// text.
+    loaded: Option<SavedFileStamp>,
+    /// The file was written to after this panel was edited, so following it
+    /// is paused over something newer than the panel was opened from. Without
+    /// this a paused panel still in step with its file and one that is not look
+    /// the same.
+    changed_on_disk: bool,
+    /// The name of the file Git handed over for this side of a difftool pair,
+    /// when its bytes are not text -- an image, say. The panel keeps its label
+    /// so the window still names the file, and the pair is never rendered: the
+    /// buffer is empty, and diffing an empty buffer would report a changed
+    /// image as deleted, or as identical to its other half.
+    not_text: Option<String>,
     /// This panel is being assembled out of the others rather than compared with
     /// them. While it is, it is the baseline, so every diff on screen reads "my
     /// result against a candidate" and taking a difference writes here.
@@ -218,11 +275,16 @@ impl Panel {
         Self {
             text: String::new(),
             path: None,
+            git_diff_label: None,
+            git_diff_source: None,
             edited: false,
             detected: None,
             language: None,
             watch: false,
             disk_stale: false,
+            loaded: None,
+            changed_on_disk: false,
+            not_text: None,
             result: false,
             saved_to: None,
             saved_snapshot: None,
@@ -285,7 +347,7 @@ impl Panel {
     /// fires from other applications -- so an empty result would be claimed out
     /// of sight, which is the one thing that must not happen to it.
     fn is_empty(&self) -> bool {
-        self.text.is_empty() && self.path.is_none() && !self.result
+        self.text.is_empty() && self.path.is_none() && self.git_diff_label.is_none() && !self.result
     }
 
     fn name(&self) -> String {
@@ -302,9 +364,17 @@ impl Panel {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            None if let Some(label) = &self.git_diff_label => label.clone(),
             None if self.text.is_empty() => "Empty".into(),
             None => "Pasted text".into(),
         }
+    }
+
+    fn header_tooltip(&self, label: &str) -> String {
+        self.path.as_ref().or(self.git_diff_source.as_ref()).map_or_else(
+            || label.to_owned(),
+            |path| path.display().to_string(),
+        )
     }
 
     /// The one-line subtitle under the name. Lines, not bytes: a diff is counted
@@ -322,12 +392,55 @@ impl Panel {
         // panel that looked empty but still handed delta the real file, so the
         // panel and the diff disagreed about what was being compared.
         let text = read_panel_text(&path)?;
+        self.hold(path, text);
+        Ok(())
+    }
+
+    /// Become the file at `path`, whose text has just been read.
+    fn hold(&mut self, path: PathBuf, text: String) {
         self.text = text;
+        self.loaded = saved_file_stamp(&path);
+        self.changed_on_disk = false;
         self.path = Some(path);
+        self.git_diff_label = None;
+        self.git_diff_source = None;
         self.edited = false;
         self.disk_stale = false;
+        self.not_text = None;
         self.language = None;
         self.resniff();
+    }
+
+    fn bind_git_diff_input(&mut self, path: PathBuf, side: usize, other: &Path) -> Result<(), String> {
+        if path == Path::new("/dev/null") {
+            // Git uses this sentinel for a file that did not exist. Keep an empty
+            // comparison input without binding a device to Reload or Follow.
+            self.clear();
+            self.git_diff_source = Some(path);
+            let role = if side == 0 { "Absent before" } else { "Absent after" };
+            self.git_diff_label = Some(other.file_name().map_or_else(
+                || role.into(), |name| format!("{role} · {}", name.to_string_lossy()),
+            ));
+        } else {
+            // Even --cached can pass a relative working-tree file if its bytes
+            // match the index. Only the comparison direction is unambiguous.
+            let role = if side == 0 { "Before" } else { "After" };
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            match read_panel_text(&path) {
+                Ok(text) => self.hold(path, text),
+                // Still Git's file and still changed, so it keeps its label. It
+                // used to fall through as an error, which left two panels
+                // reading "Empty" under the first-run text -- an image looked
+                // like a glitch, or like a file with nothing in it.
+                Err(ReadFailure::NotText(_)) => {
+                    self.clear();
+                    self.git_diff_source = Some(path);
+                    self.not_text = Some(name.clone());
+                }
+                Err(other) => return Err(other.into()),
+            }
+            self.git_diff_label = Some(format!("{role} · {name}"));
+        }
         Ok(())
     }
 
@@ -337,10 +450,47 @@ impl Panel {
         };
         let text = read_panel_text(&path)?;
         self.text = text;
+        self.loaded = saved_file_stamp(&path);
+        self.changed_on_disk = false;
         self.edited = false;
         self.disk_stale = false;
         self.resniff();
         Ok(())
+    }
+
+    /// The buffer was typed into: decide again whether it has left its file.
+    ///
+    /// Sniffing is bounded but not free, so it happens here, on edit, rather
+    /// than every frame.
+    fn edited_by_hand(&mut self) {
+        self.resniff();
+        // Editing takes deliberate local control of the snapshot. It may differ
+        // from disk, which `edited` and `follow paused` say; it is no longer
+        // pretending a failed disk reload succeeded. And typed text is text,
+        // whatever Git's file was.
+        self.disk_stale = false;
+        self.not_text = None;
+        // Editing a file-backed panel detaches the buffer from the file.
+        // Anything else means delta renders the file while the panel shows
+        // something else. Undone all the way back, it is attached again: the
+        // panel stayed "edited", and was listed as unsaved work on quitting,
+        // with nothing in it that the file did not hold.
+        let matching_stamp = self.matching_file_stamp();
+        self.edited = self.path.is_some() && matching_stamp.is_none();
+        if !self.edited {
+            self.loaded = matching_stamp;
+            self.changed_on_disk = false;
+        }
+    }
+
+    /// Reattach an edited buffer only if it matches the current file. Check
+    /// its current length before reading and its stamp again after the read.
+    fn matching_file_stamp(&self) -> Option<SavedFileStamp> {
+        let path = self.path.as_deref()?;
+        let stamp = saved_file_stamp(path)?;
+        (self.text.len() as u64 == stamp.len
+            && read_panel_text(path).is_ok_and(|on_disk| on_disk == self.text)
+            && saved_file_stamp(path) == Some(stamp)).then_some(stamp)
     }
 
     fn clear(&mut self) {
@@ -384,16 +534,43 @@ fn saved_file_stamp(path: &Path) -> Option<SavedFileStamp> {
     }
 }
 
+/// Why a file did not become a panel's text, as the sentence to show.
+///
+/// Two cases because one of them is not a failure of the path: a file that is
+/// there and is not text is still a file Git can report as changed, and
+/// `Panel::bind_git_diff_input` keeps its place in the comparison.
+#[derive(Debug)]
+enum ReadFailure {
+    /// The bytes were read and are not UTF-8.
+    NotText(String),
+    /// Anything else: no such file, a folder, no permission, too large.
+    Other(String),
+}
+
+impl From<ReadFailure> for String {
+    fn from(failure: ReadFailure) -> Self {
+        match failure {
+            ReadFailure::NotText(message) | ReadFailure::Other(message) => message,
+        }
+    }
+}
+
 /// Read at most one byte beyond the supported panel size. Checking only after
 /// `read_to_string` lets a multi-gigabyte file freeze or exhaust the GUI before
 /// the friendly size error can ever be shown.
-fn read_panel_text(path: &Path) -> Result<String, String> {
+fn read_panel_text(path: &Path) -> Result<String, ReadFailure> {
     let meta = std::fs::metadata(path).map_err(|e| panel_read_error(path, &e))?;
+    if meta.file_type().is_dir() {
+        return Err(ReadFailure::Other(format!(
+            "{} is a folder. delgui compares one pair of files at a time.",
+            path.display()
+        )));
+    }
     if !meta.file_type().is_file() {
-        return Err(format!(
+        return Err(ReadFailure::Other(format!(
             "Could not read {} as text: it is not a regular file.",
             path.display()
-        ));
+        )));
     }
     if meta.len() > MAX_PANEL_BYTES as u64 {
         return Err(panel_too_large(path, meta.len() as usize));
@@ -408,26 +585,90 @@ fn read_panel_text(path: &Path) -> Result<String, String> {
         return Err(panel_too_large(path, bytes.len()));
     }
     String::from_utf8(bytes).map_err(|e| {
-        format!(
+        ReadFailure::NotText(format!(
             "Could not read {} as text: {e}. delgui compares text.",
             path.display()
-        )
+        ))
     })
 }
 
-fn panel_read_error(path: &Path, error: &std::io::Error) -> String {
-    format!(
-        "Could not read {} as text: {error}. delgui compares text.",
-        path.display()
-    )
+/// The operating system's reason, and nothing about text: a path that does not
+/// exist used to be reported as "could not read as text … delgui compares
+/// text", which is beside the point when the cause is the path.
+fn panel_read_error(path: &Path, error: &std::io::Error) -> ReadFailure {
+    ReadFailure::Other(format!("Could not read {}: {error}.", path.display()))
 }
 
-fn panel_too_large(path: &Path, bytes: usize) -> String {
-    format!(
+fn panel_too_large(path: &Path, bytes: usize) -> ReadFailure {
+    ReadFailure::Other(format!(
         "Could not read {}: it is {:.1} MB. delgui stops at {} MB so the GUI stays responsive.",
         path.display(),
         bytes as f64 / 1e6,
         MAX_PANEL_BYTES / 1_000_000
+    ))
+}
+
+/// `path`'s file name with `tag` in front of its extension: `notes.txt` and
+/// `copy` give `notes.copy.txt`. A name for a file derived from another, which
+/// must never be the other's own name.
+fn tagged_file_name(path: &Path, tag: &str) -> String {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "result".into());
+    match path.extension() {
+        Some(ext) => format!("{stem}.{tag}.{}", ext.to_string_lossy()),
+        None => format!("{stem}.{tag}"),
+    }
+}
+
+/// What a launch says about the files it had no panel for.
+///
+/// Named, because at launch there is no other trace of them; capped, because
+/// `delgui *` in a large directory would otherwise fill the window with the
+/// notice.
+fn not_loaded_notice(skipped: &[PathBuf]) -> String {
+    const NAMED: usize = 4;
+    let mut names = skipped
+        .iter()
+        .take(NAMED)
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if skipped.len() > NAMED {
+        names.push_str(&format!(" and {} more", skipped.len() - NAMED));
+    }
+    format!("Only {MAX_PANELS} panels can be opened. Not loaded: {names}.")
+}
+
+/// What stands beside the "n of m" counter when the blocks it counts hold more
+/// changes than there are blocks.
+fn joined_changes_note(changes: usize, blocks: usize) -> String {
+    format!("{changes} changes in {blocks} block{}", if blocks == 1 { "" } else { "s" })
+}
+
+/// What a launch says about saved delta features the gitconfig no longer
+/// defines. Named, because with several presets "a saved feature" does not say
+/// which one went.
+fn features_gone_notice(gone: &[&String]) -> Option<String> {
+    let names = gone.iter().map(|name| format!("“{name}”")).collect::<Vec<_>>().join(", ");
+    match gone.len() {
+        0 => None,
+        1 => Some(format!(
+            "The saved delta feature {names} is no longer defined by your gitconfig, so it was disabled."
+        )),
+        _ => Some(format!(
+            "The saved delta features {names} are no longer defined by your gitconfig, so they were disabled."
+        )),
+    }
+}
+
+/// What a drop says when it holds more files than there are panels after the
+/// one it landed on.
+fn drop_too_large_notice(files: usize, slots: usize) -> String {
+    format!(
+        "This drop has {files} files but only {slots} available panel slot{}. Nothing was loaded; drop fewer files or start at an earlier panel.",
+        if slots == 1 { "" } else { "s" },
     )
 }
 
@@ -545,11 +786,16 @@ struct RenderKey {
     shown: usize,
     reference_revision: u64,
     shown_revision: u64,
+    /// Find searches the last rendered context while a replacement is in flight.
+    context: Context,
     args: Vec<String>,
 }
 
 struct Cached {
     key: RenderKey,
+    /// The same Git patch handed to delta. Copy needs its unwrapped signed lines,
+    /// which a side-by-side rendering communicates with colour and position.
+    patch: Box<[u8]>,
     /// Shared with the prepared layout, which reads the text out of these
     /// rather than keeping a copy of its own.
     lines: Arc<[Line]>,
@@ -559,6 +805,12 @@ struct Cached {
     hunks: Vec<(Hunk, Range<usize>)>,
     /// Why a diff that should have carried take controls does not.
     problem: Option<String>,
+    /// What delta said on stderr while rendering this successfully.
+    warnings: Vec<String>,
+    /// How many separate changes the patch holds, which is more than
+    /// `hunks.len()` whenever context joins two of them into one hunk -- and at
+    /// whole-file context that is all of them.
+    changes: usize,
     /// The column count delta laid this out against. The window's current width
     /// is not the same thing while a re-render is in flight, and padding the
     /// `ESC[K` fill to the wrong one is visible as a ragged right edge.
@@ -664,7 +916,11 @@ fn render_job(
     // decided before delta sees a patch never reaches delta's argv, so it cannot
     // be recovered from the rendering afterwards.
     let patch = delta.diff_cancellable(left, right, opts, cancel)?;
-    let output = delta.render_patch_cancellable(&patch, opts, cancel)?;
+    // The reporting form, because delta can succeed while ignoring part of
+    // what it was told -- an unknown `syntax-theme`, for one -- and only its
+    // stderr says so.
+    let delgui_core::delta::Rendering { output, warnings } =
+        delta.render_patch_reporting(&patch, opts, cancel)?;
     // Up to seven times the input in ANSI, so parsing it is not free either.
     if cancel.is_cancelled() {
         return Err(DeltaError::Cancelled);
@@ -674,6 +930,7 @@ fn render_job(
     // was given rather than passed alongside them.
     let columns = usize::from(opts.width);
     let hunks = merge::parse(&patch);
+    let changes = merge::change_count(&patch);
     // Every render is marked, so every render knows where its differences are --
     // which is all Previous/Next change needs. The marker rows come back out
     // here; `keep` decides whether the one delta drew stays as the header.
@@ -683,6 +940,7 @@ fn render_job(
     if !merging {
         return Ok(Cached {
             key,
+            patch: patch.into_boxed_slice(),
             lines,
             columns,
             // Without spans there is nothing to navigate, which is a quieter
@@ -692,6 +950,8 @@ fn render_job(
                 .map(|spans| hunks.into_iter().zip(spans).collect())
                 .unwrap_or_default(),
             problem: None,
+            warnings,
+            changes,
         });
     }
     // Both sides are buffers in merge mode, so these are exactly the strings a
@@ -723,10 +983,13 @@ fn render_job(
     };
     Ok(Cached {
         key,
+        patch: patch.into_boxed_slice(),
         lines,
         columns,
         hunks,
         problem,
+        warnings,
+        changes,
     })
 }
 
@@ -766,10 +1029,18 @@ pub struct App {
     catalog: Vec<Family>,
     catalog_rx: Option<Receiver<Vec<Family>>>,
     probe: Option<Probe>,
+    /// The pass in which the font definitions were last replaced, until the
+    /// pass after it has dropped what the old faces shaped and measured.
+    fonts_replaced: Option<u64>,
 
     themes: Vec<(String, bool)>,
+    /// What `delta --list-languages` accepts, once something has asked.
+    known_languages: Option<Vec<String>>,
     gitconfig: DeltaConfig,
     features: BTreeSet<String>,
+    /// The presets that were ticked when gitconfig inheritance was last
+    /// switched off in this session, to be ticked again when it comes back.
+    features_set_aside: Option<BTreeSet<String>>,
     show_settings: bool,
     show_help: bool,
 
@@ -795,13 +1066,21 @@ pub struct App {
     error: Option<String>,
     startup_error: Option<String>,
     notice: Option<String>,
+    /// Every warning delta has printed during a successful render this session
+    /// that has already been shown, so each is shown once.
+    reported_warnings: BTreeSet<String>,
 
     columns: usize,
     pending_resize: Option<Instant>,
     pending_edit: Option<Instant>,
     pending_reload: Option<Instant>,
+    /// When the folders of followed files were last checked for existing.
+    folders_checked: Instant,
     watcher: Option<FileWatcher>,
-    hotkey: Option<Hotkey>,
+    hotkey: Option<Result<Hotkey, String>>,
+    /// Native shortcut payloads held until the focused editor has applied the
+    /// frame's ordinary typing and pastes.
+    pending_panel_pastes: Vec<String>,
     /// Rects of the panels, recorded during layout so a dropped file can be
     /// routed to whichever one it landed on.
     panel_rects: Vec<egui::Rect>,
@@ -831,10 +1110,19 @@ pub struct App {
     undo: VecDeque<ResultUndo>,
     redo: Vec<ResultUndo>,
     undo_bytes: usize,
+    /// The take history is empty because typing into the result emptied it, not
+    /// because nothing was taken. Read only by the disabled Undo control, whose
+    /// "Nothing taken yet" was false at exactly the moment someone hovered it
+    /// to find out where their takes had gone.
+    takes_cleared_by_edit: bool,
+    /// The baseline the result displaced when it became one, so removing the
+    /// result puts the comparison back the way it was read before.
+    baseline_before_result: Option<usize>,
     /// Set when git launched the app to resolve a conflict, which changes two
     /// things: where a save goes, and what the process exit means.
     mergetool: Option<MergeTool>,
     mergetool_load_failed: bool,
+    dismissed_merge_status: Option<String>,
     initial_merge_target: Option<MergeTargetAtLaunch>,
     /// Where each hunk is drawn, as (top, height) relative to the start of the
     /// diff's content, so a take can put the viewport back where it was and
@@ -863,6 +1151,9 @@ pub struct App {
     /// A close request held back while the result holds unsaved work, and the
     /// answer once it has been given.
     quit_guard: bool,
+    /// The prompt above is up for an unresolved Git merge whose target another
+    /// program has changed, so a save there would be refused.
+    quit_target_changed: bool,
     /// Whether the platform menu's Quit has been pointed at the window rather
     /// than at the process. Retried each frame until it takes, because the menu
     /// winit builds may not exist on the first one. See [`crate::menu`].
@@ -891,6 +1182,12 @@ pub struct App {
     /// and a dismissible strip across the diff is too much furniture for that.
     flash: Option<(String, Instant)>,
     last_window_title: Option<String>,
+    /// Where the preferences are kept, and this session's own view of them as
+    /// of its last save -- or as loaded, before the first. Together they are
+    /// how `save` tells a preference this window changed from one another
+    /// window changed in the file meanwhile.
+    settings_file: Option<PathBuf>,
+    last_saved: Settings,
     tx: Sender<Job>,
     rx: Receiver<Job>,
 }
@@ -929,12 +1226,19 @@ impl App {
     pub fn new(delta: Delta, mut settings: Settings, launch: Launch) -> Self {
         let Launch {
             preload,
+            paste_skipped,
+            notices: load_notices,
+            settings_file,
+            settings_before_repairs,
             files,
             watch,
             combine,
             mergetool,
             hotkey,
         } = launch;
+        // Before anything below repairs it: a repair is a change this session
+        // made, and has to win over the stale value still in the file.
+        let last_saved = settings_before_repairs.unwrap_or_else(|| settings.clone());
         let (tx, rx) = channel();
         let mut panels = vec![Panel::empty(), Panel::empty()];
         let mut error = None;
@@ -950,6 +1254,9 @@ impl App {
         // empty file is an ordinary conflict -- both sides added the file -- and
         // it would otherwise read as an empty panel for the next file to claim,
         // putting "ours" where the ancestor belongs.
+        let git_diff = mergetool.is_none() && next_file_slot == 0 && files.len() == 2
+            && std::env::var_os("GIT_DIFF_PATH_COUNTER").is_some()
+            && std::env::var_os("GIT_DIFF_PATH_TOTAL").is_some();
         for (n, f) in files.iter().enumerate() {
             let slot = if mergetool.is_some() {
                 while panels.len() <= n {
@@ -960,9 +1267,7 @@ impl App {
                 let slot = next_file_slot;
                 next_file_slot += 1;
                 if slot >= MAX_PANELS {
-                    error.get_or_insert(format!(
-                        "Only {MAX_PANELS} panels can be opened; remaining files were not loaded."
-                    ));
+                    error.get_or_insert(not_loaded_notice(&files[n..]));
                     break;
                 }
                 while panels.len() <= slot {
@@ -970,11 +1275,26 @@ impl App {
                 }
                 slot
             };
-            if let Err(e) = panels[slot].bind(f.clone()) {
+            let bound = if git_diff {
+                panels[slot].bind_git_diff_input(f.clone(), n, &files[1 - n])
+            } else {
+                panels[slot].bind(f.clone())
+            };
+            if let Err(e) = bound {
                 mergetool_load_failed |= mergetool.is_some();
                 error.get_or_insert(e);
             }
-            panels[slot].watch = watch;
+            panels[slot].watch = watch && panels[slot].path.is_some();
+        }
+        // `git difftool --dir-diff` hands over two folders. Each would be
+        // reported alone as "is a folder", which says nothing about the pair or
+        // about the flag that caused it, so the pair gets its own sentence.
+        if mergetool.is_none() && files.len() == 2 && files.iter().all(|f| f.is_dir()) {
+            error = Some(
+                "Both arguments are folders. delgui compares one pair of files at a time; \
+                 from Git, run git difftool without --dir-diff."
+                    .into(),
+            );
         }
         let initial_merge_target = mergetool
             .as_ref()
@@ -983,29 +1303,25 @@ impl App {
             p.resniff();
         }
         // An explicitly opened empty file is still an input. Only untouched
-        // paste slots wait for the first comparison request.
-        let compared = !mergetool_load_failed && panels.iter().take(2).all(|p| !p.is_empty());
+        // paste slots wait for the first comparison request -- and a side that
+        // is not text has nothing to compare at all.
+        let compared = !mergetool_load_failed
+            && panels.iter().take(2).all(|p| !p.is_empty() && p.not_text.is_none());
         let themes = delta.syntax_themes();
         let syntax_theme_reset = settings.sanitise_syntax_theme(&themes);
         let gitconfig = config::discover(None);
         let available_features: BTreeSet<_> = gitconfig.selectable_features().into_iter().collect();
-        let (features, features_reset) = if settings.inherit_gitconfig {
+        let (features, features_gone): (BTreeSet<String>, Vec<&String>) = if settings.inherit_gitconfig {
             settings.features.as_ref().map_or_else(
-                || (gitconfig.active.iter().cloned().collect(), false),
+                || (gitconfig.active.iter().cloned().collect(), Vec::new()),
                 |saved| {
-                    let selected: BTreeSet<_> = saved
-                        .iter()
-                        .filter(|name| available_features.contains(*name))
-                        .cloned()
-                        .collect();
-                    (
-                        selected,
-                        saved.iter().any(|name| !available_features.contains(name)),
-                    )
+                    let (kept, gone): (Vec<_>, Vec<_>) =
+                        saved.iter().partition(|name| available_features.contains(*name));
+                    (kept.into_iter().cloned().collect(), gone)
                 },
             )
         } else {
-            (BTreeSet::new(), false)
+            (BTreeSet::new(), Vec::new())
         };
         let installed = (
             settings.ui_font.clone(),
@@ -1014,18 +1330,22 @@ impl App {
             settings.ui_pt,
             settings.mono_pt,
         );
-        let mut startup_notices = Vec::new();
+        let mut startup_notices = load_notices;
         if syntax_theme_reset {
             startup_notices.push(if settings.inherit_gitconfig {
                 "The saved delta syntax theme is no longer available, so delgui returned to your gitconfig."
             } else {
                 "The saved delta syntax theme is no longer available, so delgui returned to delta's default."
-            });
+            }.into());
         }
-        if features_reset {
-            startup_notices.push(
-                "A saved delta feature is no longer defined by your gitconfig, so it was disabled.",
-            );
+        if let Some(notice) = features_gone_notice(&features_gone) {
+            startup_notices.push(notice);
+        }
+        if let Some(Err(message)) = &hotkey {
+            startup_notices.push(message.clone());
+        }
+        if paste_skipped {
+            startup_notices.push("The clipboard held no text, so --paste was skipped.".into());
         }
         let notice = (!startup_notices.is_empty()).then(|| startup_notices.join(" "));
 
@@ -1067,10 +1387,13 @@ impl App {
             catalog: Vec::new(),
             catalog_rx: Some(catalog_rx),
             probe: None,
+            fonts_replaced: None,
             settings,
             themes,
+            known_languages: None,
             gitconfig,
             features,
+            features_set_aside: None,
             show_settings,
             show_help: false,
             cache: HashMap::new(),
@@ -1082,12 +1405,15 @@ impl App {
             error: None,
             startup_error: error,
             notice,
+            reported_warnings: BTreeSet::new(),
             columns: 120,
             pending_resize: None,
             pending_edit: None,
             pending_reload: None,
+            folders_checked: Instant::now(),
             watcher: None,
             hotkey,
+            pending_panel_pastes: Vec::new(),
             panel_rects: Vec::new(),
             compared,
             revision: 0,
@@ -1101,6 +1427,8 @@ impl App {
             undo: VecDeque::new(),
             redo: Vec::new(),
             undo_bytes: 0,
+            takes_cleared_by_edit: false,
+            baseline_before_result: None,
             hunk_boxes: Vec::new(),
             hunk_control_height: None,
             hunk_cursor: 0,
@@ -1115,6 +1443,7 @@ impl App {
             pending_offset: None,
             restore_offset: None,
             quit_guard: false,
+            quit_target_changed: false,
             quit_menu_guarded: false,
             closing: false,
             destructive: None,
@@ -1126,8 +1455,11 @@ impl App {
             pending_modal_focus_restore: None,
             flash: None,
             last_window_title: None,
+            settings_file,
+            last_saved,
             mergetool,
             mergetool_load_failed,
+            dismissed_merge_status: None,
             initial_merge_target,
             tx,
             rx,
@@ -1146,14 +1478,26 @@ impl App {
             // conflict markers.
             app.start_result(Some(0));
         }
-        if let Some(tool) = &app.mergetool && !app.mergetool_load_failed {
-            app.notice = Some(format!(
-                "Resolving {} for git. The result starts with the ancestor; take changes or edit it before saving. {} writes the result to Git’s target; quitting without saving leaves the conflict unresolved.",
-                tool.merged.display(),
-                keys::save_label(),
-            ));
-        }
         app
+    }
+
+    /// The preferences as this window would save them now.
+    fn persisted(&self) -> Settings {
+        Settings {
+            side_by_side: self.opts.side_by_side,
+            line_numbers: self.opts.line_numbers,
+            wrap: self.opts.wrap,
+            hunk_headers: self.opts.hunk_headers,
+            whitespace: self.opts.whitespace,
+            granularity: self.opts.granularity,
+            ignore_blank_lines: self.opts.ignore_blank_lines,
+            ignore_cr_at_eol: self.opts.ignore_cr_at_eol,
+            syntax_theme: self.opts.syntax_theme.clone(),
+            inherit_gitconfig: self.opts.inherit_gitconfig,
+            features: Some(self.features.iter().cloned().collect()),
+            settings_open: self.show_settings,
+            ..self.settings.clone()
+        }
     }
 
     // ---- comparison ------------------------------------------------------
@@ -1184,6 +1528,9 @@ impl App {
 
     fn panel_label(&self, i: usize) -> String {
         let panel = &self.panels[i];
+        if let Some(label) = &panel.git_diff_label {
+            return label.clone();
+        }
         let name = panel.name();
         let duplicate = panel.path.is_some()
             && self
@@ -1191,16 +1538,12 @@ impl App {
                 .iter()
                 .enumerate()
                 .any(|(j, other)| j != i && other.path.is_some() && other.name() == name);
-        if duplicate {
-            let parent = panel
-                .path
-                .as_deref()
-                .and_then(Path::parent)
-                .map_or_else(|| ".".into(), |p| p.display().to_string());
-            format!("{name} — {parent}")
-        } else {
-            name
+        if duplicate && let Some(parent) = panel.path.as_deref().and_then(Path::parent)
+            && !parent.as_os_str().is_empty()
+        {
+            return format!("{name} — {}", parent.display());
         }
+        name
     }
 
     fn window_title(&self) -> String {
@@ -1229,21 +1572,16 @@ impl App {
         }
     }
 
+    fn effective_context(&self) -> Context {
+        if self.merging() { Context::Tight } else { self.settings.context }
+    }
+
     fn effective_options(&self) -> Options {
         let merging = self.merging();
-        let mut extra_args = self.opts.extra_args.clone();
-        // Wrap off already has an explicit zero limit. On needs an override
-        // only when config disables it; retain any positive configured limit.
-        if self.opts.wrap && self.opts.inherit_gitconfig
-            && !self.gitconfig.inherited_view_modes(self.features.iter().map(String::as_str)).wrap
-        {
-            extra_args.push("--wrap-max-lines=2".into());
-        }
         Options {
             width: self.columns as u16,
             default_language: self.resolve_language(),
             features: self.features.iter().cloned().collect(),
-            extra_args,
             // Forced here rather than on `self.opts`, which `save` persists
             // verbatim: building a result once would otherwise rewrite the
             // user's own toolbar defaults for good.
@@ -1260,11 +1598,7 @@ impl App {
             // Zero while merging, because at git's default of three a
             // thirteen-line file with four independent changes is one hunk -- a
             // single take for the whole file, which is no way to pick anything.
-            context: if merging {
-                0
-            } else {
-                self.settings.context.lines()
-            },
+            context: self.effective_context().lines(),
             // Ignoring differences is a way of reading a diff, and merge mode is
             // not reading: a take splices a hunk's lines wholesale, and
             // `merge::verify` requires everything between the hunks to be
@@ -1293,6 +1627,7 @@ impl App {
             shown: self.shown,
             reference_revision: self.panels[self.reference].revision,
             shown_revision: self.panels[self.shown].revision,
+            context: self.effective_context(),
             args: self.effective_options().fingerprint(),
         }
     }
@@ -1356,9 +1691,12 @@ impl App {
             }
         }
         // A render of the preserved snapshot cannot recover a failed reload.
-        // It also must not clear that failure's actionable banner.
+        // It also must not clear that failure's actionable banner. A side that
+        // is not text has no snapshot at all, only an empty buffer standing in.
         let (reference, shown) = self.pair();
-        if self.panels[reference].disk_stale || self.panels[shown].disk_stale {
+        if self.panels[reference].disk_stale || self.panels[shown].disk_stale
+            || self.pair_not_text().is_some()
+        {
             self.requested = false;
             return;
         }
@@ -1512,6 +1850,7 @@ impl App {
                     if let Some(problem) = &cached.problem {
                         self.notice = Some(problem.clone());
                     }
+                    self.report_delta_warnings(&cached.warnings);
                     eprintln!(
                         "delgui: render completed in {} ms ({} rows, {} differences)",
                         elapsed.as_millis(),
@@ -1532,18 +1871,75 @@ impl App {
         }
     }
 
+    /// Put what delta said during a successful render in front of the user,
+    /// once per distinct text.
+    ///
+    /// Once, because delta says it again on every render -- each keystroke --
+    /// and a notice that returns the moment it is dismissed is not dismissible.
+    /// Appended to a notice already up rather than replacing it, since the one
+    /// there may be the reason a take control is missing.
+    fn report_delta_warnings(&mut self, warnings: &[String]) {
+        let fresh: Vec<&String> = warnings
+            .iter()
+            .filter(|warning| self.reported_warnings.insert((*warning).clone()))
+            .collect();
+        if fresh.is_empty() {
+            return;
+        }
+        eprintln!("delgui: delta rendered with {} warning(s)", fresh.len());
+        let said = fresh.iter().map(|warning| warning.as_str()).collect::<Vec<_>>().join(" ");
+        let text = format!("delta rendered this with a warning: {said}");
+        self.notice = Some(match self.notice.take() {
+            Some(existing) => format!("{existing} {text}"),
+            None => text,
+        });
+    }
+
     fn shown_diff(&self) -> Option<&Cached> {
         self.cache.get(&self.shown)
+    }
+
+    /// Replace Git's anonymous pipe names with the panels the reader actually
+    /// compared. Start at the first hunk so even content resembling a file
+    /// header, CRLF lines and Git's missing-final-newline markers survive intact.
+    fn clipboard_diff(&self) -> Option<String> {
+        let cached = self.shown_diff().filter(|_| self.is_fresh())?;
+        if cached.patch.is_empty() {
+            return None;
+        }
+        let mut text = format!(
+            "--- {} (baseline) · {}\n+++ {} (candidate) · {}\n",
+            title(self.reference), self.panels[self.reference].name().replace(['\r', '\n', '\t'], " "),
+            title(self.shown), self.panels[self.shown].name().replace(['\r', '\n', '\t'], " "),
+        );
+        let patch = String::from_utf8_lossy(&cached.patch);
+        if let Some((_, hunks)) = patch.split_once("\n@@ ") {
+            text.push_str("@@ ");
+            text.push_str(hunks);
+        } else {
+            // Git treats text containing NUL as binary and emits no line hunks.
+            text.push_str("Files differ without a text hunk.\n");
+        }
+        Some(text)
     }
 
     /// Whether what is on screen was rendered from what is in the panels now.
     fn is_fresh(&self) -> bool {
         let (reference, shown) = self.pair();
-        if self.panels[reference].disk_stale || self.panels[shown].disk_stale {
+        if self.panels[reference].disk_stale || self.panels[shown].disk_stale
+            || self.pair_not_text().is_some()
+        {
             return false;
         }
         let key = self.current_key();
         self.cache.get(&self.shown).is_some_and(|c| c.key == key)
+    }
+
+    /// The file behind a side of the pair on screen that is not text, if either
+    /// is. While this holds there is nothing to render and nothing to claim.
+    fn pair_not_text(&self) -> Option<&str> {
+        let (reference, shown) = self.pair();
+        [reference, shown].into_iter().find_map(|i| self.panels[i].not_text.as_deref())
     }
 
     fn auto_renders(&self) -> bool {
@@ -1796,9 +2192,15 @@ impl App {
             return;
         }
         let removed_result = self.panels.get(i).is_some_and(|p| p.result);
+        // Only while the result is still the baseline: a baseline chosen by
+        // hand since then is the user's, and is not to be overruled.
+        let restore = (removed_result && self.reference == i)
+            .then_some(self.baseline_before_result)
+            .flatten();
         self.panels.remove(i);
         if removed_result {
             self.building_result = false;
+            self.baseline_before_result = None;
             self.begin_result_generation();
         }
         // Cached diffs are keyed by index, which the removal has shifted.
@@ -1812,6 +2214,19 @@ impl App {
                 *pointer -= 1;
             }
         }
+        // The remembered baseline follows its panel, and is forgotten with it.
+        self.baseline_before_result = match self.baseline_before_result {
+            Some(b) if b == i => None,
+            Some(b) if b > i => Some(b - 1),
+            other => other,
+        };
+        // Removing the result is the one removal with a right answer for the
+        // new baseline. The shift above lands on the result's neighbour, so
+        // with A, B and C open the comparison silently became "C vs A", drawn
+        // the other way round from the one the result was started in.
+        if let Some(b) = restore {
+            self.reference = if b > i { b - 1 } else { b };
+        }
         self.normalize();
         self.focus_panel = Some(self.focused);
     }
@@ -1821,6 +2236,12 @@ impl App {
         self.cache.clear();
         self.touch();
         self.normalize();
+    }
+
+    fn show_candidate(&mut self, i: usize) {
+        self.shown = i;
+        self.reveal_panel = (!self.panels[i].result).then_some(i);
+        self.reveal_pair = Some(i);
     }
 
     /// Compare the same two panels the other way round.
@@ -1855,8 +2276,8 @@ impl App {
         self.set_reference(shown);
     }
 
-    fn paste_into_new_panel(&mut self) {
-        let Some(text) = crate::clipboard_text() else {
+    fn paste_into_new_panel(&mut self, text: Option<String>) {
+        let Some(text) = text else {
             self.notice = Some(
                 "The clipboard holds no text. delgui compares text; images and files \
                  have to be dropped onto a panel instead."
@@ -1883,7 +2304,9 @@ impl App {
         self.panels[slot].text = text;
         self.panels[slot].resniff();
         self.touch_panel(slot);
-        self.shown = slot;
+        if slot != self.reference {
+            self.show_candidate(slot);
+        }
         self.focused = slot;
         self.focus_panel = Some(slot);
         self.compared = true;
@@ -1933,7 +2356,7 @@ impl App {
         self.touch_panel(slot);
         self.building_result = true;
         self.compared = true;
-        self.set_reference(slot);
+        self.make_result_baseline(slot);
         if let Some(i) = (0..self.panels.len())
             .find(|&i| i != slot && self.panels[i].text != self.panels[slot].text)
         {
@@ -1962,8 +2385,16 @@ impl App {
     fn resume_result(&mut self, i: usize) {
         if self.panels.get(i).is_some_and(|p| p.result) {
             self.building_result = true;
-            self.set_reference(i);
+            self.make_result_baseline(i);
         }
+    }
+
+    /// Make the result the baseline, remembering the one it displaces.
+    fn make_result_baseline(&mut self, result: usize) {
+        if self.reference != result {
+            self.baseline_before_result = Some(self.reference);
+        }
+        self.set_reference(result);
     }
 
     /// Write a candidate's version of one difference into the result.
@@ -2025,6 +2456,7 @@ impl App {
         self.panels[i].resniff();
         self.panels[i].edited = self.panels[i].path.is_some();
         self.panels[i].dirty = true;
+        self.takes_cleared_by_edit |= !self.undo.is_empty() || !self.redo.is_empty();
         self.clear_result_history();
         self.touch_edit(i);
     }
@@ -2039,6 +2471,7 @@ impl App {
             after,
         });
         self.redo.clear();
+        self.takes_cleared_by_edit = false;
         while self.undo.len() > UNDO_DEPTH || self.undo_bytes > UNDO_BYTES {
             match self.undo.pop_front() {
                 Some(dropped) => self.undo_bytes -= dropped.before.len() + dropped.after.len(),
@@ -2056,6 +2489,31 @@ impl App {
     fn begin_result_generation(&mut self) {
         self.result_generation = self.result_generation.wrapping_add(1);
         self.clear_result_history();
+        self.takes_cleared_by_edit = false;
+    }
+
+    /// Why Undo has nothing to undo, for its disabled tooltip.
+    fn undo_unavailable_reason(&self) -> &'static str {
+        if self.takes_cleared_by_edit {
+            "Editing the result cleared the take history"
+        } else {
+            "Nothing taken yet"
+        }
+    }
+
+    /// Why a result cannot be started right now, if it cannot.
+    ///
+    /// The second case used to be discovered only after choosing a starting
+    /// point from the menu, while `+ Panel` beside it was already disabled for
+    /// the same reason.
+    fn combine_unavailable_reason(&self) -> Option<&'static str> {
+        if self.mergetool_load_failed {
+            Some("A Git merge input failed to load. Close this window and retry the merge.")
+        } else if self.result_panel().is_none() && self.panels.len() >= MAX_PANELS {
+            Some(PANELS_FULL)
+        } else {
+            None
+        }
     }
 
     fn undo_take(&mut self, ctx: &egui::Context) {
@@ -2137,13 +2595,15 @@ impl App {
         let known = self.result_save_target(i);
         let path = match known {
             Some(p) if !ask => p,
-            _ => match rfd::FileDialog::new()
-                .set_file_name(self.suggested_file_name())
-                .save_file()
-            {
-                Some(p) => p,
-                None => return false,
-            },
+            _ => {
+                let (name, folder) = self.save_dialog_start(i);
+                let mut dialog = rfd::FileDialog::new().set_file_name(name);
+                if let Some(folder) = folder {
+                    dialog = dialog.set_directory(folder);
+                }
+                let Some(path) = dialog.save_file() else { return false };
+                path
+            }
         };
         // Saving over an input would leave that panel showing text the file no
         // longer holds, and take the difference it was there to show with it.
@@ -2192,68 +2652,9 @@ impl App {
         let export_only = self.mergetool.as_ref().is_some_and(|tool| {
             explicit_destination && !paths_refer_to_same_file(&path, &tool.merged)
         });
-        let conflict_recovery = if self.mergetool.is_some() {
-            "Use Export copy… to preserve both versions, or choose Git's exact target there to confirm replacing it."
-        } else {
-            "Use Save as… to choose or confirm a destination."
-        };
-
-        // Git's target can change while the first merge is being assembled.
-        // There is no last-save snapshot yet, so compare it with what was there
-        // when this window opened before a plain Save replaces anything.
-        if self.mergetool.is_some() && !explicit_destination
-            && self.panels[i].saved_snapshot.is_none()
-        {
-            match self.initial_merge_target.as_ref().map(|initial| initial.still_matches(&path)) {
-                Some(Ok(true)) => {}
-                Some(Ok(false)) => {
-                    self.error = Some(format!(
-                        "{} changed outside delgui after this merge window opened. Nothing was overwritten. {conflict_recovery}",
-                        path.display(),
-                    ));
-                    return false;
-                }
-                Some(Err(error)) => {
-                    self.error = Some(format!(
-                        "Could not verify {} before its first save: {error}. Nothing was overwritten. {conflict_recovery}",
-                        path.display(),
-                    ));
-                    return false;
-                }
-                None => {
-                    self.error = Some("Could not verify Git's merge target before saving. Nothing was overwritten.".into());
-                    return false;
-                }
-            }
-        }
-
-        // A native Save As dialog owns overwrite confirmation. A later plain
-        // Save does not, so compare the destination with the exact bytes this
-        // process last put there before replacing anything.
-        if !explicit_destination
-            && self.panels[i]
-                .saved_to
-                .as_deref()
-                .is_some_and(|saved| paths_refer_to_same_file(saved, &path))
-            && let Some(snapshot) = self.panels[i].saved_snapshot.as_deref()
-        {
-            match std::fs::read(&path) {
-                Ok(current) if current == snapshot.as_bytes() => {}
-                Ok(_) => {
-                    self.error = Some(format!(
-                        "{} changed outside delgui after the last save. Nothing was overwritten. {conflict_recovery}",
-                        path.display(),
-                    ));
-                    return false;
-                }
-                Err(e) => {
-                    self.error = Some(format!(
-                        "Could not verify {} before saving: {e}. Nothing was overwritten. {conflict_recovery}",
-                        path.display(),
-                    ));
-                    return false;
-                }
-            }
+        if !explicit_destination && let Some(refusal) = self.plain_save_refusal(i, &path) {
+            self.error = Some(refusal);
+            return false;
         }
 
         match atomic_write(&path, self.panels[i].text.as_bytes()) {
@@ -2292,6 +2693,77 @@ impl App {
         }
     }
 
+    /// Why a plain Save must not replace `path`: it holds something this window
+    /// did not put there. `None` means the save may go ahead.
+    ///
+    /// Asked by the save itself, and by the quit prompt before it offers to
+    /// save -- which is why it is a question rather than a step of the write.
+    fn plain_save_refusal(&self, i: usize, path: &Path) -> Option<String> {
+        let conflict_recovery = if self.mergetool.is_some() {
+            "Use Export copy… to preserve both versions, or choose Git's exact target there to confirm replacing it."
+        } else {
+            "Use Save as… to choose or confirm a destination."
+        };
+
+        // Git's target can change while the first merge is being assembled.
+        // There is no last-save snapshot yet, so compare it with what was there
+        // when this window opened before a plain Save replaces anything.
+        if self.mergetool.is_some() && self.panels[i].saved_snapshot.is_none() {
+            return match self.initial_merge_target.as_ref().map(|initial| initial.still_matches(path)) {
+                Some(Ok(true)) => None,
+                Some(Ok(false)) => Some(format!(
+                    "{} changed outside delgui after this merge window opened. Nothing was overwritten. {conflict_recovery}",
+                    path.display(),
+                )),
+                Some(Err(error)) => Some(format!(
+                    "Could not verify {} before its first save: {error}. Nothing was overwritten. {conflict_recovery}",
+                    path.display(),
+                )),
+                None => Some("Could not verify Git's merge target before saving. Nothing was overwritten.".into()),
+            };
+        }
+
+        // A native Save As dialog owns overwrite confirmation. A later plain
+        // Save does not, so compare the destination with the exact bytes this
+        // process last put there before replacing anything.
+        if self.panels[i]
+            .saved_to
+            .as_deref()
+            .is_some_and(|saved| paths_refer_to_same_file(saved, path))
+            && let Some(snapshot) = self.panels[i].saved_snapshot.as_deref()
+        {
+            return match std::fs::read(path) {
+                Ok(current) if current == snapshot.as_bytes() => None,
+                Ok(_) => Some(format!(
+                    "{} changed outside delgui after the last save. Nothing was overwritten. {conflict_recovery}",
+                    path.display(),
+                )),
+                Err(e) => Some(format!(
+                    "Could not verify {} before saving: {e}. Nothing was overwritten. {conflict_recovery}",
+                    path.display(),
+                )),
+            };
+        }
+        None
+    }
+
+    /// Whether a save to Git's target would be refused right now.
+    fn merge_target_changed_outside(&self) -> bool {
+        self.mergetool
+            .as_ref()
+            .zip(self.result_panel())
+            .is_some_and(|(tool, i)| self.plain_save_refusal(i, &tool.merged).is_some())
+    }
+
+    fn shared_input_directory(&self) -> Option<PathBuf> {
+        let mut parents = self.panels.iter().filter_map(|p| p.path.as_deref()).map(|p| {
+            let parent = p.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            parent.canonicalize().ok()
+        });
+        let first = parents.next()??;
+        parents.all(|parent| parent.as_ref() == Some(&first)).then_some(first)
+    }
+
     /// `config_after.merged.rs` -- never one of the inputs' own names.
     fn suggested_file_name(&self) -> String {
         let source = self
@@ -2299,17 +2771,39 @@ impl App {
             .get(self.shown)
             .and_then(|p| p.path.as_ref())
             .or_else(|| self.panels.iter().find_map(|p| p.path.as_ref()));
-        let Some(path) = source else {
-            return "result.txt".into();
-        };
-        let stem = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "result".into());
-        match path.extension() {
-            Some(ext) => format!("{stem}.merged.{}", ext.to_string_lossy()),
-            None => format!("{stem}.merged"),
+        match source {
+            Some(path) => tagged_file_name(path, "merged"),
+            None => "result.txt".into(),
         }
+    }
+
+    /// The name and folder a save dialog for result `i` opens with.
+    ///
+    /// Whatever the result is already tied to comes first. For Git that is the
+    /// file being resolved: an export is a copy of *that*, so it is named after
+    /// it and offered beside it -- the shown candidate is one of Git's temporary
+    /// side files (`notes_REMOTE_15745.txt`), and the refusal that sends people
+    /// to this dialog tells them to pick Git's target there. For a result
+    /// saved before, it is that file: "Save as…" used to suggest
+    /// `<candidate>.merged.<ext>` again, so pressing Save wrote a second file
+    /// and silently moved the result to it.
+    fn save_dialog_start(&self, i: usize) -> (String, Option<PathBuf>) {
+        let folder = |path: &Path| {
+            path.parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+                .canonicalize()
+                .ok()
+        };
+        if let Some(tool) = &self.mergetool {
+            return (tagged_file_name(&tool.merged, "copy"), folder(&tool.merged));
+        }
+        if let Some(saved) = &self.panels[i].saved_to
+            && let Some(name) = saved.file_name()
+        {
+            return (name.to_string_lossy().into_owned(), folder(saved));
+        }
+        (self.suggested_file_name(), self.shared_input_directory())
     }
 
     // ---- files -----------------------------------------------------------
@@ -2336,6 +2830,9 @@ impl App {
                 self.compared = true;
                 self.focused = i;
                 self.focus_panel = Some(i);
+                if i != self.reference {
+                    self.show_candidate(i);
+                }
             }
             Err(e) => self.error = Some(e),
         }
@@ -2411,6 +2908,10 @@ impl App {
             failed
         };
         for (path, error) in failed {
+            // A file whose whole folder was removed cannot be registered again,
+            // and no reload is ever attempted for it -- so unlike a deleted
+            // file, it used to leave the diff claiming to be current.
+            let gone = !path.exists();
             // Clearing the request is deliberate. Otherwise every repaint
             // retries the same failed registration and recreates the notice
             // immediately after it is dismissed. Re-checking the menu item is
@@ -2418,9 +2919,24 @@ impl App {
             for panel in self.panels.iter_mut() {
                 if panel.path.as_ref() == Some(&path) {
                     panel.watch = false;
+                    // The same state a failed reload leaves: the snapshot is
+                    // kept and stops vouching for the file. An edited panel
+                    // never did vouch for it.
+                    panel.disk_stale |= gone && !panel.edited;
                 }
             }
-            self.notice = Some(format!("Cannot watch {}: {error}", path.display()));
+            if gone {
+                let name = path.file_name().map_or_else(
+                    || path.display().to_string(), |name| name.to_string_lossy().into_owned(),
+                );
+                eprintln!("delgui: a followed file and its folder are gone; its snapshot was kept");
+                self.error = Some(format!(
+                    "{name} and its folder are gone, so it is no longer followed. The last \
+                     readable version is still shown; Reload from disk retries it."
+                ));
+            } else {
+                self.notice = Some(format!("Cannot watch {}: {error}", path.display()));
+            }
         }
     }
 
@@ -2487,6 +3003,31 @@ impl App {
         });
     }
 
+    /// Ask for a reload of any followed panel whose folder has gone, so the
+    /// ordinary failed-reload path says so. See [`WATCH_LIVENESS`] for why
+    /// this one question is asked on a timer rather than answered by an event.
+    fn check_followed_folders(&mut self, ctx: &egui::Context) {
+        // The panels a reload would be attempted for, and has not failed for.
+        let followed = |p: &&Panel| p.watch && !p.edited && !p.disk_stale;
+        if !self.panels.iter().any(|p| followed(&p) && p.path.is_some()) {
+            return;
+        }
+        // Following is otherwise silent between events, so this is what keeps
+        // the question being asked while nothing else redraws the window.
+        ctx.request_repaint_after(WATCH_LIVENESS);
+        if self.folders_checked.elapsed() < WATCH_LIVENESS {
+            return;
+        }
+        self.folders_checked = Instant::now();
+        let gone = self.panels.iter().filter(followed).filter_map(|p| p.path.as_deref()).any(|path| {
+            let folder = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            !folder.is_dir()
+        });
+        if gone {
+            self.pending_reload.get_or_insert_with(Instant::now);
+        }
+    }
+
     /// Panels a drop would land in, in order. Empty means the pointer is not
     /// over a panel, and the drop is refused rather than guessed at.
     fn drop_targets(&self, ctx: &egui::Context, count: usize) -> Vec<usize> {
@@ -2527,10 +3068,7 @@ impl App {
             return;
         }
         if targets.len() < files.len() {
-            self.notice = Some(format!(
-                "This drop has {} files but only {} available panel slots. Nothing was loaded; drop fewer files or start at an earlier panel.",
-                files.len(), targets.len(),
-            ));
+            self.notice = Some(drop_too_large_notice(files.len(), targets.len()));
             return;
         }
         let loads = targets.into_iter().zip(files).collect();
@@ -2549,12 +3087,50 @@ impl App {
                 && !self.opts.side_by_side && inherited.line_numbers);
         if self.opts.inherit_gitconfig && disables_inherited_mode {
             self.opts.inherit_gitconfig = false;
-            self.features.clear();
-            self.notice = Some(
-                "The view controls now override your gitconfig; config inheritance was turned off."
-                    .into(),
-            );
+            self.set_aside_features();
+            self.notice = Some(VIEW_OVERRIDES_GITCONFIG.into());
         }
+    }
+
+    /// Gitconfig inheritance went off: no preset applies, but which ones were
+    /// ticked is remembered for when it comes back.
+    fn set_aside_features(&mut self) {
+        self.features_set_aside = Some(std::mem::take(&mut self.features));
+    }
+
+    /// Gitconfig inheritance came back on: put everything that depends on it
+    /// back in step with the diff it will now produce.
+    ///
+    /// Three things used not to follow. The presets went back to the
+    /// gitconfig's own list, discarding what had been ticked before the toolbar
+    /// switched inheritance off. The notice saying it had been switched off
+    /// stayed on screen. And the toolbar went on showing the mode that had
+    /// caused the override, beside a diff drawn in the gitconfig's.
+    fn resume_gitconfig(&mut self) {
+        let selectable = self.gitconfig.selectable_features();
+        self.features = match self.features_set_aside.take() {
+            Some(chosen) => chosen.into_iter().filter(|name| selectable.contains(name)).collect(),
+            None => self.gitconfig.active.iter().cloned().collect(),
+        };
+        if self.notice.as_deref() == Some(VIEW_OVERRIDES_GITCONFIG) {
+            self.notice = None;
+        }
+        self.adopt_inherited_view_modes();
+    }
+
+    /// Raise the toolbar's toggles to what the gitconfig will draw regardless.
+    ///
+    /// delta has no flag that says no to an inherited `side-by-side`, nor to
+    /// inherited line numbers outside it, so with inheritance on an "off"
+    /// button there is not a choice -- it is a wrong label. Wrap is left alone:
+    /// both of its positions are stated to delta outright.
+    fn adopt_inherited_view_modes(&mut self) {
+        if !self.opts.inherit_gitconfig {
+            return;
+        }
+        let inherited = self.gitconfig.inherited_view_modes(self.features.iter().map(String::as_str));
+        self.opts.side_by_side |= inherited.side_by_side;
+        self.opts.line_numbers |= !self.opts.side_by_side && inherited.line_numbers;
     }
 
     fn capture_keys(&self, ctx: &egui::Context) -> Vec<Action> {
@@ -2579,8 +3155,12 @@ impl App {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context, actions: Vec<Action>) {
+        let pastes = std::mem::take(&mut self.pending_panel_pastes);
         if self.modal_active() {
             return;
+        }
+        for text in pastes {
+            self.paste_into_new_panel(Some(text));
         }
         let typing = ctx.text_edit_focused();
         for action in actions {
@@ -2598,12 +3178,10 @@ impl App {
                     let victim = self.shown;
                     self.request_destructive(DestructiveAction::Remove(victim));
                 }
-                Action::PasteIntoNewPanel => self.paste_into_new_panel(),
+                Action::PasteIntoNewPanel => self.paste_into_new_panel(crate::clipboard_text()),
                 Action::ShowDiff(i) => {
                     if i < self.panels.len() && i != self.reference {
-                        self.shown = i;
-                        self.reveal_panel = (!self.panels[i].result).then_some(i);
-                        self.reveal_pair = Some(i);
+                        self.show_candidate(i);
                     }
                 }
                 Action::MakeReference => {
@@ -2685,6 +3263,38 @@ impl App {
             .result_panel()
             .is_some_and(|i| self.result_is_saved_to(i, &tool.merged));
         tool.resolved.store(resolved, Ordering::Relaxed);
+    }
+
+    fn update_merge_status(&self, ctx: &egui::Context) {
+        self.publish_resolution();
+        if self.mergetool.is_some()
+            && self.result_panel().is_some_and(|i| {
+                let panel = &self.panels[i];
+                panel.saved_to.is_some() && !panel.dirty
+            })
+        {
+            ctx.request_repaint_after(MERGE_STATUS_REFRESH);
+        }
+    }
+
+    fn merge_status(&self) -> Option<String> {
+        let tool = self.mergetool.as_ref()?;
+        let i = self.result_panel()?;
+        let target = tool.merged.display();
+        // The frame already checked the target stamp in publish_resolution.
+        // Result editing happens before this banner is drawn, so also check
+        // the local dirty bit for a change in this same frame.
+        let panel = &self.panels[i];
+        let message = if panel.saved_to.is_some() && !panel.dirty && tool.resolved.load(Ordering::Relaxed) {
+            format!("Saved {target}. Close this window to return to Git.")
+        } else if panel.saved_to.is_some() && !panel.dirty {
+            format!("Git’s target {target} changed on disk. Check the file before saving again.")
+        } else if panel.saved_to.is_none() && self.result_matches_seed && self.undo.is_empty() {
+            format!("Resolving {target} for Git. Take changes or edit the result, then save before closing.")
+        } else {
+            format!("Unsaved changes for {target}. Save the result before returning to Git.")
+        };
+        Some(message)
     }
 
     fn result_is_saved_to(&self, i: usize, target: &Path) -> bool {
@@ -2774,11 +3384,15 @@ impl App {
         }
     }
 
-    fn poll_hotkey(&mut self, ctx: &egui::Context) {
-        let fired = self.hotkey.as_ref().is_some_and(Hotkey::fired);
-        if fired && !self.modal_active() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            self.paste_into_new_panel();
+    fn apply_global_captures(&mut self, ctx: &egui::Context, captures: Vec<Option<String>>) {
+        if captures.is_empty() || self.modal_active() {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        for text in captures {
+            self.paste_into_new_panel(text);
         }
     }
 
@@ -2787,6 +3401,18 @@ impl App {
     /// Bring egui and delta in line with the settings, and only when they have
     /// actually changed: rebuilding fonts throws away the whole glyph atlas.
     fn sync_appearance(&mut self, ctx: &egui::Context) {
+        // The faces handed to `set_fonts` last pass are live as of this one,
+        // and with them a new glyph atlas. Everything shaped or measured
+        // against the old one goes now -- not when `set_fonts` was called,
+        // which is a pass too early: the diff was reshaped with the outgoing
+        // faces and drew every glyph as some other glyph from then on, and the
+        // "not monospaced" warning described the font before the one chosen.
+        if self.fonts_replaced.is_some_and(|pass| ctx.cumulative_pass_nr() > pass) {
+            self.fonts_replaced = None;
+            ui::font_definitions_replaced(ctx);
+            self.prepared = None;
+            self.probe = None;
+        }
         let want = (
             self.settings.ui_font.clone(),
             self.settings.ui_font_strong.clone(),
@@ -2803,8 +3429,9 @@ impl App {
                     want.1.as_ref(),
                     want.2.as_ref(),
                 ));
-                ui::font_definitions_replaced(ctx);
-                self.probe = None; // measure again once the new faces are live
+                self.fonts_replaced = Some(ctx.cumulative_pass_nr());
+                // Nothing else guarantees the pass that puts them to use.
+                ctx.request_repaint();
             }
             ctx.all_styles_mut(|s| crate::theme::type_scale(s, want.3, want.4));
             self.installed = want;
@@ -2840,7 +3467,9 @@ impl App {
         let t = ui::tokens(ui);
         let ready = {
             let (a, b) = self.pair();
-            (!self.panels[a].is_empty() || !self.panels[b].is_empty()) && !self.mergetool_load_failed
+            (!self.panels[a].is_empty() || !self.panels[b].is_empty())
+                && !self.mergetool_load_failed
+                && self.pair_not_text().is_none()
         };
         let busy = self.in_flight.is_some();
         let label = if busy { "Rendering…" } else { "Compare" };
@@ -2924,7 +3553,7 @@ impl App {
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         if ui::ghost_enabled(ui, "+ Panel", can_add_panel)
-                            .on_disabled_hover_text("All six panels are in use")
+                            .on_disabled_hover_text(PANELS_FULL)
                             .clicked()
                         {
                             add_panel = true;
@@ -3055,12 +3684,11 @@ impl App {
                                 let panel = &self.panels[i];
                                 let edited = panel.edited;
                                 let disk_stale = panel.disk_stale;
-                                let follow_paused = panel.watch && panel.edited;
+                                let changed_on_disk = panel.changed_on_disk;
+                                let not_text = panel.not_text.is_some();
+                                let following = panel.watch;
                                 let detail = panel.detail();
-                                let tooltip = panel.path.as_ref().map_or_else(
-                                    || panel_label.clone(),
-                                    |path| path.display().to_string(),
-                                );
+                                let tooltip = panel.header_tooltip(&panel_label);
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     match self.panel_menu(ui, i, &t) {
@@ -3077,13 +3705,24 @@ impl App {
                                         metadata.push((ui::micro("edited").color(t.warning),
                                             "The text here no longer matches the file. What you see is what gets compared."));
                                     }
-                                    if follow_paused {
+                                    if following && edited {
                                         metadata.push((ui::micro("follow paused").color(t.warning),
                                             "Following is paused while this panel has edits, so a disk change cannot overwrite them."));
+                                        if changed_on_disk {
+                                            metadata.push((ui::micro("changed on disk").color(t.warning),
+                                                "The file was written to after you edited this panel. Your text is what gets compared; Discard my edits loads the newer file."));
+                                        }
+                                    } else if following && !disk_stale {
+                                        metadata.push((ui::micro("following").color(t.accent),
+                                            "Changes saved to this file on disk are reloaded automatically."));
                                     }
                                     if disk_stale {
                                         metadata.push((ui::micro("reload failed").color(t.danger),
                                             "The file could not be reloaded. The previous snapshot is still here; Reload from disk retries it."));
+                                    }
+                                    if not_text {
+                                        metadata.push((ui::micro("not text").color(t.warning),
+                                            "Git handed over a file that is not text, so there is nothing to show on this side."));
                                     }
                                     if let Some(detail) = detail {
                                         metadata.push((ui::small(detail).color(t.text_muted), ""));
@@ -3196,21 +3835,8 @@ impl App {
                                 if response.gained_focus() {
                                     editor_gained_focus = true;
                                 }
-                                // Sniffing is bounded but not free, so it
-                                // happens on edit rather than every frame.
                                 if response.changed() {
-                                    self.panels[i].resniff();
-                                    // Editing takes deliberate local control of
-                                    // the snapshot. It may differ from disk,
-                                    // which `edited` and `follow paused` say;
-                                    // it is no longer pretending a failed disk
-                                    // reload succeeded.
-                                    self.panels[i].disk_stale = false;
-                                    // Editing a file-backed panel detaches the
-                                    // buffer from the file. Anything else means
-                                    // delta renders the file while the panel
-                                    // shows something else.
-                                    self.panels[i].edited = self.panels[i].path.is_some();
+                                    self.panels[i].edited_by_hand();
                                     self.touch_edit(i);
                                 }
                             });
@@ -3330,6 +3956,14 @@ impl App {
             .corner_radius(radius::CHIP)
             .min_size(Vec2::new(0.0, 22.0));
         let response = egui::containers::menu::MenuButton::from_button(button)
+            // A menu closes on any click by default, which is right for a list
+            // of commands and wrong for one holding a text field: clicking
+            // into the field to type dismissed it. The button below closes the
+            // menu itself, and a click outside still does.
+            .config(
+                egui::containers::menu::MenuConfig::new()
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+            )
             .ui(ui, |ui| {
                 ui.label(ui::micro("syntax").color(t.text_muted));
                 if from_path {
@@ -3344,6 +3978,14 @@ impl App {
                 let mut text = self.panels[i].language.clone().unwrap_or_default();
                 let language = ui.add(
                         egui::TextEdit::singleline(&mut text)
+                            // Its own id, not one counted from the widgets
+                            // above it. The sentence above is drawn only until
+                            // an override exists, so the first character typed
+                            // removed it, the field's position-derived id
+                            // changed, and focus -- which is held by id --
+                            // stayed with a widget that was no longer there:
+                            // "klingon" arrived as "k".
+                            .id(language_edit_id(i))
                             .desired_width(140.0)
                             .hint_text("rs, py, json…"),
                     );
@@ -3353,6 +3995,12 @@ impl App {
                 if language.changed() {
                     self.panels[i].language = (!text.trim().is_empty()).then_some(text);
                     self.touch_panel(i);
+                }
+                // Said, not refused: delta draws an unknown name without
+                // syntax colours, which is also what a deliberate `txt` looks
+                // like, so a slip -- `xtt` -- was invisible.
+                if let Some(note) = self.unknown_language_note(i) {
+                    ui.add(egui::Label::new(ui::small(note).color(t.warning)).wrap());
                 }
                 if ui.button("Detect automatically").clicked() {
                     self.panels[i].language = None;
@@ -3373,6 +4021,26 @@ impl App {
         } else {
             "Sniffed from the content — click to set it yourself"
         });
+    }
+
+    /// What to say under panel `i`'s language field when delta does not know
+    /// the name typed there.
+    ///
+    /// The list is asked of delta the first time a chip menu with an override
+    /// in it is drawn, and kept: it is one subprocess, and most sessions never
+    /// open that menu. A delta that lists nothing marks nothing.
+    fn unknown_language_note(&mut self, i: usize) -> Option<String> {
+        let typed = self.panels[i].language.as_deref()?.trim();
+        if typed.is_empty() {
+            return None;
+        }
+        let known = self.known_languages.get_or_insert_with(|| self.delta.languages());
+        if known.is_empty() || known.binary_search(&typed.to_lowercase()).is_ok() {
+            return None;
+        }
+        Some(format!(
+            "delta does not know “{typed}” as a syntax extension. Use a file extension such as rs, py or json."
+        ))
     }
 
     fn result_seed_indices(&self) -> impl Iterator<Item = usize> + '_ {
@@ -3651,7 +4319,7 @@ impl App {
                     }
                     if ui::ghost_enabled(ui, "Undo", can_undo)
                         .on_hover_text("Put the result back as it was before the last take")
-                        .on_disabled_hover_text("Nothing taken yet")
+                        .on_disabled_hover_text(self.undo_unavailable_reason())
                         .clicked()
                     {
                         undo = true;
@@ -3664,10 +4332,8 @@ impl App {
                     let button = egui::Button::new("Combine…")
                         .corner_radius(radius::CONTROL)
                         .min_size(Vec2::new(0.0, 26.0));
-                    if self.mergetool_load_failed {
-                        ui.add_enabled(false, button).on_disabled_hover_text(
-                            "A Git merge input failed to load. Close this window and retry the merge.",
-                        );
+                    if let Some(reason) = self.combine_unavailable_reason() {
+                        ui.add_enabled(false, button).on_disabled_hover_text(reason);
                     } else {
                         egui::containers::menu::MenuButton::from_button(button)
                             .ui(ui, |ui| {
@@ -3715,9 +4381,7 @@ impl App {
                 },
             );
         if let Some(i) = go {
-            self.shown = i;
-            self.reveal_panel = (!self.panels[i].result).then_some(i);
-            self.reveal_pair = Some(i);
+            self.show_candidate(i);
         } else if pair_revealed {
             self.reveal_pair = None;
         }
@@ -3846,6 +4510,15 @@ impl App {
             }
             ui.add_space(8.0);
         }
+        if let Some(text) = self.merge_status()
+            && self.dismissed_merge_status.as_ref() != Some(&text)
+        {
+            let dismissed = ui.push_id("git-merge-status", |ui| {
+                ui::banner(ui, &t, ui::Tone::Info, &text)
+            }).inner;
+            self.dismissed_merge_status = dismissed.then_some(text);
+            ui.add_space(8.0);
+        }
         if let Some(text) = self.notice.clone() {
             if ui::banner(ui, &t, ui::Tone::Warning, &text) {
                 self.notice = None;
@@ -3888,6 +4561,20 @@ impl App {
             // Every difference, drawn or not: the counter and the walk are over
             // the whole diff, and merge mode culls only what is off screen.
             let hunk_count = self.cache.get(&self.shown).map_or(0, |c| c.hunks.len());
+            // Said beside the counter whenever the two differ. The counter and
+            // Previous/Next walk git's hunks, because a hunk is the only thing
+            // whose drawn position is known -- and in Whole file view there is
+            // one, so "1 of 1" stood alone over a diff with 900 changes in it.
+            let changes = self.cache.get(&self.shown).map_or(0, |c| c.changes);
+            let joined = (changes > hunk_count).then(|| joined_changes_note(changes, hunk_count));
+            let unwalkable = match &joined {
+                Some(_) => format!(
+                    "Git reports these {changes} changes as one block at this context width. \
+                     Choose {} or {} under Show in Settings to step through them.",
+                    Context::Normal.label(), Context::Tight.label(),
+                ),
+                None => "Only one difference".to_owned(),
+            };
             let mut close_find = false;
             let mut copy = false;
             let hunk_cursor = self.hunk_cursor;
@@ -3925,7 +4612,7 @@ impl App {
                                             "Previous change",
                                             walkable,
                                         )
-                                        .on_disabled_hover_text("Only one difference");
+                                        .on_disabled_hover_text(&unwalkable);
                                         if previous.gained_focus() {
                                             previous.scroll_to_me(Some(Align::Center));
                                         }
@@ -3951,12 +4638,19 @@ impl App {
                                             node.set_label(format!("Difference {} of {}: {}", current + 1, hunk_count, position));
                                         });
                                         let next = ui::ghost_enabled(ui, "Next change", walkable)
-                                            .on_disabled_hover_text("Only one difference");
+                                            .on_disabled_hover_text(&unwalkable);
                                         if next.gained_focus() {
                                             next.scroll_to_me(Some(Align::Center));
                                         }
                                         if next.clicked() {
                                             move_hunk = 1;
+                                        }
+                                        if let Some(note) = &joined {
+                                            ui.label(ui::small(note).color(t.text_muted)).on_hover_text(
+                                                "Previous and Next step through the blocks Git reports. \
+                                                 With more context around each change, neighbouring \
+                                                 changes share a block.",
+                                            );
                                         }
                                     }
                                     if let Some(what) = &ignoring {
@@ -3978,15 +4672,12 @@ impl App {
                              translated back into columns and the diff re-rendered on resize.",
                         );
                     if ui::ghost_enabled(ui, "Copy diff", fresh)
+                        .on_hover_text("Copy the unified diff with panel names and signed lines.")
                         .on_disabled_hover_text(
                             "Re-render the current panels before copying this diff.",
                         )
                         .clicked()
                     {
-                        // Deferred: the closure holds `&mut self`, and building
-                        // the string needs the layout back. It used to be built
-                        // every frame instead -- ~14 MB of copying, sixty times
-                        // a second, at a 2 MB pair.
                         copy = true;
                     }
                     if copied_status || copy {
@@ -3994,11 +4685,14 @@ impl App {
                     }
                     },
                 );
-            if copy && let Some(prepared) = self.prepared.as_ref() {
-                ctx.copy_text(prepared.layout.to_text());
+            if copy && let Some(text) = self.clipboard_diff() {
+                ctx.copy_text(text);
                 self.flash = Some(("Diff copied".into(), Instant::now()));
             }
             if self.show_find {
+                let scope = prepared.render_key.context;
+                let can_expand = !self.merging() && self.settings.context != Context::Whole;
+                let mut search_whole = false;
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Find in diff");
                     let response = ui.add(
@@ -4012,6 +4706,17 @@ impl App {
                     });
                     if self.focus_find {
                         response.request_focus();
+                        // Selected, as every find bar does it: the next thing
+                        // typed is usually a new query, and with the caret left
+                        // at the end it was appended to the old one --
+                        // "ap-southstatus=retry", no matches.
+                        let mut state = egui::TextEdit::load_state(ui.ctx(), response.id)
+                            .unwrap_or_default();
+                        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            egui::text::CCursor::new(self.find_query.chars().count()),
+                        )));
+                        state.store(ui.ctx(), response.id);
                         self.focus_find = false;
                     }
                     if response.changed() {
@@ -4048,18 +4753,18 @@ impl App {
                         self.find_cursor = moved_cursor(self.find_cursor, find_lines.len(), move_find);
                         find_row = Some(find_lines[self.find_cursor]);
                     }
-                    if find_lines.is_empty() {
-                        ui::status(ui, if self.find_query.is_empty() {
-                            "Type to search"
-                        } else {
-                            "No matches"
-                        }, t.text_muted);
+                    let feedback = if self.find_query.is_empty() {
+                        "Type to search".to_string()
+                    } else if find_lines.is_empty() {
+                        "No matches".to_string()
                     } else {
-                        ui::status(ui, &format!(
-                                "{} of {}",
-                                self.find_cursor.min(find_lines.len() - 1) + 1,
-                                find_lines.len()
-                            ), t.text_muted);
+                        format!("{} of {}", self.find_cursor.min(find_lines.len() - 1) + 1, find_lines.len())
+                    };
+                    ui::status(ui, &format!("{feedback} · {}", scope.label()), t.text_muted);
+                    if !self.find_query.is_empty() && find_lines.is_empty()
+                        && scope != Context::Whole && can_expand
+                    {
+                        search_whole = ui::ghost(ui, "Search whole file").clicked();
                     }
                     if ui::icon(ui, "×", "Close find", None)
                         .on_hover_text("Close find")
@@ -4068,6 +4773,12 @@ impl App {
                         close_find = true;
                     }
                 });
+                if search_whole {
+                    self.settings.context = Context::Whole;
+                    self.find_jump = true;
+                    // An explicit request, including for a pair above the auto-render ceiling.
+                    self.requested = true;
+                }
             }
             if move_hunk != 0 && hunk_count > 0 {
                 self.hunk_cursor = moved_cursor(self.hunk_cursor, hunk_count, move_hunk);
@@ -4636,6 +5347,21 @@ impl App {
             );
             return;
         }
+        // Before "Ready to compare": there is no comparison to be ready for, and
+        // the first-run text below would read as "this file is empty".
+        if let Some(name) = self.pair_not_text() {
+            ui::empty_state(
+                ui,
+                t,
+                "Not a text file",
+                &format!(
+                    "{name} is not text. Git reports it as changed; delgui compares text and \
+                     cannot show it."
+                ),
+                &[],
+            );
+            return;
+        }
         let (a, b) = self.pair();
         if !self.panels[a].is_empty() || !self.panels[b].is_empty() {
             if self.in_flight.is_some() {
@@ -5009,9 +5735,9 @@ impl App {
                     .changed();
                 if inherit_changed {
                     if self.opts.inherit_gitconfig {
-                        self.features = self.gitconfig.active.iter().cloned().collect();
+                        self.resume_gitconfig();
                     } else {
-                        self.features.clear();
+                        self.set_aside_features();
                     }
                     dirty = true;
                 }
@@ -5054,6 +5780,8 @@ impl App {
                             if ui.checkbox(&mut on, &name).on_hover_text(hover).changed() {
                                 if on {
                                     self.features.insert(name.clone());
+                                    // A preset can force a view mode too.
+                                    self.adopt_inherited_view_modes();
                                 } else {
                                     self.features.remove(&name);
                                 }
@@ -5393,10 +6121,15 @@ impl App {
             self.refresh_saved_result_from_disk();
         }
         let unsaved = self.unsaved_panels();
-        let merge_unresolved = self.merge_unresolved();
+        let unresolved = self.merge_unresolved();
         if close_requested && let Some(tool) = &self.mergetool {
-            tool.resolved.store(!merge_unresolved, Ordering::Relaxed);
+            tool.resolved.store(!unresolved, Ordering::Relaxed);
         }
+        // A window whose Git inputs never loaded has no result and cannot make
+        // one, so "Git merge is not saved" is a question with one answer. Git
+        // is still told the conflict stands -- that was stored just above, and
+        // is what the exit status is read from.
+        let merge_unresolved = unresolved && !self.mergetool_load_failed;
         if close_requested
             && (!unsaved.is_empty() || merge_unresolved)
             && !self.closing
@@ -5405,6 +6138,9 @@ impl App {
             self.show_help = false;
             self.destructive = None;
             self.quit_guard = true;
+            // Asked as the prompt opens rather than on every frame it is up:
+            // answering reads Git's file.
+            self.quit_target_changed = merge_unresolved && self.merge_target_changed_outside();
         }
         if !self.quit_guard {
             self.restore_pending_modal_focus(ctx);
@@ -5420,6 +6156,10 @@ impl App {
             .filter(|i| unsaved.contains(i));
         let has_result = self.result_panel().is_some();
         let other_unsaved = unsaved.iter().any(|i| Some(*i) != result);
+        // Saving to Git's target would be refused, so it is not offered: the
+        // button used to be the highlighted choice and do nothing, with the
+        // refusal in a banner behind this prompt.
+        let target_changed = merge_unresolved && self.quit_target_changed;
         let t = Tokens::of(ctx.theme());
         let mut discard = false;
         let mut keep = false;
@@ -5464,9 +6204,15 @@ impl App {
                                 .map(|tool| tool.merged.display().to_string())
                                 .unwrap_or_default();
                             ui.label(
-                                RichText::new(format!(
-                                    "Git's target has not been saved: {target}. Quitting unresolved makes the mergetool report failure."
-                                ))
+                                RichText::new(if target_changed {
+                                    format!(
+                                        "Git's file {target} changed on disk, so saving this result there would overwrite that change. Keep working and use Export copy… to keep the result, or quit unresolved; the mergetool then reports failure."
+                                    )
+                                } else {
+                                    format!(
+                                        "Git's target has not been saved: {target}. Quitting unresolved makes the mergetool report failure."
+                                    )
+                                })
                                 .color(t.text_secondary),
                             );
                             if other_unsaved {
@@ -5512,7 +6258,9 @@ impl App {
                 );
                 ui.add_space(16.0);
                 ui.horizontal_wrapped(|ui| {
-                    if merge_unresolved && !other_unsaved && has_result {
+                    if target_changed {
+                        // Nothing to save to; the text above says why.
+                    } else if merge_unresolved && !other_unsaved && has_result {
                         if ui::primary(
                             ui,
                             &t,
@@ -5574,7 +6322,7 @@ impl App {
         if let Some(safe_control) = safe_control {
             self.enter_modal_focus(ctx, modal_id, safe_control, None);
         }
-        if save_shortcut {
+        if save_shortcut && !target_changed {
             if has_result && !other_unsaved && (merge_unresolved || result.is_some())
             {
                 save_and_quit = true;
@@ -5582,8 +6330,9 @@ impl App {
                 save_result = true;
             }
         }
-        if save_result {
-            let _ = self.save_result(false);
+        if save_result && !self.save_result(false) {
+            // The file can change while the prompt is up, too.
+            self.quit_target_changed = merge_unresolved && self.merge_target_changed_outside();
         }
         if save_and_quit {
             if self.save_result(false) {
@@ -5592,6 +6341,8 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else if self.seed_save.is_some() {
                 self.quit_after_seed_save = true;
+            } else {
+                self.quit_target_changed = merge_unresolved && self.merge_target_changed_outside();
             }
         }
         if discard {
@@ -5599,7 +6350,13 @@ impl App {
             self.quit_guard = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if keep || response.should_close() {
+        // A close request in the same frame as the answer to the last one is a
+        // new request, not part of that answer. Which came first cannot be told
+        // from inside a frame, and guessing "the answer" drops the request: the
+        // prompt it reopened is closed again in the same pass, so the window
+        // neither closes nor asks. Leaving the prompt up costs one more click.
+        let dismissed = keep || response.should_close();
+        if dismissed && !close_requested {
             self.quit_guard = false;
         }
         if !self.quit_guard {
@@ -5637,7 +6394,12 @@ impl App {
                 ui.set_max_height(modal_height);
                 ui.label(RichText::new("Keyboard & gestures").text_style(TextStyle::Heading));
                 ui.add_space(12.0);
-                egui::ScrollArea::both()
+                // Vertical only, so the contents are as wide as the overlay and
+                // a long description wraps inside it. This was a two-way scroll
+                // area around a `Grid`, neither of which wraps: the baseline
+                // row ended in "compared ag" at the overlay's right edge and
+                // the capture notice under the list lost the end of its line.
+                egui::ScrollArea::vertical()
                     .id_salt("help-contents")
                     .auto_shrink([false, false])
                     .max_height((modal_height - 92.0).max(100.0))
@@ -5646,39 +6408,65 @@ impl App {
                             node.set_role(ui::scroll_region_role());
                             node.set_label("Keyboard shortcuts");
                         });
+                        const GAP: f32 = 24.0;
+                        let rows = keys::help_rows();
+                        let chord = |label: &str| {
+                            ui::chord(label).color(t.text_primary).background_color(t.surface)
+                        };
+                        // The chord column is as wide as its widest chord,
+                        // measured so that what is left is known before any
+                        // description is laid out against it.
+                        let chord_width = rows
+                            .iter()
+                            .map(|row| {
+                                egui::WidgetText::from(chord(row.label))
+                                    .into_galley(
+                                        ui,
+                                        Some(egui::TextWrapMode::Extend),
+                                        f32::INFINITY,
+                                        TextStyle::Body,
+                                    )
+                                    .size()
+                                    .x
+                            })
+                            .fold(0.0, f32::max)
+                            .ceil();
+                        ui.spacing_mut().item_spacing = Vec2::new(GAP, 8.0);
                         let mut group = "";
-                        egui::Grid::new("keys-grid")
-                            .num_columns(2)
-                            .spacing([24.0, 8.0])
-                            .min_row_height(22.0)
-                            .show(ui, |ui| {
-                                for row in keys::help_rows() {
-                                    if row.group != group {
-                                        group = row.group;
-                                        ui.label("");
-                                        ui.label(ui::micro(row.group).color(t.text_muted));
-                                        ui.end_row();
-                                    }
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(
-                                            ui::chord(row.label)
-                                                .color(t.text_primary)
-                                                .background_color(t.surface),
-                                        );
-                                    });
-                                    ui.label(RichText::new(row.describe).color(t.text_secondary));
-                                    ui.end_row();
-                                }
+                        for row in rows {
+                            if row.group != group {
+                                group = row.group;
+                                ui.horizontal(|ui| {
+                                    ui.set_min_height(22.0);
+                                    ui.allocate_space(Vec2::new(chord_width, 0.0));
+                                    ui.label(ui::micro(row.group).color(t.text_muted));
+                                });
+                            }
+                            ui.horizontal(|ui| {
+                                ui.set_min_height(22.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(chord_width, 22.0),
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        ui.set_min_width(chord_width);
+                                        ui.label(chord(row.label));
+                                    },
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(row.describe).color(t.text_secondary),
+                                    )
+                                    .wrap(),
+                                );
                             });
-                        if let Some(h) = &self.hotkey {
+                        }
+                        if let Some(registration) = &self.hotkey {
                             ui.add_space(12.0);
-                            ui.label(
-                                ui::small(format!(
-                                    "{} pastes into delgui from anywhere while it runs",
-                                    h.label
-                                ))
-                                .color(t.text_muted),
-                            );
+                            let message = match registration {
+                                Ok(_) => format!("{} pastes into delgui from anywhere while it runs", crate::hotkey::LABEL),
+                                Err(message) => message.clone(),
+                            };
+                            ui.add(egui::Label::new(ui::small(message).color(t.text_muted)).wrap());
                         }
                     });
                 ui.add_space(12.0);
@@ -5729,6 +6517,7 @@ impl App {
 
     /// Debounced work, run once per frame after everything has been drawn.
     fn tick(&mut self, ctx: &egui::Context) {
+        self.check_followed_folders(ctx);
         // Re-read only once the writes stop, so a half-written file is never
         // what gets diffed.
         if let Some(at) = self.pending_reload {
@@ -5747,6 +6536,10 @@ impl App {
                                 reload_failures.push((i, e));
                             }
                         }
+                    } else if p.watch && let Some(path) = &p.path {
+                        // Not reloaded, but not unnoticed either: say that the
+                        // file moved on while the panel kept its edit.
+                        p.changed_on_disk = saved_file_stamp(path) != p.loaded;
                     }
                 }
                 for i in reloaded {
@@ -5913,23 +6706,33 @@ fn result_panel_sizes(available: f32, placement: ResultPlacement) -> (f32, f32, 
 }
 
 impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // eframe runs logic without drawing when the window is covered or minimized.
+        if let Some(Ok(hotkey)) = &self.hotkey {
+            let captures = hotkey.captures.try_iter().collect();
+            self.apply_global_captures(ctx, captures);
+        }
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if !self.modal_active() {
+            keys::take_panel_pastes(input, ctx.input(|i| i.modifiers), &mut self.pending_panel_pastes);
+        }
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        let settings = Settings {
-            side_by_side: self.opts.side_by_side,
-            line_numbers: self.opts.line_numbers,
-            wrap: self.opts.wrap,
-            hunk_headers: self.opts.hunk_headers,
-            whitespace: self.opts.whitespace,
-            granularity: self.opts.granularity,
-            ignore_blank_lines: self.opts.ignore_blank_lines,
-            ignore_cr_at_eol: self.opts.ignore_cr_at_eol,
-            syntax_theme: self.opts.syntax_theme.clone(),
-            inherit_gitconfig: self.opts.inherit_gitconfig,
-            features: Some(self.features.iter().cloned().collect()),
-            settings_open: self.show_settings,
-            ..self.settings.clone()
-        };
-        eframe::set_value(storage, eframe::APP_KEY, &settings);
+        let ours = self.persisted();
+        if let Some(file) = &self.settings_file {
+            if let Err(error) = ours.save_to(file, &self.last_saved) {
+                let message = format!("Could not save preferences to {}: {error}", file.display());
+                eprintln!("delgui: {message}");
+                self.notice = Some(message);
+                return;
+            }
+        } else {
+            eframe::set_value(storage, eframe::APP_KEY, &ours);
+        }
+        self.last_saved = ours;
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -5938,12 +6741,11 @@ impl eframe::App for App {
         self.poll();
         self.poll_catalog();
         self.poll_watches();
-        self.poll_hotkey(ctx);
         // Consume shortcuts before widgets see Enter, then dispatch after the
         // editors have applied this frame's text. Save must include an edit
         // arriving in the same frame, and TextEdit keeps its own undo/redo.
         let actions = self.capture_keys(ctx);
-        self.publish_resolution();
+        self.update_merge_status(ctx);
         if !self.quit_menu_guarded {
             self.quit_menu_guarded = crate::menu::guard_quit();
         }
@@ -6161,6 +6963,10 @@ fn panel_edit_id(i: usize) -> egui::Id {
     egui::Id::new(("panel-edit", i))
 }
 
+fn language_edit_id(i: usize) -> egui::Id {
+    egui::Id::new(("panel-language-override", i))
+}
+
 fn result_edit_id(i: usize) -> egui::Id {
     egui::Id::new(("result-edit", i))
 }
@@ -6198,6 +7004,53 @@ mod tests {
 
     fn test_app() -> App {
         test_app_with_settings(Settings::default())
+    }
+
+    #[test]
+    fn global_captures_restore_a_covered_window_and_keep_each_proposal() {
+        use egui::ViewportCommand::{Focus, Minimized, Visible};
+        let mut app = test_app();
+        app.panels[0].text = "original".into();
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput { focused: false, ..Default::default() };
+        let window = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        window.minimized = Some(true);
+        window.occluded = Some(true);
+
+        let output = ctx.run_logic(&input, |ctx| {
+            app.apply_global_captures(ctx, vec![Some("first".into()), Some("second".into())]);
+        });
+        assert_eq!(output.viewport_commands[&egui::ViewportId::ROOT], [Visible(true), Minimized(false), Focus]);
+        assert_eq!(app.panels.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), ["original", "first", "second"]);
+        assert_eq!((app.reference, app.shown, app.focused), (0, 2, 2));
+
+        app.show_help = true;
+        let output = ctx.run_logic(&input, |ctx| {
+            app.apply_global_captures(ctx, vec![Some("while help is open".into())]);
+        });
+        assert!(output.viewport_commands.is_empty());
+        assert_eq!(app.panels.len(), 3);
+    }
+
+    #[test]
+    fn unavailable_global_capture_keeps_the_fallback_in_help_after_dismissal() {
+        let message = crate::hotkey::unavailable_message("shortcut already in use");
+        let mut app = App::new(test_app().delta, Settings::default(), Launch {
+            hotkey: Some(Err(message.clone())), ..Default::default()
+        });
+        assert!(message.contains(keys::paste_panel_label()));
+        let (ctx, screen) = modal_test_context();
+        let mut first = ctx.run_ui(screen_input(screen), |ui| app.diff_area(ui, &ctx, 8.0));
+        first.textures_delta.clear();
+        let visible = |update: egui::accesskit::TreeUpdate| update.nodes.iter().any(|(_, node)| {
+            node.label() == Some(message.as_str()) || node.value() == Some(message.as_str())
+        });
+        assert!(visible(first.platform_output.accesskit_update.unwrap()));
+        app.notice = None;
+        app.show_help = true;
+        let mut output = ctx.run_ui(screen_input(screen), |_| app.help_modal(&ctx));
+        output.textures_delta.clear();
+        assert!(visible(output.platform_output.accesskit_update.unwrap()));
     }
 
     fn modal_test_context() -> (egui::Context, egui::Rect) {
@@ -6734,6 +7587,7 @@ mod tests {
         // changes are differences to take, rather than a diff against git's own
         // half-merged file and its conflict markers.
         let result = app.result_panel().expect("a result to merge into");
+        assert!(app.merge_status().unwrap().starts_with("Resolving "));
         assert_eq!(app.reference, result);
         assert!(app.merging());
         assert!(
@@ -6778,10 +7632,12 @@ mod tests {
         let second = dir.join("second.txt");
         std::fs::write(&second, "second\n").unwrap();
         let app = App::new(test_app().delta, Settings::default(), Launch {
-            files: vec![missing, second.clone()], ..Launch::default()
+            files: vec![missing, second.clone()], watch: true, ..Launch::default()
         });
         assert!(app.panels[0].path.is_none());
+        assert!(!app.panels[0].watch, "a missing file cannot be followed");
         assert_eq!(app.panels[1].path.as_ref(), Some(&second));
+        assert!(app.panels[1].watch, "the readable sibling should still be followed");
         assert!(app.startup_error.is_some());
         std::fs::remove_dir_all(dir).ok();
     }
@@ -6865,6 +7721,45 @@ mod tests {
         output.textures_delta.clear();
     }
 
+    /// After the toolbar turned Side by side off -- which switches inheritance
+    /// off -- ticking the gitconfig back on drew two columns under a toolbar
+    /// still saying one, left the override notice up, and reset the presets.
+    #[test]
+    fn resuming_the_gitconfig_brings_the_toolbar_notice_and_presets_with_it() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.gitconfig = DeltaConfig::default();
+        app.gitconfig.settings.insert("side-by-side".into(), "true".into());
+        for preset in ["plain", "blue-additions"] {
+            app.gitconfig.features.insert(preset.into(), Default::default());
+        }
+        app.gitconfig.active = vec!["plain".into()];
+        app.opts.inherit_gitconfig = true;
+        app.opts.side_by_side = true;
+        // The user's own choice of presets, not the gitconfig's.
+        app.features = ["blue-additions".to_string()].into_iter().collect();
+
+        app.handle_keys(&ctx, vec![Action::ToggleSideBySide]);
+        assert!(!app.opts.inherit_gitconfig && !app.opts.side_by_side);
+        assert!(app.features.is_empty(), "no preset applies without the gitconfig");
+        assert_eq!(app.notice.as_deref(), Some(VIEW_OVERRIDES_GITCONFIG));
+
+        app.opts.inherit_gitconfig = true;
+        app.resume_gitconfig();
+        assert!(app.opts.side_by_side, "the toolbar must show the two columns delta will draw");
+        assert!(app.effective_options().to_args().contains(&"--side-by-side".into()));
+        assert_eq!(app.notice, None, "the override notice is no longer true");
+        assert_eq!(app.features.iter().collect::<Vec<_>>(), ["blue-additions"]);
+
+        // Some other notice is not this one's to clear, and a first switch-on
+        // with nothing set aside still starts from the gitconfig's own list.
+        app.features.clear();
+        app.notice = Some("something else".into());
+        app.resume_gitconfig();
+        assert_eq!(app.notice.as_deref(), Some("something else"));
+        assert_eq!(app.features.iter().collect::<Vec<_>>(), ["plain"]);
+    }
+
     #[test]
     fn view_toggles_preserve_unrelated_gitconfig_settings() {
         let ctx = egui::Context::default();
@@ -6904,21 +7799,56 @@ mod tests {
         app.handle_keys(&ctx, vec![Action::ToggleSideBySide]);
         assert!(!app.opts.inherit_gitconfig, "unified mode must preserve Numbers off");
 
-        let mut app = test_app();
-        app.gitconfig = DeltaConfig::default();
-        app.gitconfig.settings.insert("wrap-max-lines".into(), "0".into());
-        app.opts.wrap = false;
-        let off = app.effective_options().fingerprint();
-        app.handle_keys(&ctx, vec![Action::ToggleWrap]);
-        assert!(app.opts.inherit_gitconfig);
-        assert!(app.effective_options().to_args().contains(&"--wrap-max-lines=2".into()));
-        assert_ne!(app.effective_options().fingerprint(), off);
-        app.handle_keys(&ctx, vec![Action::ToggleWrap]);
-        assert_eq!(app.effective_options().fingerprint(), off);
-        app.gitconfig.settings.insert("wrap-max-lines".into(), "5".into());
-        app.handle_keys(&ctx, vec![Action::ToggleWrap]);
-        assert!(!app.effective_options().to_args().iter().any(|arg| arg.starts_with("--wrap-max-lines=")),
-            "positive configured wrap limits remain inherited");
+        for limit in ["0", "5"] {
+            let mut app = test_app();
+            app.gitconfig = DeltaConfig::default();
+            app.gitconfig.settings.insert("wrap-max-lines".into(), limit.into());
+            app.opts.wrap = false;
+            let off = app.effective_options();
+            assert!(off.to_args().contains(&"--wrap-max-lines=0".into()));
+            app.handle_keys(&ctx, vec![Action::ToggleWrap]);
+            assert!(app.opts.inherit_gitconfig);
+            let on = app.effective_options();
+            assert!(on.to_args().contains(&format!("--wrap-max-lines={}", delgui_core::delta::WRAP_MAX_LINES)));
+            assert_ne!(on.fingerprint(), off.fingerprint());
+            app.handle_keys(&ctx, vec![Action::ToggleWrap]);
+            assert_eq!(app.effective_options().fingerprint(), off.fingerprint());
+        }
+    }
+
+    #[test]
+    fn a_saved_merge_requests_an_idle_repaint_and_reports_an_external_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, local, remote) = (dir.path().join("b"), dir.path().join("l"), dir.path().join("r"));
+        std::fs::write(&base, "before\n").unwrap();
+        std::fs::write(&local, "ours\n").unwrap();
+        std::fs::write(&remote, "theirs\n").unwrap();
+        let merged = dir.path().join("conflicted.txt");
+        let (mut app, resolved) = test_mergetool_app(&[base, local, remote], merged.clone());
+        let result = app.result_panel().unwrap();
+        app.panels[result].text = "resolved\n".into();
+        app.panels[result].dirty = true;
+        assert!(app.save_result(false));
+
+        let ctx = egui::Context::default();
+        let frame = |time| {
+            let mut output = ctx.run_ui(egui::RawInput {
+                time: Some(time), predicted_dt: 0.0, ..Default::default()
+            },
+                |ui| app.update_merge_status(ui.ctx()));
+            output.textures_delta.clear();
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        };
+        // Clear egui's immediate startup repaint before inspecting the delay.
+        for tick in 0..3 {
+            frame(f64::from(tick) * 0.1);
+        }
+        assert_eq!(frame(0.3), MERGE_STATUS_REFRESH);
+        assert!(resolved.load(Ordering::Relaxed));
+        std::fs::write(&merged, "externally replaced\n").unwrap();
+        frame(0.3 + MERGE_STATUS_REFRESH.as_secs_f64());
+        assert!(!resolved.load(Ordering::Relaxed));
+        assert!(app.merge_status().unwrap().contains("changed on disk"));
     }
 
     /// Git's destination is already the primary Save target on the first frame,
@@ -6950,6 +7880,25 @@ mod tests {
             resolved.load(Ordering::Relaxed),
             "save-and-quit can close before the next frame",
         );
+        assert!(app.merge_status().unwrap().contains("Close this window to return to Git"));
+        app.write_result(result, "another edit".into(), &egui::Context::default());
+        assert!(app.merge_status().unwrap().starts_with("Unsaved changes"));
+        app.publish_resolution();
+        assert!(!resolved.load(Ordering::Relaxed));
+
+        assert!(app.save_result(false));
+        std::fs::remove_file(&merged).unwrap();
+        // The banner uses the frame's published check. A missing target is
+        // observed on the next check, without a second stat in the same frame.
+        assert!(app.merge_status().unwrap().starts_with("Saved "));
+        app.publish_resolution();
+        assert!(app.merge_status().unwrap().contains("changed on disk"));
+        for seed in [Some(1), Some(2), None] {
+            app.start_result(seed);
+            let status = app.merge_status().unwrap();
+            assert!(status.starts_with("Resolving "));
+            assert!(!status.contains("ancestor"));
+        }
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -7295,7 +8244,7 @@ mod tests {
         let mut storage = TestStorage::default();
 
         eframe::App::save(&mut app, &mut storage);
-        let loaded = Settings::load(Some(&storage));
+        let loaded: Settings = eframe::get_value(&storage, eframe::APP_KEY).unwrap();
 
         assert_eq!(loaded.features, Some(vec!["chosen".into()]));
     }
@@ -7325,6 +8274,56 @@ mod tests {
         panel.resniff();
         assert_eq!(panel.line_count, 3);
         assert_eq!(panel.detail().as_deref(), Some("3 lines"));
+    }
+
+    #[test]
+    fn first_save_prefers_the_directory_shared_by_the_inputs() {
+        let mut app = test_app();
+        assert!(app.shared_input_directory().is_none());
+        app.panels[0].path = Some("Cargo.toml".into());
+        app.panels[1].path = Some("./proposal.conf".into());
+        app.start_result(Some(0));
+        assert_eq!(app.shared_input_directory(), std::env::current_dir().ok());
+        assert_eq!(app.suggested_file_name(), "proposal.merged.conf");
+        app.panels[1].path = Some("../proposal.conf".into());
+        assert!(app.shared_input_directory().is_none());
+    }
+
+    #[test]
+    fn git_diff_labels_describe_the_source_without_exposing_temporary_paths() {
+        let mut app = test_app();
+        let dir = temp_path("git-blob-abcdefgh");
+        std::fs::create_dir_all(&dir).unwrap();
+        let before = dir.join("client.toml");
+        std::fs::write(&before, "old").unwrap();
+        app.panels[0].bind_git_diff_input(before.clone(), 0, &before).unwrap();
+        app.panels[1].bind_git_diff_input(before.clone(), 1, &before).unwrap();
+        assert_eq!(app.panel_label(0), "Before · client.toml");
+        assert_eq!(app.panel_label(1), "After · client.toml");
+        assert!(app.window_title().contains("Before · client.toml vs After · client.toml"));
+        assert_eq!(app.panels[0].path, Some(before.clone()));
+        assert_eq!(app.panels[0].header_tooltip(&app.panel_label(0)), before.display().to_string());
+
+        let binary = dir.join("logo.png");
+        std::fs::write(&binary, [0x89, 0xff]).unwrap();
+        app.panels[0].bind_git_diff_input(binary.clone(), 0, &before).unwrap();
+        assert!(app.panels[0].path.is_none());
+        assert_eq!(app.panels[0].header_tooltip(&app.panel_label(0)), binary.display().to_string());
+
+        for (i, label) in [(0, "Absent before"), (1, "Absent after")] {
+            app.panels[i].bind_git_diff_input("/dev/null".into(), i, &before).unwrap();
+            assert_eq!(app.panel_label(i), format!("{label} · client.toml"));
+            assert!(app.panels[i].path.is_none());
+            assert_eq!(app.panels[i].header_tooltip(&app.panel_label(i)), "/dev/null");
+            assert!(!app.panels[i].is_empty(), "a missing Git version occupies its input slot");
+            assert!(matches!(app.panels[i].to_input(true), Input::Buffer(bytes) if bytes.is_empty()));
+            app.panels[i].bind(before.clone()).unwrap();
+            assert_eq!(app.panels[i].git_diff_label, None);
+            assert!(app.panels[i].git_diff_source.is_none());
+        }
+        app.panels[1].path = Some("client.toml".into());
+        assert_eq!(app.panel_label(1), "client.toml");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -7390,6 +8389,88 @@ mod tests {
         output.textures_delta.clear();
     }
 
+    fn render_test_pair(app: &mut App, delta: &Delta) {
+        let cached = render_job(
+            delta, &app.panels[app.reference].to_input(true), &app.panels[app.shown].to_input(true),
+            &app.effective_options(), app.current_key(), app.merging(), &Cancel::default(),
+        ).unwrap();
+        app.cache.insert(app.shown, cached);
+    }
+
+    #[test]
+    fn clipboard_diff_labels_the_pair_and_preserves_the_filtered_signed_hunks() {
+        let mut app = test_app();
+        let delta = Delta::discover().expect("the test suite needs delta");
+        app.opts.inherit_gitconfig = false;
+        app.settings.context = Context::Tight;
+        app.opts.whitespace = Whitespace::All;
+        app.reference = 1;
+        app.shown = 0;
+        app.panels[1].text = "x = 1\nunchanged\nMeet Tuesday".into();
+        app.panels[0].text = "x=1\nunchanged\nMeet Thursday".into();
+        render_test_pair(&mut app, &delta);
+        let text = app.clipboard_diff().unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 7);
+        assert_eq!(lines[0], "--- B (baseline) · Pasted text");
+        assert_eq!(lines[1], "+++ A (candidate) · Pasted text");
+        assert!(lines[2].starts_with("@@ -3 +3 @@"));
+        assert_eq!(lines[3], "-Meet Tuesday");
+        assert_eq!(lines[5], "+Meet Thursday");
+        // Git localizes the explanation after the missing-final-newline marker.
+        assert!(lines[4].starts_with("\\ ") && lines[6] == lines[4]);
+        app.touch_edit(0);
+        assert_eq!(app.clipboard_diff(), None);
+    }
+
+    #[test]
+    fn find_can_expand_a_miss_to_whole_file_without_retyping() {
+        let mut app = test_app();
+        app.opts.inherit_gitconfig = false;
+        app.opts.side_by_side = true;
+        app.settings.context = Context::Tight;
+        app.panels[0].text = "retry_delay=20\nretry_limit=3\n".into();
+        app.panels[1].text = "retry_delay=20\nretry_limit=5\n".into();
+        app.show_find = true;
+        app.find_query = "retry_delay".into();
+        let ctx = diff_test_context(&app);
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 480.0));
+        let pass = |app: &mut App, input| {
+            let mut output = ctx.run_ui(input, |ui| app.diff_area(ui, &ctx, 8.0));
+            output.textures_delta.clear();
+            output.platform_output.accesskit_update.unwrap()
+        };
+        pass(&mut app, screen_input(screen)); // establish the viewport's render width
+        let delta = Delta::discover().expect("the test suite needs delta");
+        render_test_pair(&mut app, &delta);
+        let tree = pass(&mut app, screen_input(screen));
+        assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("No matches · Changes only")));
+        let button = tree.nodes.iter().find(|(_, n)| n.label() == Some("Search whole file")).unwrap().0;
+        let mut input = screen_input(screen);
+        input.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click, target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: button, data: None,
+        }));
+        pass(&mut app, input);
+        assert!(app.requested);
+        assert_eq!(app.settings.context, Context::Whole);
+        let waiting = pass(&mut app, screen_input(screen));
+        assert!(waiting.nodes.iter().any(|(_, n)| n.label() == Some("No matches · Changes only")));
+        render_test_pair(&mut app, &delta);
+        let whole = pass(&mut app, screen_input(screen));
+        assert_eq!(app.find_query, "retry_delay");
+        assert!(whole.nodes.iter().any(|(_, n)| n.label() == Some("1 of 2 · Whole file")));
+
+        // The stored Whole file preference cannot expand a take's zero-context diff.
+        app.panels[app.reference].result = true;
+        app.building_result = true;
+        render_test_pair(&mut app, &delta);
+        let merge = pass(&mut app, screen_input(screen));
+        assert!(merge.nodes.iter().any(|(_, n)| n.label() == Some("No matches · Changes only")));
+        assert!(!merge.nodes.iter().any(|(_, n)| n.label() == Some("Search whole file")));
+    }
+
     #[test]
     fn refining_find_targets_the_current_query_and_keeps_navigation_working() {
         let mut app = test_app();
@@ -7401,11 +8482,14 @@ mod tests {
             })
             .collect::<String>();
         app.cache.insert(app.shown, Cached {
+            patch: Box::default(),
             key: app.current_key(),
             lines: ansi::parse(text.as_bytes()).into(),
             columns: app.columns,
             hunks: Vec::new(),
             problem: None,
+            warnings: Vec::new(),
+            changes: 0,
         });
         app.show_find = true;
         app.find_query = "a".into();
@@ -7419,7 +8503,15 @@ mod tests {
 
         // Exercise TextEdit's mutation in the same frame as searching. Setting
         // find_query before the frame would miss the original ordering defect.
-        find_test_pass(&mut app, &ctx, vec![egui::Event::Text("b".into())]);
+        // The arrow first: opening the bar selects the query, and refining it
+        // starts by putting the caret at its end.
+        find_test_pass(&mut app, &ctx, vec![
+            egui::Event::Key {
+                key: Key::ArrowRight, physical_key: None, pressed: true, repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::Text("b".into()),
+        ]);
         assert_eq!(app.find_query, "ab");
         let row_height = app.settings.mono_pt * 1.36;
         assert_eq!(app.restore_offset, Some(80.0 * row_height));
@@ -7445,8 +8537,9 @@ mod tests {
         app.find_query = "target".into();
         let key = app.current_key();
         app.cache.insert(app.shown, Cached {
+            patch: Box::default(),
             key, lines: ansi::parse(b"target\nother\ntarget\n").into(),
-            columns: app.columns, hunks: Vec::new(), problem: None,
+            columns: app.columns, hunks: Vec::new(), problem: None, warnings: Vec::new(), changes: 0,
         });
         let ctx = egui::Context::default();
         ctx.set_fonts(crate::fonts::definitions(None, None, None));
@@ -7470,8 +8563,9 @@ mod tests {
         app.show_find = true;
         app.find_query = "absent".into();
         app.cache.insert(app.shown, Cached {
+            patch: Box::default(),
             key: app.current_key(), lines: ansi::parse(b"present\n").into(),
-            columns: app.columns, hunks: Vec::new(), problem: None,
+            columns: app.columns, hunks: Vec::new(), problem: None, warnings: Vec::new(), changes: 0,
         });
         let ctx = egui::Context::default();
         ctx.set_fonts(crate::fonts::definitions(None, None, None));
@@ -7483,7 +8577,7 @@ mod tests {
         output.textures_delta.clear();
         assert!(update.nodes.iter().any(|(_, node)| {
             node.role() == egui::accesskit::Role::Status
-                && node.label() == Some("No matches")
+                && node.label() == Some("No matches · Some context")
                 && node.live() == Some(egui::accesskit::Live::Polite)
         }));
     }
@@ -7532,11 +8626,14 @@ mod tests {
     fn cache_long_diff(app: &mut App, rows: usize, hunks: Vec<(Hunk, Range<usize>)>) {
         let text = (0..rows).map(|i| format!("row {i}\n")).collect::<String>();
         app.cache.insert(app.shown, Cached {
+            patch: Box::default(),
             key: app.current_key(),
             lines: ansi::parse(text.as_bytes()).into(),
             columns: app.columns,
             hunks,
             problem: None,
+            warnings: Vec::new(),
+            changes: 0,
         });
     }
 
@@ -7736,6 +8833,23 @@ mod tests {
         p.path = Some(PathBuf::from("/tmp/thing.rs"));
         p.resniff();
         p
+    }
+
+    #[test]
+    fn opening_a_candidate_selects_its_diff_only_after_a_successful_read() {
+        let path = temp_path("choose-candidate");
+        std::fs::write(&path, "proposal\n").unwrap();
+        let mut app = test_app();
+        app.add_panel();
+        app.request_destructive(DestructiveAction::LoadFiles(vec![(2, path.clone())]));
+        assert_eq!((app.reference, app.shown, app.focused), (0, 2, 2));
+        assert_eq!((app.reveal_panel, app.reveal_pair), (Some(2), Some(2)));
+        app.open_into(0, path.clone());
+        assert_eq!((app.reference, app.shown, app.focused), (0, 2, 0));
+        std::fs::remove_file(&path).unwrap();
+        app.open_into(1, path);
+        assert!(app.error.is_some());
+        assert_eq!((app.reference, app.shown, app.focused), (0, 2, 0));
     }
 
     #[test]
@@ -8028,6 +9142,7 @@ mod tests {
         input.time = Some(ctx.cumulative_frame_nr() as f64 * 1.1);
         let mut frame = eframe::Frame::_new_kittest();
         app.quit_menu_guarded = true;
+        eframe::App::raw_input_hook(app, ctx, &mut input);
         let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
         output.textures_delta.clear();
         output.platform_output.accesskit_update.unwrap()
@@ -8142,6 +9257,73 @@ mod tests {
             data: None,
         })]);
         assert!(app.show_help, "clicking the shortcuts row did not open the overlay");
+    }
+
+    #[test]
+    fn native_panel_paste_preserves_selected_text_and_opens_each_candidate() {
+        use egui::{Event, Modifiers};
+        for platform in [Modifiers::MAC_CMD, Modifiers::CTRL] {
+            let mut app = test_app();
+            let (ctx, _) = modal_test_context();
+            let command = Modifiers::COMMAND.plus(platform);
+            let shifted = command.plus(Modifiers::SHIFT);
+            app_ui_test_pass(&mut app, &ctx, Vec::new());
+            assert!(ctx.memory(|memory| memory.has_focus(panel_edit_id(0))));
+            app_ui_test_pass(&mut app, &ctx, vec![
+                Event::ModifiersChanged(command),
+                Event::Paste("original query".into()),
+                Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: command },
+                Event::Key { key: Key::A, physical_key: None, pressed: false, repeat: false, modifiers: command },
+                Event::ModifiersChanged(shifted),
+            ]);
+            let selection = || egui::TextEdit::load_state(&ctx, panel_edit_id(0)).unwrap()
+                .cursor.char_range().unwrap();
+            let selected = selection();
+            assert!(!selected.is_empty());
+            // winit consulted the clipboard on V-down. Only the V-up survives
+            // as a key event, and here both modifiers were held last frame.
+            app_ui_test_pass(&mut app, &ctx, vec![
+                Event::Paste("second query".into()),
+                Event::Key { key: Key::V, physical_key: None, pressed: false, repeat: false, modifiers: shifted },
+                Event::ModifiersChanged(Modifiers::NONE),
+            ]);
+            assert_eq!(app.pair(), (0, 1));
+            assert_eq!(app.panels[0].text, "original query");
+            assert_eq!(selection(), selected);
+            assert_eq!(app.panels[1].text, "second query");
+            app_ui_test_pass(&mut app, &ctx, Vec::new());
+            assert!(ctx.memory(|memory| memory.has_focus(panel_edit_id(1))));
+            // Both paste forms can arrive together. The editor handles its own
+            // paste before focus moves to the new candidate.
+            app_ui_test_pass(&mut app, &ctx, vec![
+                Event::ModifiersChanged(command), Event::Paste("!".into()),
+                Event::ModifiersChanged(shifted), Event::Paste("third query".into()),
+                Event::ModifiersChanged(Modifiers::NONE),
+            ]);
+            assert_eq!(app.pair(), (0, 2));
+            assert_eq!(app.panels[0].text, "original query");
+            assert!(app.panels[1].text.contains("second query") && app.panels[1].text.contains('!'));
+            assert_eq!(app.panels[2].text, "third query");
+        }
+    }
+
+    #[test]
+    fn native_panel_paste_leaves_modal_and_focus_loss_events_alone() {
+        use egui::{Event, Modifiers};
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        let shifted = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+        for (modal, events) in [
+            (true, vec![Event::ModifiersChanged(shifted), Event::Paste("in dialog".into())]),
+            (false, vec![Event::ModifiersChanged(shifted), Event::WindowFocused(false),
+                         Event::WindowFocused(true), Event::Paste("regular paste".into())]),
+        ] {
+            app.show_help = modal;
+            let mut input = egui::RawInput { events: events.clone(), ..Default::default() };
+            eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+            assert_eq!(input.events, events);
+            assert!(app.pending_panel_pastes.is_empty());
+        }
     }
 
     #[test]
@@ -8368,14 +9550,20 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    /// A folder is named as one, with the reason it cannot be a panel. It used
+    /// to be "could not read … as text: it is not a regular file", which is
+    /// true and says nothing about what delgui does take.
     #[test]
-    fn non_regular_files_are_refused_without_opening_them() {
+    fn a_folder_is_refused_without_opening_it_and_says_what_is_compared() {
         let dir = temp_path("directory-input");
         std::fs::create_dir_all(&dir).unwrap();
 
-        let error = read_panel_text(&dir).unwrap_err();
+        let error = String::from(read_panel_text(&dir).unwrap_err());
 
-        assert!(error.contains("not a regular file"));
+        assert_eq!(
+            error,
+            format!("{} is a folder. delgui compares one pair of files at a time.", dir.display()),
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -8542,11 +9730,14 @@ mod tests {
         app.cache.insert(
             app.shown,
             Cached {
+                patch: Box::default(),
                 key: app.current_key(),
                 lines: Vec::new().into(),
                 columns: app.columns,
                 hunks: Vec::new(),
                 problem: None,
+                warnings: Vec::new(),
+                changes: 0,
             },
         );
         assert!(app.reports_no_differences());
@@ -8605,10 +9796,13 @@ mod tests {
 
     fn rendered_for(key: RenderKey) -> Cached {
         Cached {
+            patch: Box::default(),
             key,
             lines: ansi::parse(b"-left\n+right\n").into(),
             hunks: Vec::new(),
             problem: None,
+            warnings: Vec::new(),
+            changes: 0,
             columns: 120,
         }
     }
@@ -8770,11 +9964,14 @@ mod tests {
         app.cache.insert(
             1,
             Cached {
+                patch: Box::default(),
                 key,
                 lines: Vec::new().into(),
                 columns: app.columns,
                 hunks,
                 problem: None,
+                warnings: Vec::new(),
+                changes: 0,
             },
         );
         app
@@ -9526,6 +10723,32 @@ mod tests {
     }
 
     #[test]
+    fn panel_header_distinguishes_active_paused_and_failed_follow() {
+        for (watch, edited, disk_stale, label) in [
+            (false, false, false, None),
+            (true, false, false, Some("FOLLOWING")),
+            (true, true, false, Some("FOLLOW PAUSED")),
+            (true, false, true, Some("RELOAD FAILED")),
+        ] {
+            let mut app = test_app();
+            app.panels[1] = file_panel("saved text");
+            app.panels[1].watch = watch;
+            app.panels[1].edited = edited;
+            app.panels[1].disk_stale = disk_stale;
+            let (ctx, screen) = modal_test_context();
+            let mut output = ctx.run_ui(screen_input(screen), |ui| app.panel_row(ui, &ctx));
+            output.textures_delta.clear();
+            let update = output.platform_output.accesskit_update.unwrap();
+            for state in ["FOLLOWING", "FOLLOW PAUSED", "RELOAD FAILED"] {
+                let visible = update.nodes.iter().any(|(_, node)| {
+                    node.label() == Some(state) || node.value() == Some(state)
+                });
+                assert_eq!(visible, label == Some(state), "expected {label:?}, checking {state}");
+            }
+        }
+    }
+
+    #[test]
     fn combine_stays_reachable_for_an_empty_pair() {
         let mut app = test_app();
         app.add_panel();
@@ -9861,11 +11084,14 @@ mod tests {
         app.cache.insert(
             app.shown,
             Cached {
+                patch: Box::default(),
                 key: app.current_key(),
                 lines: Vec::new().into(),
                 columns: app.columns,
                 hunks: Vec::new(),
                 problem: None,
+                warnings: Vec::new(),
+                changes: 0,
             },
         );
         assert!(app.is_fresh());
@@ -9954,17 +11180,181 @@ mod tests {
         app.sync_watches(&ctx);
 
         assert!(!app.panels[0].watch, "the failed request remained armed");
-        assert!(
-            app.notice
-                .as_deref()
-                .is_some_and(|n| n.contains("Cannot watch"))
-        );
-        app.notice = None;
+        assert!(app.error.as_deref().is_some_and(|e| e.contains("no longer followed")));
+        app.error = None;
         app.sync_watches(&ctx);
         assert!(
-            app.notice.is_none(),
+            app.error.is_none() && app.notice.is_none(),
             "the failed watch was retried on the next repaint"
         );
+    }
+
+    /// Deleting the file got RELOAD FAILED, a stale mark and Copy diff off.
+    /// Removing its whole folder got a raw notify message -- "No path was
+    /// found. about [...]" -- and a diff that went on saying "identical".
+    #[test]
+    fn a_followed_file_whose_folder_is_removed_ends_like_a_deleted_one() {
+        let dir = temp_path("watch-folder-removed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("actual.txt");
+        std::fs::write(&path, "total=3\n").unwrap();
+        let mut app = test_app();
+        app.panels[0].text = "total=3\n".into();
+        app.panels[1].bind(path).unwrap();
+        app.panels[1].watch = true;
+        app.compared = true;
+        app.cache.insert(app.shown, Cached {
+            patch: Box::default(),
+            key: app.current_key(),
+            lines: Vec::new().into(),
+            columns: app.columns,
+            hunks: Vec::new(),
+            problem: None,
+            warnings: Vec::new(),
+            changes: 0,
+        });
+        assert!(app.is_fresh() && app.reports_no_differences());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        app.sync_watches(&egui::Context::default());
+
+        assert!(app.panels[1].disk_stale, "the header must say RELOAD FAILED");
+        assert_eq!(app.panels[1].text, "total=3\n", "the last readable version stays");
+        assert!(!app.is_fresh() && !app.reports_no_differences());
+        assert_eq!(app.clipboard_diff(), None);
+        let error = app.error.as_deref().expect("a sentence about it");
+        assert!(error.starts_with("actual.txt and its folder are gone"), "{error}");
+        assert!(!error.contains("No path was found") && !error.contains("about ["), "{error}");
+    }
+
+    /// No event reaches a followed file when a folder above its own is removed
+    /// (see `WATCH_LIVENESS`), so the panel has to notice by looking.
+    #[test]
+    fn a_followed_file_whose_folder_vanished_without_an_event_is_noticed() {
+        let root = temp_path("watch-ancestor-removed");
+        let dir = root.join("build").join("out");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("report.txt");
+        std::fs::write(&path, "total=3\n").unwrap();
+        let mut app = test_app();
+        app.panels[0].text = "total=3\n".into();
+        app.panels[1].bind(path).unwrap();
+        app.panels[1].watch = true;
+        let ctx = egui::Context::default();
+
+        // Present, and due for a check: nothing to do.
+        app.folders_checked = Instant::now() - WATCH_LIVENESS;
+        app.tick(&ctx);
+        assert!(app.pending_reload.is_none() && !app.panels[1].disk_stale);
+
+        // Gone, but checked a moment ago: not asked again yet.
+        std::fs::remove_dir_all(root.join("build")).unwrap();
+        app.tick(&ctx);
+        assert!(app.pending_reload.is_none());
+
+        app.folders_checked = Instant::now() - WATCH_LIVENESS;
+        app.tick(&ctx);
+        assert!(app.pending_reload.is_some(), "the missing folder went unnoticed");
+        app.pending_reload = Some(Instant::now() - WATCH_DEBOUNCE);
+        app.tick(&ctx);
+        assert!(app.panels[1].disk_stale, "the header must say RELOAD FAILED");
+        assert_eq!(app.panels[1].text, "total=3\n");
+        assert!(app.error.as_deref().is_some_and(|e| e.contains("could not reload")));
+
+        // Reported once: a panel whose reload failed is not asked about again.
+        app.folders_checked = Instant::now() - WATCH_LIVENESS;
+        app.tick(&ctx);
+        assert!(app.pending_reload.is_none());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// Typing into a file panel and undoing it left EDITED on the header and
+    /// the panel in the unsaved-content prompt, with nothing unsaved in it.
+    #[test]
+    fn a_buffer_typed_back_to_its_file_is_not_edited() {
+        let dir = temp_path("typed-back");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config_after.rs");
+        std::fs::write(&path, "let greeting = \"hello\";\n").unwrap();
+        let mut app = test_app();
+        app.panels[1].bind(path.clone()).unwrap();
+        app.panels[1].watch = true;
+
+        app.panels[1].text.push('x');
+        app.panels[1].edited_by_hand();
+        assert!(app.panels[1].edited);
+        assert_eq!(app.unsaved_panels(), vec![1]);
+        app.panels[1].text.pop();
+        app.panels[1].edited_by_hand();
+        assert!(!app.panels[1].edited, "the buffer is the file again");
+        assert!(app.unsaved_panels().is_empty());
+
+        // The same length is not the same text.
+        app.panels[1].text = "let greeting = \"HELLO\";\n".into();
+        app.panels[1].edited_by_hand();
+        assert!(app.panels[1].edited);
+
+        // And what counts is the file as it is now: put back to what was
+        // loaded after the file was rewritten, the text exists only here.
+        std::fs::write(&path, "let greeting = \"adieu\";\n").unwrap();
+        app.panels[1].text = "let greeting = \"hello\";\n".into();
+        app.panels[1].edited_by_hand();
+        assert!(app.panels[1].edited);
+
+        let new_contents = "let greeting = \"goodbye for now\";\n";
+        let old_stamp = app.panels[1].loaded.unwrap();
+        std::fs::write(&path, new_contents).unwrap();
+        app.panels[1].changed_on_disk = true;
+        app.panels[1].text = new_contents.into();
+        app.panels[1].edited_by_hand();
+        assert_ne!(old_stamp.len, app.panels[1].loaded.unwrap().len);
+        assert!(app.panels[1].loaded == saved_file_stamp(&path));
+        assert!(!app.panels[1].edited && !app.panels[1].changed_on_disk);
+        assert!(app.unsaved_panels().is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A paused panel kept its edit through a rewrite of the file, which is
+    /// right, and said nothing about the rewrite, which is not.
+    #[test]
+    fn a_paused_panel_says_when_its_file_changed_underneath() {
+        let dir = temp_path("paused-changed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("actual.txt");
+        std::fs::write(&path, "failed=1\n").unwrap();
+        let mut app = test_app();
+        app.panels[1].bind(path.clone()).unwrap();
+        app.panels[1].watch = true;
+        app.panels[1].text.push_str("typed\n");
+        app.panels[1].edited_by_hand();
+        let ctx = egui::Context::default();
+        let chips = |app: &mut App| {
+            let (ctx, screen) = modal_test_context();
+            let mut output = ctx.run_ui(screen_input(screen), |ui| app.panel_row(ui, &ctx));
+            output.textures_delta.clear();
+            node_texts(&output.platform_output.accesskit_update.unwrap())
+        };
+
+        // A wake-up for some other reason is not a change.
+        app.pending_reload = Some(Instant::now() - WATCH_DEBOUNCE);
+        app.tick(&ctx);
+        assert!(!app.panels[1].changed_on_disk);
+        assert!(!chips(&mut app).iter().any(|text| text == "CHANGED ON DISK"));
+
+        std::fs::write(&path, "failed=2\nstatus=red\n").unwrap();
+        app.pending_reload = Some(Instant::now() - WATCH_DEBOUNCE);
+        app.tick(&ctx);
+        assert_eq!(app.panels[1].text, "failed=1\ntyped\n", "the edit is kept");
+        assert!(app.panels[1].changed_on_disk);
+        let shown = chips(&mut app);
+        for chip in ["FOLLOW PAUSED", "CHANGED ON DISK"] {
+            assert!(shown.iter().any(|text| text == chip), "missing {chip}: {shown:?}");
+        }
+
+        app.reload_panel(1);
+        assert!(!app.panels[1].changed_on_disk && !app.panels[1].edited);
+        assert_eq!(app.panels[1].text, "failed=2\nstatus=red\n");
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -9982,6 +11372,855 @@ mod tests {
     #[test]
     fn panels_are_labelled_by_position() {
         assert_eq!((title(0), title(1), title(5)), ('A', 'B', 'F'));
+    }
+
+    /// In Whole file view git reports one hunk, so the strip read "1 of 1" over
+    /// a pair with hundreds of changes.
+    #[test]
+    fn whole_file_view_says_how_many_changes_its_one_block_holds() {
+        let delta = Delta::discover().expect("these tests require `delta` on PATH");
+        let lines: Vec<String> = (0..40).map(|i| format!("line {i}\n")).collect();
+        let mut changed = lines.clone();
+        for i in [2, 17, 33] {
+            changed[i] = format!("changed {i}\n");
+        }
+        let mut app = test_app();
+        app.opts.inherit_gitconfig = false;
+        app.panels[0].text = lines.concat();
+        app.panels[1].text = changed.concat();
+        app.compared = true;
+        let (ctx, _) = modal_test_context();
+        let strip = |app: &mut App, context: Context| {
+            app.settings.context = context;
+            render_test_pair(app, &delta);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1_240.0, 860.0));
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let mut output = ctx.run_ui(screen_input(screen), |ui| app.diff_area(ui, &ctx, 8.0));
+                output.textures_delta.clear();
+                texts = node_texts(&output.platform_output.accesskit_update.unwrap());
+            }
+            texts
+        };
+
+        let whole = strip(&mut app, Context::Whole);
+        let cached = app.shown_diff().unwrap();
+        assert_eq!((cached.hunks.len(), cached.changes), (1, 3));
+        assert!(whole.iter().any(|text| text == "3 changes in 1 block"), "{whole:?}");
+
+        let tight = strip(&mut app, Context::Tight);
+        let cached = app.shown_diff().unwrap();
+        assert_eq!((cached.hunks.len(), cached.changes), (3, 3));
+        assert!(!tight.iter().any(|text| text.contains("changes in")), "{tight:?}");
+    }
+
+    /// In a panel opened from a file, the override field kept the first
+    /// character typed and dropped the rest: "klingon" arrived as "k". The
+    /// sentence above the field is drawn only until an override exists, and
+    /// the field's id used to be counted from the widgets before it.
+    #[test]
+    fn the_language_field_of_a_file_panel_takes_more_than_one_character() {
+        let mut app = test_app();
+        app.panels[1] = file_panel("fn main() {}\n");
+        let (ctx, screen) = modal_test_context();
+        let pass = |app: &mut App, events: Vec<egui::Event>| {
+            let mut input = screen_input(screen);
+            input.events = events;
+            let mut output = ctx.run_ui(input, |ui| app.panel_row(ui, &ctx));
+            output.textures_delta.clear();
+            output.platform_output.accesskit_update.unwrap()
+        };
+        let click = |at: egui::Pos2| {
+            [true, false].map(|pressed| egui::Event::PointerButton {
+                pos: at, button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            })
+        };
+        let click_on = |app: &mut App, label: &str| {
+            let mut update = pass(app, Vec::new());
+            for _ in 0..3 {
+                update = pass(app, Vec::new());
+            }
+            let at = labelled_bounds(&update, label)
+                .unwrap_or_else(|| panic!("{label:?} is on screen: {:?}", node_texts(&update)))
+                .center();
+            let [press, release] = click(at);
+            pass(app, vec![egui::Event::PointerMoved(at), press]);
+            pass(app, vec![release]);
+        };
+
+        click_on(&mut app, "Panel B language: rs");
+        click_on(&mut app, "Panel B language override");
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(language_edit_id(1)));
+
+        // The click that focused the field must not have closed the menu
+        // around it, which is what a menu does with a click by default.
+        let open = pass(&mut app, Vec::new());
+        assert!(
+            labelled_bounds(&open, "Panel B language override").is_some(),
+            "clicking into the field closed its menu",
+        );
+        pass(&mut app, vec![egui::Event::Text("k".into())]);
+        assert_eq!(app.panels[1].language.as_deref(), Some("k"));
+        pass(&mut app, vec![egui::Event::Text("l".into())]);
+        assert_eq!(app.panels[1].language.as_deref(), Some("kl"), "the second character was lost");
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(language_edit_id(1)));
+
+        // The menu's one button still closes it.
+        click_on(&mut app, "Detect automatically");
+        let closed = pass(&mut app, Vec::new());
+        assert_eq!(app.panels[1].language, None);
+        assert!(labelled_bounds(&closed, "Panel B language override").is_none());
+    }
+
+    /// `xtt` for `txt` took the colours away exactly as `txt` would have, and
+    /// nothing said it was not a language.
+    #[test]
+    fn a_language_delta_does_not_know_is_marked_and_still_accepted() {
+        let mut app = test_app();
+        app.delta = Delta::discover().expect("these tests require `delta` on PATH");
+        app.panels[1].text = "fn main() {}\n".into();
+        assert_eq!(app.unknown_language_note(1), None, "no override, nothing to mark");
+        assert!(app.known_languages.is_none(), "delta is asked only when there is a name to check");
+
+        app.panels[1].language = Some("xtt".into());
+        let note = app.unknown_language_note(1).expect("a note about xtt");
+        assert!(note.contains("“xtt”") && note.contains("does not know"), "{note}");
+        assert_eq!(app.panels[1].language_hint().as_deref(), Some("xtt"), "it is not blocked");
+
+        for known in ["txt", "rs", "RS", "ipynb"] {
+            app.panels[1].language = Some(known.into());
+            assert_eq!(app.unknown_language_note(1), None, "{known} is a language");
+        }
+        app.panels[1].language = Some(" Rust ".into());
+        assert!(app.unknown_language_note(1).unwrap().contains("Use a file extension"));
+
+        // A delta that cannot list its languages is not grounds to mark any.
+        let mut app = test_app();
+        app.panels[1].language = Some("xtt".into());
+        assert_eq!(app.unknown_language_note(1), None);
+    }
+
+    /// A gitconfig `syntax-theme` delta does not know drew the diff in delta's
+    /// default theme -- a dark one, in a light window -- with no word about it:
+    /// delta exits 0 and the only trace is a line on its stderr.
+    #[test]
+    fn a_warning_from_a_successful_render_is_shown_once() {
+        let delta = Delta::discover().expect("these tests require `delta` on PATH");
+        let mut app = test_app();
+        app.opts.inherit_gitconfig = false;
+        app.opts.syntax_theme = Some("no-such-theme".into());
+        app.panels[0].text = "let greeting = \"hi\";\n".into();
+        app.panels[1].text = "let greeting = \"hello\";\n".into();
+        app.compared = true;
+        let render = |app: &App| render_job(
+            &delta, &app.panels[0].to_input(true), &app.panels[1].to_input(true),
+            &app.effective_options(), app.current_key(), false, &Cancel::default(),
+        ).expect("delta succeeds and falls back to its default theme");
+
+        let cached = render(&app);
+        assert!(
+            cached.warnings.iter().any(|w| w.contains("no-such-theme")),
+            "delta's stderr was dropped: {:?}", cached.warnings,
+        );
+        assert!(!render::is_empty(&cached.lines), "the diff is still drawn");
+        app.tx.send(Job::Done(app.shown, cached, Duration::ZERO)).unwrap();
+        app.poll();
+        let notice = app.notice.take().expect("a notice");
+        assert!(notice.starts_with("delta rendered this with a warning: "), "{notice}");
+        assert!(notice.contains("no-such-theme"), "{notice}");
+
+        // Dismissed, and the next render -- the next keystroke -- says it again.
+        app.panels[1].text.push_str("// more\n");
+        app.touch_edit(1);
+        let cached = render(&app);
+        assert!(!cached.warnings.is_empty());
+        app.tx.send(Job::Done(app.shown, cached, Duration::ZERO)).unwrap();
+        app.poll();
+        assert_eq!(app.notice, None, "a dismissed warning came straight back");
+    }
+
+    /// Replacing the font set discards the glyph atlas one pass later. Rows
+    /// shaped before then point into the old one -- changing only the interface
+    /// font turned the diff into wrong glyphs -- and a probe taken before then
+    /// measures the outgoing font, so the warning ran one change behind.
+    #[test]
+    fn replaced_fonts_drop_shaped_rows_and_measurements_once_they_are_live() {
+        let mut app = test_app();
+        cache_long_diff(&mut app, 40, Vec::new());
+        app.compared = true;
+        let ctx = diff_test_context(&app);
+        ctx.enable_accesskit();
+        for _ in 0..3 {
+            app_ui_test_pass(&mut app, &ctx, Vec::new());
+        }
+        assert!(!shaped_chunks(&app).is_empty());
+        // Two things only a rebuilt layout and a fresh measurement replace.
+        let stale = Probe { space: -1.0, fixed_pitch: false, cjk_ratio: None };
+        app.probe = Some(stale);
+        app.find_matches = Some(("marks the layout".into(), Vec::new()));
+
+        app.installed.0 = Some(Face {
+            family: "the face before".into(), path: "/nonexistent/before.ttf".into(), index: 0,
+        });
+        app_ui_test_pass(&mut app, &ctx, Vec::new());
+        assert!(app.fonts_replaced.is_some());
+        assert_eq!(app.probe, Some(stale), "measured before the new faces were live");
+        assert!(app.find_matches.is_some(), "reshaped with the faces on their way out");
+
+        app_ui_test_pass(&mut app, &ctx, Vec::new());
+        assert!(app.fonts_replaced.is_none());
+        assert!(app.find_matches.is_none(), "the rows shaped by the old faces were kept");
+        assert!(!shaped_chunks(&app).is_empty());
+        assert!(app.probe.is_some_and(|probe| probe.space > 0.0));
+    }
+
+    /// ⌘F on a bar that already held a query left the caret at its end, so
+    /// the next query was appended to the last one and matched nothing.
+    #[test]
+    fn opening_find_again_selects_the_query_so_typing_replaces_it() {
+        let mut app = test_app();
+        app.cache.insert(app.shown, Cached {
+            patch: Box::default(),
+            key: app.current_key(),
+            lines: ansi::parse(b"region=ap-south\nstatus=retry\n").into(),
+            columns: app.columns,
+            hunks: Vec::new(),
+            problem: None,
+            warnings: Vec::new(),
+            changes: 0,
+        });
+        app.find_query = "ap-south".into();
+        app.open_find();
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        crate::theme::install(&ctx, crate::settings::DEFAULT_UI_PT, app.settings.mono_pt);
+        for _ in 0..3 {
+            find_test_pass(&mut app, &ctx, Vec::new());
+        }
+        find_test_pass(&mut app, &ctx, vec![egui::Event::Text("status=retry".into())]);
+        assert_eq!(app.find_query, "status=retry");
+
+        // The same again while the bar is open and the field has lost its selection.
+        app.open_find();
+        find_test_pass(&mut app, &ctx, Vec::new());
+        find_test_pass(&mut app, &ctx, vec![egui::Event::Text("region".into())]);
+        assert_eq!(app.find_query, "region");
+    }
+
+    fn close_request(screen: egui::Rect) -> egui::RawInput {
+        let mut input = screen_input(screen);
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap()
+            .events.push(egui::ViewportEvent::Close);
+        input
+    }
+
+    fn labelled_bounds(update: &egui::accesskit::TreeUpdate, label: &str) -> Option<egui::Rect> {
+        update.nodes.iter().find_map(|(_, node)| {
+            let name = node.label().or(node.value())?;
+            let bounds = (name == label || name.starts_with(&format!("{label} "))).then(|| node.bounds())??;
+            Some(egui::Rect::from_min_max(
+                egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+                egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+            ))
+        })
+    }
+
+    /// Reported from a background-driven session: after a click on Keep
+    /// working, a close request in the very next frame showed no prompt.
+    #[test]
+    fn a_close_request_right_after_keep_working_is_guarded_again() {
+        let mut app = test_app();
+        app.panels[0].text = "unsaved note\n".into();
+        app.quit_menu_guarded = true;
+        let (ctx, screen) = modal_test_context();
+        let pass = |app: &mut App, input: egui::RawInput| {
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+            output.textures_delta.clear();
+            output
+        };
+        pass(&mut app, screen_input(screen));
+        let opened = pass(&mut app, close_request(screen));
+        assert!(app.quit_guard, "the first close request is held");
+        assert!(opened.viewport_output[&egui::ViewportId::ROOT].commands
+            .contains(&egui::ViewportCommand::CancelClose));
+        let settled = pass(&mut app, screen_input(screen));
+        let keep = labelled_bounds(&settled.platform_output.accesskit_update.unwrap(), "Keep working")
+            .expect("Keep working is drawn")
+            .center();
+
+        let mut click = screen_input(screen);
+        click.events = vec![
+            egui::Event::PointerMoved(keep),
+            egui::Event::PointerButton {
+                pos: keep, button: egui::PointerButton::Primary, pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: keep, button: egui::PointerButton::Primary, pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        pass(&mut app, click);
+        assert!(!app.quit_guard, "Keep working dismisses the prompt");
+
+        // No pointer event, key or idle frame in between.
+        let again = pass(&mut app, close_request(screen));
+        assert!(app.quit_guard, "the next close request must be held too");
+        assert!(again.viewport_output[&egui::ViewportId::ROOT].commands
+            .contains(&egui::ViewportCommand::CancelClose));
+        let after = pass(&mut app, screen_input(screen));
+        assert!(app.quit_guard, "and the prompt must stay up");
+        assert!(labelled_bounds(&after.platform_output.accesskit_update.unwrap(), "Keep working").is_some());
+        assert_eq!(app.panels[0].text, "unsaved note\n");
+    }
+
+    /// The one way found to make a close request vanish: the click that
+    /// answers the prompt and the next close request reach the same frame. A
+    /// window that draws only when an event arrives can hold the button
+    /// release until the close request wakes it, and the two then cancel out --
+    /// the request reopens a prompt the click closes in the same pass.
+    #[test]
+    fn a_close_request_sharing_a_frame_with_keep_working_keeps_the_prompt() {
+        let mut app = test_app();
+        app.panels[0].text = "unsaved note\n".into();
+        app.quit_menu_guarded = true;
+        let (ctx, screen) = modal_test_context();
+        let pass = |app: &mut App, input: egui::RawInput| {
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+            output.textures_delta.clear();
+            output
+        };
+        pass(&mut app, screen_input(screen));
+        pass(&mut app, close_request(screen));
+        let settled = pass(&mut app, screen_input(screen));
+        let keep = labelled_bounds(&settled.platform_output.accesskit_update.unwrap(), "Keep working")
+            .expect("Keep working is drawn")
+            .center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: keep, button: egui::PointerButton::Primary, pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        let mut press = screen_input(screen);
+        press.events = vec![egui::Event::PointerMoved(keep), button(true)];
+        pass(&mut app, press);
+        assert!(app.quit_guard);
+        let mut release_and_close = close_request(screen);
+        release_and_close.events = vec![button(false)];
+        let output = pass(&mut app, release_and_close);
+
+        assert!(app.quit_guard, "the close request must not be swallowed by the click");
+        assert!(output.viewport_output[&egui::ViewportId::ROOT].commands
+            .contains(&egui::ViewportCommand::CancelClose));
+        let after = pass(&mut app, screen_input(screen));
+        assert!(labelled_bounds(&after.platform_output.accesskit_update.unwrap(), "Keep working").is_some());
+    }
+
+    fn node_texts(update: &egui::accesskit::TreeUpdate) -> Vec<String> {
+        update.nodes.iter()
+            .filter_map(|(_, node)| node.label().or(node.value()).map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn a_drop_with_one_free_slot_counts_it_in_the_singular() {
+        assert!(drop_too_large_notice(2, 1).contains("only 1 available panel slot. "));
+        assert!(drop_too_large_notice(4, 2).contains("only 2 available panel slots. "));
+    }
+
+    /// "Nothing taken yet" was the fixed tooltip, and false at the one moment
+    /// someone hovers a disabled Undo to ask where their takes went.
+    #[test]
+    fn disabled_undo_says_when_an_edit_cleared_the_take_history() {
+        let ctx = egui::Context::default();
+        let mut app = merging_app("a\nb\n", "a\nB\n", vec![(hunk(1..2, 1..2), 0..1)]);
+        assert_eq!(app.undo_unavailable_reason(), "Nothing taken yet");
+        app.panels[2].text.push_str("typed first\n");
+        app.result_edited(2);
+        assert_eq!(app.undo_unavailable_reason(), "Nothing taken yet", "no take was lost");
+
+        let mut app = merging_app("a\nb\n", "a\nB\n", vec![(hunk(1..2, 1..2), 0..1)]);
+        app.take_hunk(0, &ctx);
+        app.panels[2].text.push_str("manual\n");
+        app.result_edited(2);
+        assert!(app.undo.is_empty());
+        assert_eq!(app.undo_unavailable_reason(), "Editing the result cleared the take history");
+        // More typing does not change the reason; starting over does.
+        app.result_edited(2);
+        assert_eq!(app.undo_unavailable_reason(), "Editing the result cleared the take history");
+        app.start_result(None);
+        assert_eq!(app.undo_unavailable_reason(), "Nothing taken yet");
+    }
+
+    /// Both ran off the overlay's right edge: the capture notice lost the end
+    /// of its first line and the baseline row ended in "compared ag".
+    #[test]
+    fn long_help_rows_and_the_capture_notice_wrap_inside_the_overlay() {
+        let message = crate::hotkey::unavailable_message(
+            "⌘⇧D is already in use, possibly by another delgui window",
+        );
+        let baseline_row = keys::help_rows().into_iter()
+            .find(|row| row.describe.contains("baseline"))
+            .expect("the baseline row")
+            .describe;
+        for (ui_pt, size) in [
+            (crate::settings::DEFAULT_UI_PT, egui::vec2(1_240.0, 860.0)),
+            (20.0, egui::vec2(720.0, 480.0)),
+        ] {
+            let mut app = App::new(test_app().delta, Settings::default(), Launch {
+                hotkey: Some(Err(message.clone())), ..Default::default()
+            });
+            app.show_help = true;
+            let ctx = egui::Context::default();
+            ctx.set_fonts(crate::fonts::definitions(None, None, None));
+            crate::theme::install(&ctx, ui_pt, 12.5);
+            ctx.enable_accesskit();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let mut update = None;
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(screen_input(screen), |_| app.help_modal(&ctx));
+                output.textures_delta.clear();
+                update = output.platform_output.accesskit_update;
+            }
+            let update = update.expect("AccessKit tree update");
+            let dialog = labelled_bounds(&update, "Keyboard and gestures").expect("help dialog");
+            for text in [baseline_row, message.as_str()] {
+                let row = labelled_bounds(&update, text)
+                    .unwrap_or_else(|| panic!("{text:?} is in the overlay"));
+                assert!(
+                    row.left() >= dialog.left() && row.right() <= dialog.right(),
+                    "at {ui_pt} pt {text:?} spans {:?}, outside the overlay's {:?}",
+                    row.x_range(), dialog.x_range(),
+                );
+            }
+            // A description that wraps takes its own height, below the row
+            // above it and above the row below.
+            let rows: Vec<egui::Rect> = keys::help_rows().iter()
+                .map(|row| labelled_bounds(&update, row.describe).expect("every row is laid out"))
+                .collect();
+            let shortest = rows.iter().map(|row| row.height()).fold(f32::INFINITY, f32::min);
+            if ui_pt == 20.0 {
+                assert!(rows.iter().any(|row| row.height() > 1.5 * shortest), "nothing wrapped");
+            }
+            for pair in rows.windows(2) {
+                assert!(
+                    pair[1].top() >= pair[0].bottom(),
+                    "at {ui_pt} pt a row at {:?} overlaps the one above at {:?}",
+                    pair[1].y_range(), pair[0].y_range(),
+                );
+            }
+        }
+    }
+
+    /// Save was the highlighted choice here and did nothing: the refusal went
+    /// to a banner behind the prompt.
+    #[test]
+    fn the_quit_prompt_offers_no_save_after_gits_target_changed_on_disk() {
+        let dir = temp_path("mergetool-quit-after-outside-edit");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (base, local, remote) = (dir.join("b"), dir.join("l"), dir.join("r"));
+        std::fs::write(&base, "base\n").unwrap();
+        std::fs::write(&local, "ours\n").unwrap();
+        std::fs::write(&remote, "theirs\n").unwrap();
+        let merged = dir.join("rollout.conf");
+        let (mut app, resolved) = test_mergetool_app(&[base, local, remote], merged.clone());
+        let result = app.result_panel().unwrap();
+        app.panels[result].text = "resolved text\n".into();
+        app.panels[result].dirty = true;
+        assert!(app.save_result(false));
+        std::fs::write(&merged, "resolved text\n# edited elsewhere\n").unwrap();
+
+        let (ctx, screen) = modal_test_context();
+        let mut output = ctx.run_ui(close_request(screen), |_| app.quit_guard(&ctx));
+        output.textures_delta.clear();
+        assert!(app.quit_guard && app.quit_target_changed);
+        assert!(!resolved.load(Ordering::Relaxed));
+        let update = output.platform_output.accesskit_update.expect("AccessKit tree update");
+        let texts = node_texts(&update);
+        assert!(
+            !texts.iter().any(|text| text.starts_with("Save to Git target")),
+            "a save that would be refused is still offered: {texts:?}",
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("changed on disk") && text.contains("Export copy…")),
+            "the prompt does not say why or what to do instead: {texts:?}",
+        );
+        for way_out in ["Quit unresolved", "Keep working"] {
+            assert!(labelled_bounds(&update, way_out).is_some(), "missing {way_out}");
+        }
+
+        // The shortcut the Save button advertised is refused as quietly.
+        let mut input = screen_input(screen);
+        input.events.push(egui::Event::ModifiersChanged(egui::Modifiers::COMMAND));
+        input.events.push(egui::Event::Key {
+            key: Key::S, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        });
+        let mut output = ctx.run_ui(input, |_| app.quit_guard(&ctx));
+        output.textures_delta.clear();
+        assert!(app.quit_guard && !app.closing);
+        assert!(app.error.is_none(), "nothing was attempted, so nothing is reported behind the prompt");
+        assert_eq!(std::fs::read_to_string(&merged).unwrap(), "resolved text\n# edited elsewhere\n");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// "Save as…" suggested `<candidate>.merged.<ext>` again for a result that
+    /// already had a file, and "Export copy…" was named after whichever of
+    /// Git's temporary side files happened to be shown.
+    #[test]
+    fn a_save_dialog_starts_from_what_the_result_is_already_tied_to() {
+        let dir = temp_path("save-dialog-start");
+        let (drafts, out, repo) = (dir.join("drafts"), dir.join("out"), dir.join("repo"));
+        for folder in [&drafts, &out, &repo] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let mut app = test_app();
+        app.panels[0].path = Some(drafts.join("base.md"));
+        app.panels[1].path = Some(drafts.join("sam.md"));
+        app.start_result(Some(0));
+        let result = app.result_panel().unwrap();
+        assert_eq!(
+            app.save_dialog_start(result),
+            ("sam.merged.md".to_owned(), drafts.canonicalize().ok()),
+            "a first save is named after the shown candidate, beside the inputs",
+        );
+        app.panels[result].saved_to = Some(out.join("final.md"));
+        assert_eq!(
+            app.save_dialog_start(result),
+            ("final.md".to_owned(), out.canonicalize().ok()),
+        );
+
+        let sides = ["notes_BASE_15745.txt", "notes_LOCAL_15745.txt", "notes_REMOTE_15745.txt"]
+            .map(|name| dir.join(name));
+        for side in &sides {
+            std::fs::write(side, format!("{}\n", side.display())).unwrap();
+        }
+        let (app, _) = test_mergetool_app(&sides, repo.join("notes.txt"));
+        let result = app.result_panel().unwrap();
+        assert_eq!(
+            app.save_dialog_start(result),
+            ("notes.copy.txt".to_owned(), repo.canonicalize().ok()),
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// With A, B and C open, removing the result left C as the baseline -- the
+    /// result's neighbour -- so the plain comparison came back the other way
+    /// round from the one the result had been started in.
+    #[test]
+    fn removing_the_result_restores_the_baseline_it_displaced() {
+        let drafts = || {
+            let mut app = test_app();
+            app.panels.push(Panel::empty());
+            for (i, p) in app.panels.iter_mut().enumerate() {
+                p.text = format!("draft {i}\n");
+            }
+            app
+        };
+        let mut app = drafts();
+        app.start_result(Some(0));
+        let result = app.result_panel().unwrap();
+        assert_eq!(app.reference, result);
+        app.shown = 2;
+        app.remove_panel(result);
+        assert_eq!(app.panels[app.reference].text, "draft 0\n");
+        assert_eq!(app.panels[app.shown].text, "draft 2\n");
+
+        // A baseline chosen by hand while the result existed is the user's.
+        let mut app = drafts();
+        app.start_result(Some(0));
+        let result = app.result_panel().unwrap();
+        app.set_reference(1);
+        app.remove_panel(result);
+        assert_eq!(app.panels[app.reference].text, "draft 1\n");
+
+        // The remembered baseline moves with its panel when an earlier one goes.
+        let mut app = drafts();
+        app.set_reference(1);
+        app.start_result(Some(1));
+        app.remove_panel(0);
+        let result = app.result_panel().unwrap();
+        app.remove_panel(result);
+        assert_eq!(app.panels[app.reference].text, "draft 1\n");
+    }
+
+    /// A changed image opened as two panels reading "Empty" under the first-run
+    /// text, which in a run of difftool windows reads as a glitch or as an
+    /// empty file.
+    #[test]
+    fn a_binary_difftool_pair_keeps_its_labels_and_says_it_is_not_text() {
+        let dir = temp_path("git-blob-binary");
+        let worktree = dir.join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let (before, after) = (dir.join("logo.png"), worktree.join("logo.png"));
+        std::fs::write(&before, [0x89, b'P', b'N', b'G', 0xff, 0x00]).unwrap();
+        std::fs::write(&after, [0x89, b'P', b'N', b'G', 0xfe, 0x01]).unwrap();
+        let mut app = test_app();
+        app.panels[0].bind_git_diff_input(before.clone(), 0, &after).unwrap();
+        app.panels[1].bind_git_diff_input(after.clone(), 1, &before).unwrap();
+
+        assert_eq!(app.panel_label(0), "Before · logo.png");
+        assert_eq!(app.panel_label(1), "After · logo.png");
+        assert!(app.window_title().contains("Before · logo.png vs After · logo.png"));
+        assert!(app.panels.iter().all(|p| p.text.is_empty() && p.path.is_none()));
+        assert_eq!(app.pair_not_text(), Some("logo.png"));
+
+        // An empty buffer standing in for an image must never be diffed: the
+        // answer would be "identical", or "deleted" against a text side.
+        let ctx = egui::Context::default();
+        app.compare_now(&ctx);
+        assert!(app.in_flight.is_none(), "a render was started over a file that is not text");
+        assert!(!app.is_fresh() && !app.reports_no_differences());
+
+        let (ctx, screen) = modal_test_context();
+        let mut output = ctx.run_ui(screen_input(screen), |ui| app.diff_area(ui, &ctx, 8.0));
+        output.textures_delta.clear();
+        let texts = node_texts(&output.platform_output.accesskit_update.unwrap());
+        assert!(
+            texts.iter().any(|text| text.contains("logo.png is not text")),
+            "nothing says why there is no diff: {texts:?}",
+        );
+        assert!(!texts.iter().any(|text| {
+            text.contains("Nothing to compare yet") || text.contains("identical")
+        }));
+
+        // One readable side changes nothing: there is still no text to diff it with.
+        std::fs::write(&before, "was text\n").unwrap();
+        app.panels[0].bind_git_diff_input(before, 0, &after).unwrap();
+        assert_eq!(app.panels[0].text, "was text\n");
+        assert_eq!(app.pair_not_text(), Some("logo.png"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A file that is not text outside a Git pair is still an error about that
+    /// file, and one that is missing is an error about the path -- it used to
+    /// be told "could not read … as text … delgui compares text".
+    #[test]
+    fn a_read_failure_names_its_cause_and_mentions_text_only_for_encoding() {
+        let dir = temp_path("read-failures");
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.txt");
+        let error = String::from(read_panel_text(&missing).unwrap_err());
+        assert!(error.starts_with(&format!("Could not read {}: ", missing.display())), "{error}");
+        assert!(!error.contains("as text") && !error.contains("compares text"), "{error}");
+
+        let binary = dir.join("image.bin");
+        std::fs::write(&binary, [0xff, 0xfe, 0x00]).unwrap();
+        let failure = read_panel_text(&binary).unwrap_err();
+        assert!(matches!(failure, ReadFailure::NotText(_)));
+        let error = String::from(failure);
+        assert!(error.contains("as text") && error.ends_with("delgui compares text."), "{error}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// What `git difftool --dir-diff` hands over.
+    #[test]
+    fn two_folders_are_reported_as_a_pair_with_the_way_out() {
+        let dir = temp_path("dir-diff");
+        let (left, right) = (dir.join("left"), dir.join("right"));
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let app = App::new(test_app().delta, Settings::default(), Launch {
+            files: vec![left.clone(), right], ..Launch::default()
+        });
+        let error = app.startup_error.as_deref().expect("a startup error");
+        assert!(error.contains("folders") && error.contains("one pair of files at a time"), "{error}");
+        assert!(error.contains("git difftool without --dir-diff"), "{error}");
+        assert!(!app.compared);
+
+        // One folder beside a file is named alone, and git is not blamed.
+        let file = dir.join("v1.txt");
+        std::fs::write(&file, "version 1\n").unwrap();
+        let app = App::new(test_app().delta, Settings::default(), Launch {
+            files: vec![file, left.clone()], ..Launch::default()
+        });
+        assert_eq!(
+            app.startup_error.as_deref(),
+            Some(format!("{} is a folder. delgui compares one pair of files at a time.", left.display()).as_str()),
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn files_beyond_the_sixth_panel_are_named() {
+        let dir = temp_path("seven-files");
+        std::fs::create_dir_all(&dir).unwrap();
+        let files: Vec<PathBuf> = (1..=8).map(|n| dir.join(format!("quote{n}.txt"))).collect();
+        for file in &files {
+            std::fs::write(file, "quote\n").unwrap();
+        }
+        let app = App::new(test_app().delta, Settings::default(), Launch {
+            files: files.clone(), ..Launch::default()
+        });
+        assert_eq!(app.panels.len(), MAX_PANELS);
+        let error = app.startup_error.as_deref().expect("a startup error");
+        assert!(error.starts_with("Only 6 panels can be opened. Not loaded: "), "{error}");
+        for skipped in &files[MAX_PANELS..] {
+            assert!(error.contains(&skipped.display().to_string()), "{error}");
+        }
+        assert!(!error.contains(&files[5].display().to_string()), "{error}");
+
+        let many: Vec<PathBuf> = (0..9).map(|n| PathBuf::from(format!("f{n}"))).collect();
+        assert!(not_loaded_notice(&many).ends_with("Not loaded: f0, f1, f2, f3 and 5 more."));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Combine… offered every starting point with all six panels in use, and
+    /// only said there was no room after one had been chosen.
+    #[test]
+    fn combine_is_disabled_with_the_add_panel_reason_when_no_slot_is_free() {
+        let mut app = test_app();
+        assert_eq!(app.combine_unavailable_reason(), None);
+        while app.panels.len() < MAX_PANELS {
+            app.add_panel();
+        }
+        for (i, p) in app.panels.iter_mut().enumerate() {
+            p.text = format!("quote {i}\n");
+        }
+        assert_eq!(app.combine_unavailable_reason(), Some(PANELS_FULL));
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        crate::theme::install(&ctx, crate::settings::DEFAULT_UI_PT, 12.5);
+        ctx.enable_accesskit();
+        let mut output = ctx.run_ui(Default::default(), |ui| app.pair_strip(ui, &ctx));
+        output.textures_delta.clear();
+        let update = output.platform_output.accesskit_update.expect("AccessKit tree update");
+        let combine = update.nodes.iter()
+            .find(|(_, node)| node.label() == Some("Combine…"))
+            .expect("the Combine button");
+        assert!(combine.1.is_disabled());
+
+        // A result that already exists needs no new slot.
+        app.remove_panel(5);
+        app.start_result(Some(0));
+        assert_eq!(app.panels.len(), MAX_PANELS);
+        assert_eq!(app.combine_unavailable_reason(), None);
+    }
+
+    /// The window says to close it and retry; closing it then asked whether to
+    /// quit unresolved, a question with one answer. Git still gets its failure.
+    #[test]
+    fn an_unusable_merge_window_closes_without_asking() {
+        let dir = temp_path("mergetool-unusable-close");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (local, remote) = (dir.join("local"), dir.join("remote"));
+        std::fs::write(&local, "ours\n").unwrap();
+        std::fs::write(&remote, "theirs\n").unwrap();
+        let (mut app, resolved) =
+            test_mergetool_app(&[dir.join("no-such-base"), local, remote], dir.join("MERGED"));
+        assert!(app.mergetool_load_failed);
+        resolved.store(true, Ordering::Relaxed);
+
+        let (ctx, screen) = modal_test_context();
+        let mut output = ctx.run_ui(close_request(screen), |_| app.quit_guard(&ctx));
+        output.textures_delta.clear();
+        assert!(!app.quit_guard, "nothing can be saved here, so there is nothing to ask");
+        assert!(!output.viewport_output[&egui::ViewportId::ROOT].commands
+            .contains(&egui::ViewportCommand::CancelClose));
+        assert!(!resolved.load(Ordering::Relaxed), "the exit status must still say unresolved");
+
+        // Typed text is still asked about, as in any other window.
+        app.panels[1].text.push_str("typed\n");
+        app.panels[1].edited = true;
+        let mut output = ctx.run_ui(close_request(screen), |_| app.quit_guard(&ctx));
+        output.textures_delta.clear();
+        assert!(app.quit_guard);
+        let texts = node_texts(&output.platform_output.accesskit_update.unwrap());
+        assert!(texts.iter().any(|text| text == "Unsaved panel contents"), "{texts:?}");
+        assert!(!texts.iter().any(|text| text.contains("Git merge is not saved")), "{texts:?}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_removed_saved_feature_is_named() {
+        let (quiet, loud) = ("quiet".to_string(), "loud".to_string());
+        assert_eq!(features_gone_notice(&[]), None);
+        assert_eq!(
+            features_gone_notice(&[&quiet]).as_deref(),
+            Some("The saved delta feature “quiet” is no longer defined by your gitconfig, so it was disabled."),
+        );
+        let both = features_gone_notice(&[&quiet, &loud]).unwrap();
+        assert!(both.contains("“quiet”, “loud” are no longer defined"), "{both}");
+    }
+
+    /// Autosave and close both write through delgui's profile transaction.
+    #[test]
+    fn saving_rereads_the_preferences_file_another_window_wrote() {
+        let dir = temp_path("two-windows");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("app.ron");
+        let mut app = App::new(test_app().delta, Settings::default(), Launch {
+            settings_file: Some(file.clone()), ..Launch::default()
+        });
+        let other_window = Settings { theme: ThemeChoice::Light, ..Settings::default() };
+        let stored = HashMap::from([(
+            eframe::APP_KEY.to_owned(), ron::ser::to_string(&other_window).unwrap(),
+        )]);
+        std::fs::write(&file, ron::ser::to_string(&stored).unwrap()).unwrap();
+
+        app.settings.mono_pt = 20.0;
+        let mut storage = TestStorage::default();
+        eframe::App::save(&mut app, &mut storage);
+        assert!(eframe::Storage::get_string(&storage, eframe::APP_KEY).is_none());
+        let saved = Settings::load(Some(&file)).original;
+        assert_eq!(saved.theme, ThemeChoice::Light, "the other window's change was overwritten");
+        assert_eq!(saved.mono_pt, 20.0);
+
+        // Once saved, this window's change is no longer news: if the other
+        // window changes the same preference later, that is the newer choice.
+        let later = Settings { mono_pt: 11.0, ..other_window };
+        let stored = HashMap::from([(
+            eframe::APP_KEY.to_owned(), ron::ser::to_string(&later).unwrap(),
+        )]);
+        std::fs::write(&file, ron::ser::to_string(&stored).unwrap()).unwrap();
+        eframe::App::save(&mut app, &mut storage);
+        assert_eq!(Settings::load(Some(&file)).original.mono_pt, 11.0);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn opening_and_saving_a_profile_persists_missing_font_repairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("app.ron");
+        let missing = fonts::Face {
+            family: "Delgui Test Missing Font".into(),
+            path: dir.path().join("uninstalled.ttf"),
+            index: 0,
+        };
+        let original = Settings {
+            ui_font: Some(missing.clone()),
+            ui_font_strong: Some(missing.clone()),
+            mono_font: Some(missing),
+            ..Settings::default()
+        };
+        original.save_to(&file, &original).unwrap();
+        let loaded = Settings::load(Some(&file));
+        let fallback = loaded.settings.ui_font.clone();
+        assert_ne!(fallback, original.ui_font);
+        let mut app = App::new(test_app().delta, loaded.settings, Launch {
+            settings_file: Some(file.clone()),
+            settings_before_repairs: Some(loaded.original),
+            ..Launch::default()
+        });
+        eframe::App::save(&mut app, &mut TestStorage::default());
+
+        let saved = Settings::load(Some(&file)).original;
+        assert_eq!(saved.ui_font, fallback);
+        assert!(saved.ui_font_strong.is_none());
+        assert!(saved.mono_font.is_none());
+    }
+
+    #[test]
+    fn a_skipped_paste_is_said_in_the_window() {
+        let app = App::new(test_app().delta, Settings::default(), Launch {
+            paste_skipped: true, ..Launch::default()
+        });
+        assert_eq!(app.notice.as_deref(), Some("The clipboard held no text, so --paste was skipped."));
+        assert!(test_app().notice.is_none());
     }
 
     /// The example pair repeated to `bytes`, every line tagged with its copy so

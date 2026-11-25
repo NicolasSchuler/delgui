@@ -6,12 +6,106 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Updated dependencies: egui and eframe 0.36.2, notify 8.2.2, arboard 3.7, rfd 0.18 and
+  global-hotkey 0.10. On macOS, global-hotkey 0.10 refuses a capture shortcut that another
+  application already holds, so `--hotkey` reports it as unavailable instead of registering
+  a shortcut that never fires.
+
 ### Fixed
 
+- With `--hotkey`, clipboard capture responds while delgui is idle in the background.
+  delgui reports an unavailable shortcut in the window, including on Wayland.
+- Paste into a fresh panel now preserves text selected in the focused editor. It fills an
+  empty panel or adds one, and shows the new candidate against the baseline.
+- Opening or dropping a file into a candidate panel selects its comparison.
+- **Wrap** allows eight continuations per side-by-side line, enough to reveal more changes in
+  narrow comparisons. Longer lines are marked as truncated to keep rendering bounded.
+- **Copy diff** includes the baseline and candidate labels and marks removed and added lines
+  with `-` and `+`, including when copied from a side-by-side view.
+- Find shows which context it searched. After a miss in a limited-context comparison,
+  **Search whole file** expands the context and keeps the query.
+- File panel headers show when following disk changes is active, paused or failed.
+- The first result Save dialog opens in the source folder when all file-backed inputs share it.
+- Git difftool shows the filename with **Before** or **After**. Added and deleted files
+  show **Absent before** or **Absent after** on the missing side.
+- After saving a merge, the status tells you when to close the window and return to Git.
+  Editing the result or changing the saved target on disk updates that status.
 - Following files on Linux no longer reports a watcher failure when a deleted
   directory's watch has already been removed by the filesystem backend.
 - The source build requirement now states Rust 1.95, as required by the GUI
   dependencies. CI checks that compiler explicitly instead of using stable.
+- A binary file opened from Git difftool keeps its **Before** and **After** labels and says
+  that the file is not text and cannot be shown, instead of the first-run screen.
+  Its tooltip shows the source path.
+- A folder on the command line is reported as a folder. Two folders, which is what
+  `git difftool --dir-diff` passes, say to run `git difftool` without `--dir-diff`.
+- With more than six files on the command line, the notice names the files that were not
+  loaded.
+- `--paste` says in the window when the clipboard held no text and the paste was skipped.
+- A file that cannot be read is reported with the system's reason. Only a file that is not
+  UTF-8 is described as not being text.
+- A missing or outdated delta shows the startup dialog only when delgui was not started from
+  a terminal. The message is still printed to stderr, and the exit status is still 1.
+- The outdated-delta message names the version once: "found delta 0.17.0".
+- **Save as…** suggests the result's current file name and folder once it has been saved.
+  In a merge, **Export copy…** suggests a name built from Git's file, such as
+  `notes.copy.txt`, in that file's folder.
+- When Git's file changed on disk after the merge was saved, the quit prompt no longer
+  offers a save that would be refused. It says that the file changed and points to
+  **Export copy…** and **Quit unresolved**.
+- A merge window whose Git inputs did not load closes without asking for confirmation.
+  Git still receives the failure status.
+- A close request that arrives in the same frame as **Keep working** keeps the prompt open
+  instead of being dropped.
+- **Remove the result panel** restores the baseline that was in effect before the result
+  was started.
+- **Combine…** is disabled while all six panels are in use, with the same reason as
+  **+ Panel**.
+- The disabled **Undo** explains that editing the result cleared the take history, when
+  that is why there is nothing to undo.
+- Long rows in the keyboard overlay, and the notice about an unavailable capture shortcut,
+  wrap inside the overlay.
+- When the capture shortcut is already taken, the notice says so in words, and that
+  another delgui window may hold it.
+- The notice for a drop with more files than free panels reads "1 available panel slot".
+- `--paste` also reports a skipped paste when the clipboard was emptied, not only when it
+  held something other than text.
+- Changing only the interface font no longer leaves the diff drawn with wrong glyphs.
+- The "not monospaced" warning under the diff font describes the font just chosen, not
+  the one before it.
+- The Option key `⌥` is drawn in the keyboard overlay instead of an empty box.
+- When context joins several changes into one block, the difference counter also says how
+  many changes there are: "3 changes in 1 block" in **Whole file** view, where Git reports
+  a single block. **Previous change** and **Next change** still step through blocks, and
+  say so when there is only one.
+- Turning **Use my [delta] gitconfig** back on sets **Side by side** and **Numbers** to what
+  the gitconfig will draw, removes the notice that inheritance was turned off, and restores
+  the presets that were ticked before.
+- A warning delta prints while rendering successfully, such as an unknown `syntax-theme` in
+  the gitconfig, is shown as a notice, once per distinct warning.
+- When the folder of a followed file is removed or renamed, the panel shows **Reload
+  failed**, the diff is marked out of date, and the message says that the file and its
+  folder are gone. This now happens by itself, without the window needing other input.
+  A folder further up that disappears is noticed within two seconds.
+- A file panel whose text is typed or undone back to exactly what the file holds is no
+  longer marked **Edited** or listed as unsaved, even after an external rewrite changes
+  the file's length.
+- A followed panel that is paused by edits shows **Changed on disk** when the file was
+  written to underneath it.
+- The startup notice about a saved delta feature that the gitconfig no longer defines names
+  the feature.
+- Saved text sizes outside the supported range are reported when they are corrected.
+- An unreadable preferences file, including invalid UTF-8, is reported and backed up as
+  `app.unreadable.ron` before replacement.
+- Overlapping preference saves on one profile preserve unrelated changes from both windows.
+  A save also keeps fallback font choices when a saved font is missing.
+- The language field in a panel's syntax menu checks file extensions, including extensions
+  on continuation rows of delta's language list, and warns about unrecognized input.
+- The language field of a panel opened from a file keeps every character typed, not only
+  the first, and clicking into the field no longer closes its menu.
+- `⌘F` with the find bar already open selects the current query.
 
 ## [0.2.0] - 2026-10-10
 

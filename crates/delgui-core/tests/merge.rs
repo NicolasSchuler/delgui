@@ -371,6 +371,30 @@ fn zero_context_is_what_makes_the_changes_separately_takeable() {
 
 /// Two buffers that match produce no hunks and nothing to take, rather than an
 /// empty hunk that would splice nothing.
+/// The same pair at git's three context widths: one change count, however many
+/// hunks it arrives in. Whole-file context is the case that matters -- there
+/// the hunk count is one, and was what the "n of m" counter showed.
+#[test]
+fn the_change_count_does_not_depend_on_the_context_width() {
+    let d = delta();
+    let lines: Vec<String> = (0..60).map(|i| format!("line {i}\n")).collect();
+    let mut changed = lines.clone();
+    for i in [3, 5, 30, 31, 58] {
+        changed[i] = format!("changed {i}\n");
+    }
+    let (left, right) = (
+        Input::Buffer(lines.concat().into_bytes()),
+        Input::Buffer(changed.concat().into_bytes()),
+    );
+    let mut hunks = Vec::new();
+    for context in [0, 3, 1_000_000] {
+        let patch = d.diff(&left, &right, &Options { context, ..options() }).unwrap();
+        assert_eq!(merge::change_count(&patch), 4, "at context {context}");
+        hunks.push(merge::parse(&patch).len());
+    }
+    assert_eq!(hunks, [4, 3, 1]);
+}
+
 #[test]
 fn identical_buffers_have_nothing_to_take() {
     let (hunks, lines) = pipeline("same\ntext\n", "same\ntext\n", &options());

@@ -17,7 +17,7 @@ delgui-core.workspace = true
 eframe = { version = "0.36", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "wayland", "x11", "persistence"] }
 egui = "0.36"
 arboard = "3.6"
-rfd = "0.17"
+rfd = "0.18"
 unicode-width = "0.2"
 # Enumerating installed fonts. Pure Rust on every platform -- font-kit would drag
 # freetype and fontconfig C libraries in on Linux for the same answer.
@@ -26,7 +26,11 @@ fontdb = { version = "0.24", default-features = false, features = ["fs", "memmap
 # egui, which panics on unparseable font data from inside the event loop.
 read-fonts = "0.41"
 serde = { version = "1", features = ["derive"] }
-global-hotkey = "0.8"
+# Preserve the RON profile format used by earlier versions of delgui.
+ron = "0.12"
+# Atomically replace the profile from a temporary file in the same directory.
+tempfile = "3"
+global-hotkey = "0.10"
 
 # Already in the tree under winit. Used for one edit to the menu winit builds:
 # repointing its Quit item away from `terminate:`, which destroys unsaved panels

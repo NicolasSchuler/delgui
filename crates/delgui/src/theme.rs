@@ -307,7 +307,8 @@ pub fn type_scale(s: &mut Style, ui_pt: f32, mono_pt: f32) {
         ),
         (
             TextStyle::Name(CHORD.into()),
-            FontId::new(ui_pt - 2.0, Monospace),
+            // Not `Monospace`: that chain has no `⌥`. See `fonts::chord_family`.
+            FontId::new(ui_pt - 2.0, crate::fonts::chord_family()),
         ),
     ]
     .into();

@@ -517,9 +517,8 @@ struct Place {
 /// them for as long as they stay within [`RETAIN_VIEWPORTS`] of it.
 ///
 /// It keeps no text of its own. The parsed rows are shared with the render
-/// cache, and everything that reads the diff's text rather than drawing it --
-/// *Copy diff*, find, the AccessKit value of a chunk nobody is looking at --
-/// reads the rows instead. That is exact: a chunk's galley text is its rows'
+/// cache. Find and the AccessKit value of an undrawn chunk read the rows
+/// directly. That is exact: a chunk's galley text is its rows'
 /// span text joined by `'\n'`, because an `ESC[K` fill is paint, not
 /// characters.
 ///
@@ -791,8 +790,7 @@ impl PreparedLayout {
         );
     }
 
-    /// True when there is nothing to copy or search: what [`Self::to_text`]
-    /// would return is empty, which takes at most one row and no characters.
+    /// True when the body contains at most one row and no characters.
     pub fn is_empty(&self) -> bool {
         let rows = self.rows();
         rows.len() < 2
@@ -801,12 +799,9 @@ impl PreparedLayout {
                 .all(|line| line.spans.iter().all(|span| span.text.is_empty()))
     }
 
-    /// The whole diff as one string. Built on demand -- a *Copy diff* click --
-    /// never per frame.
-    ///
-    /// Every row of the body, merge mode included: rows outside every hunk
-    /// are not drawn there, but they are still the diff that was rendered.
-    pub fn to_text(&self) -> String {
+    /// The rendered body as a single string, for checking chunked text against it.
+    #[cfg(test)]
+    fn to_text(&self) -> String {
         join_rows(self.rows())
     }
 

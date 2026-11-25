@@ -457,6 +457,24 @@ pub fn pressed(input: &egui::InputState) -> Vec<Action> {
         })
 }
 
+/// Claim native fresh-panel pastes before a focused text field can insert them.
+pub fn take_panel_pastes(input: &mut egui::RawInput, mut modifiers: Modifiers, pastes: &mut Vec<String>) {
+    // egui-winit turns both ⌘V and ⌘⇧V into Paste(text), with no key press.
+    // The modifiers at that event can differ from those at either frame boundary.
+    input.events.retain_mut(|event| {
+        match event {
+            egui::Event::ModifiersChanged(next) => modifiers = *next,
+            egui::Event::WindowFocused(false) => modifiers = Modifiers::NONE,
+            egui::Event::Paste(text) if modifiers.matches_exact(CMD_SHIFT) => {
+                pastes.push(std::mem::take(text));
+                return false;
+            }
+            _ => {}
+        }
+        true
+    });
+}
+
 /// Keep an app shortcut from also reaching the focused widget. In particular,
 /// egui activates a focused button on Enter even when modifiers are held.
 pub fn consume(input: &mut egui::InputState, action: Action) {

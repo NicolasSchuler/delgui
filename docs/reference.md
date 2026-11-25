@@ -17,7 +17,7 @@ source that defines them. For why the design is the way it is, see
 
 delta is a hard dependency. It is found by plain `PATH` lookup — there is no config key, no environment override and no bundled copy — and `delta --version` is parsed at startup. Git is required because delgui runs its own `git diff --no-index` step before every render rather than letting delta shell out to one.
 
-If either is missing, delgui prints to stderr, shows a dialog, and exits 1.
+If either is missing, delgui prints to stderr and exits 1. It also shows a dialog when stderr is not a terminal, which is how a double-clicked app gets to say why.
 
 | condition | what happens |
 | --- | --- |
@@ -41,10 +41,10 @@ delgui [OPTIONS] [FILE]...
 
 | flag | takes | what it does |
 | --- | --- | --- |
-| `--paste` |  | Load the clipboard into the first panel at startup. Nothing happens if the clipboard holds no text. |
+| `--paste` |  | Load the clipboard into the first panel at startup. If the clipboard holds no text, nothing is loaded and the window says so. |
 | `--combine` |  | Start with a result panel, seeded from the first input panel, ready to take differences into. Non-empty clipboard text loaded with --paste takes that panel before files do. |
-| `--watch` |  | Follow every file given on the command line, re-reading and re-diffing when it changes on disk. |
-| `--hotkey` |  | Register a system-wide hotkey that focuses the window and pastes into a fresh panel. It works only while delgui is running. Failure to register is reported and the app continues without it. |
+| `--watch` |  | Follow every file given on the command line. The panel header shows when following is active, paused by local edits, or a reload failed. |
+| `--hotkey` |  | Enable clipboard capture from other apps while delgui runs on macOS or Linux X11. If registration fails, delgui shows a message in the window. See [Keyboard](#keyboard) for the shortcuts. |
 | `--mergetool` | `BASE LOCAL REMOTE MERGED` | Resolve a merge conflict for Git. Exactly four paths, bound by position. |
 | `--version` |  | Print `delgui` and its version to stdout and exit 0, without looking for delta or Git. |
 | `--help` |  | Print usage to stdout and exit 0. |
@@ -52,7 +52,7 @@ delgui [OPTIONS] [FILE]...
 
 Every flag is a plain boolean: there is no `--flag=value` form and no `--` separator. An unrecognised argument beginning with `-` is an error — usage goes to stderr and the exit status is 2 — rather than being ignored, because a silently dropped `--wach` starts an app that never watches.
 
-Remaining arguments are file paths. They fill panels from the first empty one, adding panels as needed up to the limit of 6. A file larger than 4 MB is refused.
+Remaining arguments are file paths. They fill panels from the first empty one, adding panels as needed up to the limit of 6; files beyond it are not loaded and the window names them. A file larger than 4 MB is refused, and so is a folder: delgui compares one pair of files at a time, so under Git use `git difftool` without `--dir-diff`.
 
 ### As Git's diff and merge tool
 
@@ -65,6 +65,8 @@ git config --global mergetool.delgui.cmd \
 git config --global mergetool.delgui.trustExitCode true
 ```
 
+Git difftool labels each filename **Before** or **After**. When Git reports an added or deleted file, the missing version is labelled **Absent before** or **Absent after** beside the filename.
+
 `--mergetool` takes exactly four paths and binds them **by position**, because an empty ancestor is an ordinary both-sides-added conflict and must not be filled in by "the first empty panel". BASE, LOCAL and REMOTE become panels; MERGED is the write target and never a panel.
 
 The result is seeded from the ancestor, not from Git's half-merged file — seeding from that would mean diffing against its conflict markers — so each side arrives as differences to take. Before the first save to MERGED, an unchanged starting result with no take history requires an explicit **Save unchanged result** confirmation. Cancel preserves Git's conflict file. Exporting a copy elsewhere does not resolve Git.
@@ -76,7 +78,7 @@ The exit status is the answer Git acts on under `trustExitCode`:
 | 0 | MERGED holds the merge. Git stages the file. |
 | 1 | It does not. Git leaves the conflict. |
 
-Whether MERGED currently holds the result is recomputed every frame, because a save followed by more typing no longer does.
+When MERGED holds the saved result, the status says to close the window to return to Git. Editing the result or changing the saved file on disk updates that status.
 
 ## Settings
 
@@ -163,7 +165,7 @@ Highlight granularity in full:
 
 It is a delta flag and it colours part of a changed line, rather than deciding which lines are changed — which is why it is here and not under *differences*, and why it is left exactly as set while a result is being built. The two flags behind it are independent in delta: `--max-line-distance` decides whether a removed/added pair is refined at all, `--word-diff-regex` what a token is. Each choice states only the one that defines it, so a `max-line-distance` set in your own gitconfig keeps working.
 
-Turning off gitconfig inheritance is the only way to get output that does not depend on your gitconfig or working directory: delta ignores `GIT_CONFIG_GLOBAL`. The toolbar preserves inheritance unless switching off a mode requires negating an inherited setting that delta cannot override: side-by-side, or line numbers in unified view. It announces that exception. Numbers off in side-by-side and Wrap off have explicit overrides; Wrap on overrides a configured zero wrapping limit while retaining positive limits.
+Turning off gitconfig inheritance is the only way to get output that does not depend on your gitconfig or working directory: delta ignores `GIT_CONFIG_GLOBAL`. The toolbar preserves inheritance unless switching off a mode requires negating an inherited setting that delta cannot override: side-by-side, or line numbers in unified view. It announces that exception. Numbers off in side-by-side has an explicit override. Wrap sets its own wrapping limit in both positions.
 
 ## Toolbar
 
@@ -171,7 +173,7 @@ Turning off gitconfig inheritance is the only way to get output that does not de
 | --- | --- | --- |
 | Side by side | on | `--side-by-side` |
 | Numbers | on | `--line-numbers`. Off in side-by-side empties `--line-numbers-left-format` and `--line-numbers-right-format` instead, because delta has no `--no-line-numbers` and `--line-numbers=false` exits 2 |
-| Wrap | on | off is `--wrap-max-lines=0` |
+| Wrap | on | Side-by-side view shows up to 8 continuations per line and marks longer lines as truncated. Off truncates at the column edge. Unified view scrolls horizontally. |
 | Columns | 120 at startup | `--width=N`, recomputed from the window's pixel width and the glyph width, debounced by 120 ms |
 
 Width is a column count, not a pixel measurement: delta lays its whole output out against it, so a resize is a re-render.
@@ -194,7 +196,7 @@ The default is Bottom. Each placement has its own panel identity, since a height
 
 | control | where | notes |
 | --- | --- | --- |
-| Syntax | the chip under each panel | The file's extension, a sniff of the content, or `prose`. Click to override; becomes `--default-language=NAME`. Note this is a *fallback* — it cannot override a real file extension, and delta infers syntax from the right-hand path only. |
+| Syntax | the chip under each panel | The file's extension, a sniff of the content, or `prose`. Click to enter a file extension such as `rs`; becomes `--default-language=rs`. delta uses it as a fallback when it cannot infer syntax from the right-hand path. |
 | Follow changes on disk | the panel's ⋯ menu | File-backed panels only, and what `--watch` presets. Not remembered across restarts. |
 
 Language detection is deliberately biased towards answering "don't know": prose is a normal thing to paste, delta renders it fine unhighlighted, and prose sprayed with syntax colour is worse than prose left plain.
@@ -204,7 +206,7 @@ Language detection is deliberately biased towards answering "don't know": prose 
 With everything at its default, the pipeline is:
 
 ```
-git --no-pager diff --no-index --no-color --no-ext-diff --no-textconv --unified=3 A B | delta --paging=never --width=120 --file-style=omit --line-numbers --word-diff-regex=. --features=
+git --no-pager diff --no-index --no-color --no-ext-diff --no-textconv --unified=3 A B | delta --paging=never --width=120 --file-style=omit --line-numbers --wrap-max-lines=8 --word-diff-regex=. --features=
 ```
 
 | argument | why |
@@ -237,6 +239,8 @@ Set for that render only, never written to the saved settings.
 | Linux | `~/.local/share/delgui/app.ron` |
 
 RON, written on exit and on a 30-second timer. Unknown and missing fields are tolerated, so an older file keeps working.
+
+An unreadable profile is backed up as `app.unreadable.ron` (or a numbered copy if that name is taken) before delgui replaces it. The window reports the damage and uses defaults. Text sizes outside the supported range are corrected with a notice, and missing fonts are replaced with fallbacks. Each save locks, rereads and atomically replaces the profile, preserving preferences this window left alone. eframe stores window state separately in `window.ron`.
 
 Saved:
 
@@ -276,7 +280,7 @@ Chords are written the way each platform writes them. Extra Shift or Alt modifie
 
 | macOS | elsewhere | | |
 | --- | --- | --- | --- |
-| `⌘O` | `Ctrl+O` | open a file in the shown input panel | File picker for the input panel whose diff is on screen. If the result is selected, choose an input panel first; opening a file never replaces the result. |
+| `⌘O` | `Ctrl+O` | open a file in the shown input panel | Open a file in the selected input panel. Loading a candidate selects its comparison. If the result is selected, choose an input panel first. |
 | `⌘W` | `Ctrl+W` | close the window | Close the window. Unsaved panel or result text is confirmed first. |
 | `⌘Q` | `Ctrl+Q` | quit | Quit, confirming unsaved panel or result text first — the same guarded path as closing the window. On macOS the application menu's Quit item claims this chord; delgui repoints that item from `terminate:`, which tears the process down without asking any window to close, at the window itself, so that both routes reach the confirmation. |
 
@@ -285,10 +289,10 @@ Chords are written the way each platform writes them. Extra Shift or Alt modifie
 | macOS | elsewhere | | |
 | --- | --- | --- | --- |
 | `⌘Enter` | `Ctrl+Enter` | re-render now | Re-read any file-backed panels from disk and render now. This is also how a pair too large to render automatically gets rendered. |
-| `⌘F` | `Ctrl+F` | find in the diff | Open the find bar over the rendered diff. A literal, case-sensitive substring scan; Esc closes it. |
+| `⌘F` | `Ctrl+F` | find in the diff | Search the rendered rows for literal, case-sensitive text. Pressed again while the bar is open, it selects the query so typing replaces it. The count shows the current context. After a miss outside merge mode, Search whole file switches the Show setting to Whole file and repeats the query when the displayed context is limited. Esc closes Find. |
 | `⌘G` | `Ctrl+G` | next match | Move to the next find match, wrapping at the end. |
 | `⌘⇧G` | `Ctrl+Shift+G` | previous match | Move to the previous find match, wrapping at the start. |
-| `⌘⌥↓` | `Ctrl+Alt+Down` | jump to the next difference | Scroll to the next difference. Works in every comparison, not only while building a result. |
+| `⌘⌥↓` | `Ctrl+Alt+Down` | jump to the next difference | Scroll to the next difference. Works in every comparison, not only while building a result. A difference is a block as Git reports it; when context joins several changes into one block, the counter also says how many changes the blocks hold, and in Whole file view there is a single block. |
 | `⌘⌥↑` | `Ctrl+Alt+Up` | jump to the previous difference | Scroll to the previous difference. |
 | `⌘R` | `Ctrl+R` | make the shown panel the baseline | Make the panel on screen the baseline every other panel is diffed against. |
 | `⌘⇧R` | `Ctrl+Shift+R` | swap the two sides | Compare the same two panels the other way round: the baseline and the panel on screen exchange places, so what was removed is now added. Not available while a result is being built, where the baseline is the result itself. |
@@ -299,15 +303,15 @@ Chords are written the way each platform writes them. Extra Shift or Alt modifie
 | --- | --- | --- | --- |
 | `⌘N` | `Ctrl+N` | add a panel | Add an empty panel, up to the panel limit. |
 | `⌘⇧W` | `Ctrl+Shift+W` | remove the shown panel | Remove the panel whose diff is on screen, confirming if it holds unsaved text. |
-| `⌘⇧V` | `Ctrl+Shift+V` | paste into a fresh panel | Add a panel and paste the clipboard into it. |
+| `⌘⇧V` | `Ctrl+Shift+V` | paste into a fresh panel | Paste into the first empty panel, adding one if all are occupied and space allows. Pasting a candidate selects its comparison. |
 | `⌘1…6` | `Ctrl+1…6` | show that panel's diff | Show that panel's diff against the baseline. One chord per panel, matching the panel limit. |
 
 ### result
 
 | macOS | elsewhere | | |
 | --- | --- | --- | --- |
-| `⌘S` | `Ctrl+S` | save the result to a file | Write the result to its file. With `--mergetool` this writes MERGED and answers Git. Saving an unchanged starting result first asks for confirmation. |
-| `⌘⇧S` | `Ctrl+Shift+S` | save the result as a new file | Write the result to a file chosen in a dialog. In mergetool mode, choosing a destination other than Git's MERGED target exports a copy without retargeting later saves or marking the conflict resolved; explicitly choosing MERGED writes and resolves it. |
+| `⌘S` | `Ctrl+S` | save the result to a file | Write the result to its file. The first Save dialog starts in the shared folder of the file-backed inputs, when there is one. With `--mergetool` this writes MERGED and answers Git. Saving an unchanged starting result first asks for confirmation. |
+| `⌘⇧S` | `Ctrl+Shift+S` | save the result as a new file | Write the result to a file chosen in a dialog, which starts from the result's current file once it has one. In mergetool mode the dialog starts beside Git's MERGED target with a copy name such as `notes.copy.txt`; choosing a destination other than MERGED exports a copy without retargeting later saves or marking the conflict resolved, and explicitly choosing MERGED writes and resolves it. |
 | `⌘⇧Enter` | `Ctrl+Shift+Enter` | take the current difference into the result | While building a result, take the currently selected difference from the shown candidate into the result. |
 | `⌘Z` | `Ctrl+Z` | undo the last take | Undo the last take. Ignored while a text field has focus, where it is that field's own undo. |
 | `⌘⇧Z` | `Ctrl+Shift+Z` | redo the last take | Redo the last undone take. |
@@ -331,10 +335,13 @@ Chords are written the way each platform writes them. Extra Shift or Alt modifie
 | click A, B, … | make that panel the baseline the others are compared against |
 | ⋯ | open, reload, follow on disk, clear, remove |
 | `Combine…` | build a result you can take differences into |
+| `Copy diff` | copy the current comparison as a unified diff, including panel names, removed lines (`-`) and added lines (`+`), with the selected context and ignores |
 
-Esc closes the help overlay and the find bar. Every binding carries a modifier, so none can fire while you are typing into a panel — which is also why F7, what the IDEs bind to "next difference", is not available. No binding steals a standard text-editing chord; the two that look like exceptions, undo and redo, are ignored while a text field has focus, where they remain that field's own undo.
+Esc closes the help overlay and the find bar. Every app shortcut carries a modifier. Plain paste, undo and redo act on the focused text field. The fresh-panel paste shortcut works even when text is selected in an editor.
 
-With `--hotkey`, `⌘⇧D` (`Super+Shift+D` off macOS) is registered system-wide and pastes the clipboard into a fresh panel. It works only while delgui is already running: an application cannot arrange to be *launched* by a hotkey.
+Start delgui with `--hotkey` to capture the clipboard while another app has focus. While delgui is running, press `⌘⇧D` on macOS or `Super+Shift+D` in a Linux X11 session to bring delgui forward and paste into a fresh panel.
+
+If the global shortcut is unavailable, including on Wayland, use `⌘⇧V` on macOS or `Ctrl+Shift+V` on Linux with delgui focused. delgui shows a message if it cannot register the global shortcut.
 
 ## Environment
 
@@ -361,13 +368,14 @@ Applied to both children of every render.
 | Typing debounce | 300 ms, or 150 ms below 50 KB combined | Long enough for a pause between words; a small pair renders in tens of milliseconds, so it waits less. |
 | Resize debounce | 120 ms | |
 | Watch debounce | 180 ms | A save is rarely one filesystem event, and a file mid-write reads as truncated. |
+| Followed-folder check | 2 s | Removing or renaming a folder above a followed file's own is not reported by the filesystem watcher, so while a file is followed its folder is checked for still existing. |
 | Undo history | 100 takes or 64 MB | Snapshots of a buffer that may be megabytes, so it is bounded twice. |
 | Superseded render | abandoned after 250 ms | A render whose panels change while it runs is killed when a render of the current panels is due, provided it has run this long, and that render starts in its place. The floor stops a held key restarting delta at key-repeat rate. |
 | Subprocess timeout | 15 s, plus 8 s per MB of input | The child is killed as a process group. Its input is the two panels for the diff step and the patch for delta, which is what grows when much of a pair differs. |
 | Subprocess stdout | 128 MiB | |
 | Subprocess stderr | 1 MiB | |
 
-Rendering is single-flight: one render runs at a time, and one whose inputs change while it runs is abandoned as soon as a render of the current inputs is due to start. A result that arrives for inputs that have since changed is dropped without being drawn, unless the pair is over the auto-render ceiling and nothing will replace it until Compare. Only the rows on screen and about a screen above and below them are laid out for drawing, and while a result is being built only the take controls near the screen are drawn, so a long diff costs a frame and memory about what a short one does; find, Copy diff and screen readers still see every row. Comparison inputs reach delta as `/dev/fd/N` pipes, without temporary files. Only an explicit Save writes result contents to disk; preferences and window geometry are persisted separately as described above.
+Rendering is single-flight: one render runs at a time, and one whose inputs change while it runs is abandoned as soon as a render of the current inputs is due to start. A result that arrives for inputs that have since changed is dropped without being drawn, unless the pair is over the auto-render ceiling and nothing will replace it until Compare. Only the rows on screen and about a screen above and below them are laid out for drawing, and while a result is being built only the take controls near the screen are drawn, so a long diff costs a frame and memory about what a short one does. Find and screen readers use the parsed rows. Copy diff uses the cached Git patch for the current pair. Comparison inputs reach delta as `/dev/fd/N` pipes, without temporary files. Only an explicit Save writes result contents to disk; preferences and window geometry are persisted separately as described above.
 
 ---
 

@@ -34,6 +34,7 @@ mod settings;
 mod theme;
 mod ui;
 
+use std::io::IsTerminal as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -43,8 +44,6 @@ use delgui_core::delta::{self, Delta, DeltaError};
 /// the way this platform writes them -- the rule `keys::chord` applies in the
 /// app, where a `⌘` on Linux names a key that keyboard does not have.
 fn usage() -> String {
-    // The chord `hotkey::Hotkey::register` binds.
-    let hotkey = if cfg!(target_os = "macos") { "⌘⇧D" } else { "Super+Shift+D" };
     format!(
         "\
 delgui — a paste-first GUI frontend for delta
@@ -54,8 +53,8 @@ delgui — a paste-first GUI frontend for delta
   --paste       load the clipboard into the first panel
   --combine     start a result panel, seeded from the first input panel
   --watch       re-diff when a file given here changes on disk
-  --hotkey      make {hotkey} paste into a fresh panel from any app; it works
-                only while delgui is running and cannot launch it
+  --hotkey      capture with {hotkey} from another app while delgui is running
+                Linux requires an X11 desktop. In delgui, use {paste} to paste into a fresh panel.
   --mergetool   resolve a conflict for git: BASE LOCAL REMOTE MERGED
   --version     print the version and exit
   -h, --help    this message
@@ -74,6 +73,8 @@ As git's diff and merge tool:
 
 Rendering is done by the real delta binary, so your [delta] gitconfig applies.
 ",
+        hotkey = hotkey::LABEL,
+        paste = keys::paste_panel_label(),
         help = keys::help_label(),
     )
 }
@@ -112,7 +113,12 @@ fn main() -> eframe::Result<()> {
         std::process::exit(2);
     }
     let flag = |name: &str| args.iter().any(|a| a == name);
-    let preload = flag("--paste").then(clipboard_text).flatten();
+    let pasted = flag("--paste").then(clipboard_text);
+    // Asked for and not possible, which the window says: the flag would
+    // otherwise be dropped without a word, and the first file would sit in the
+    // panel the paste was meant for.
+    let paste_skipped = pasted == Some(None);
+    let preload = pasted.flatten();
     // Positional paths mirror `delta A B`, so the app is a drop-in for the
     // shell invocation as well as a paste target.
     let files: Vec<std::path::PathBuf> = args
@@ -129,18 +135,7 @@ fn main() -> eframe::Result<()> {
     let delta = Delta::discover().unwrap_or_else(cannot_start);
     delta::require_git().unwrap_or_else(cannot_start);
 
-    // Opt-in: claiming a system-wide shortcut without being asked is rude, and
-    // it fails loudly here rather than silently doing nothing.
-    let hotkey = flag("--hotkey")
-        .then(|| match hotkey::Hotkey::register() {
-            Ok(h) => Some(h),
-            Err(e) => {
-                eprintln!("delgui: could not register the global hotkey: {e}");
-                None
-            }
-        })
-        .flatten();
-
+    let want_hotkey = flag("--hotkey");
     let watch = flag("--watch");
     let combine = flag("--combine");
     // Git's four, in git's order. Refused rather than guessed at: a merge tool
@@ -171,6 +166,7 @@ fn main() -> eframe::Result<()> {
         resolved: Arc::clone(&resolved),
     });
     let in_mergetool = mergetool.is_some();
+    let settings_file = eframe::storage_dir("delgui").map(|dir| dir.join("app.ron"));
     let outcome = eframe::run_native(
         "delgui",
         eframe::NativeOptions {
@@ -179,10 +175,12 @@ fn main() -> eframe::Result<()> {
                 .with_min_inner_size([720.0, 480.0])
                 .with_app_id("delgui")
                 .with_title("delgui"),
+            persistence_path: settings_file.as_deref().map(settings::window_storage_path),
             ..Default::default()
         },
         Box::new(move |cc| {
-            let settings = settings::Settings::load(cc.storage);
+            let settings::Loaded { settings, original, notices } =
+                settings::Settings::load(settings_file.as_deref());
             // Fonts before the theme: the type scale names a font family that
             // only exists once the faces are registered.
             cc.egui_ctx.set_fonts(fonts::definitions(
@@ -192,11 +190,20 @@ fn main() -> eframe::Result<()> {
             ));
             theme::install(&cc.egui_ctx, settings.ui_pt, settings.mono_pt);
             cc.egui_ctx.set_theme(settings.theme.preference());
+            let hotkey = want_hotkey.then(|| hotkey::Hotkey::register(cc).map_err(|reason| {
+                let message = hotkey::unavailable_message(&reason);
+                eprintln!("delgui: {message}");
+                message
+            }));
             Ok(Box::new(app::App::new(
                 delta,
                 settings,
                 app::Launch {
                     preload,
+                    paste_skipped,
+                    notices,
+                    settings_file,
+                    settings_before_repairs: Some(original),
                     files,
                     watch,
                     combine,
@@ -216,16 +223,24 @@ fn main() -> eframe::Result<()> {
     outcome
 }
 
-/// Say why, in both places someone might be looking: the terminal this may have
-/// been launched from, and the screen of someone who double-clicked it.
+/// Say why, where someone is looking: always on stderr, and in a dialog for
+/// someone who double-clicked the app and has no terminal to read it in.
+///
+/// Only then, because the dialog is a system-wide alert. macOS draws it from
+/// its notification agent on whichever display is active and gives it the
+/// keyboard, so from a shell it interrupts whatever is being typed elsewhere
+/// to repeat a sentence the terminal already shows -- once per file under
+/// `git difftool`.
 fn cannot_start<T>(error: DeltaError) -> T {
     eprintln!("delgui: {error}");
-    rfd::MessageDialog::new()
-        .set_level(rfd::MessageLevel::Error)
-        .set_title("delgui can’t start")
-        .set_description(error.to_string())
-        .set_buttons(rfd::MessageButtons::Ok)
-        .show();
+    if !std::io::stderr().is_terminal() {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("delgui can’t start")
+            .set_description(error.to_string())
+            .set_buttons(rfd::MessageButtons::Ok)
+            .show();
+    }
     std::process::exit(1);
 }
 
@@ -234,7 +249,25 @@ fn cannot_start<T>(error: DeltaError) -> T {
 ///
 /// Every failure folds into `None` because both callers -- `--paste` at launch
 /// and pasting into a fresh panel -- have the same answer to all of them: there
-/// is nothing to paste. The second says so, and points at dropping a file.
+/// is nothing to paste. Both say so; the second points at dropping a file.
 pub fn clipboard_text() -> Option<String> {
-    arboard::Clipboard::new().ok()?.get_text().ok()
+    pasteable(arboard::Clipboard::new().ok()?.get_text().ok()?)
+}
+
+/// Text worth pasting, which the empty string is not.
+///
+/// An emptied clipboard does not read as "no text": arboard answers
+/// `Ok("")` after `pbcopy </dev/null`. Passed on as text, that skipped the
+/// paste without the notice that says it was skipped.
+fn pasteable(text: String) -> Option<String> {
+    (!text.is_empty()).then_some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_emptied_clipboard_holds_no_text_to_paste() {
+        assert_eq!(super::pasteable(String::new()), None);
+        assert_eq!(super::pasteable(" \n".into()).as_deref(), Some(" \n"));
+    }
 }

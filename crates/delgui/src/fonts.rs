@@ -31,9 +31,23 @@ use serde::{Deserialize, Serialize};
 /// family, even when it resolves to the same bytes as the regular one: egui
 /// panics if a `FontFamily::Name` has no entry.
 const STRONG_FAMILY: &str = "strong";
+/// Registered name of the family keyboard chords are drawn in: the monospace
+/// chain, so chords look as they did, with the proportional chain behind it.
+///
+/// The monospace chain alone has no `⌥`. Hack carries `⌘`, `⇧` and the arrows
+/// and stops there, so `⌘⌥↓` was listed in the keyboard overlay as `⌘□↓`; the
+/// system UI font, which is first in the proportional chain, has the whole
+/// Apple keyboard set. The diff must not get that fallback -- a proportional
+/// glyph in a diff row moves every column after it, where a box at least
+/// keeps its cell -- which is why this is a family of its own and not one
+/// more entry in `FontFamily::Monospace`.
+const CHORD_FAMILY: &str = "chord";
 const UI_REGULAR: &str = "ui-regular";
 const UI_STRONG: &str = "ui-strong";
 const MONO: &str = "mono";
+/// The system UI font as the last resort for a chord, registered only when the
+/// user has chosen some other interface font.
+const UI_SYSTEM: &str = "ui-system";
 
 /// The weight asked of a variable face for emphasis. Enough to read as heavier
 /// at 13pt without turning into a headline.
@@ -41,6 +55,10 @@ const STRONG_WEIGHT: f32 = 560.0;
 
 pub fn strong_family() -> FontFamily {
     FontFamily::Name(STRONG_FAMILY.into())
+}
+
+pub fn chord_family() -> FontFamily {
+    FontFamily::Name(CHORD_FAMILY.into())
 }
 
 /// One loadable face: a file plus which face inside it. The index matters --
@@ -240,6 +258,21 @@ pub fn definitions(
     proportional.push("Hack".to_owned());
     proportional.extend(bundled_proportional);
     strong.extend(proportional.clone());
+    let mut chord = defs.families[&FontFamily::Monospace].clone();
+    for name in &proportional {
+        if !chord.contains(name) {
+            chord.push(name.clone());
+        }
+    }
+    // A chosen interface font -- American Typewriter, say -- need not have the
+    // keyboard glyphs either, so the system font stays behind it for chords.
+    if let Some(system) = default_ui_face().filter(|system| ui != Some(system))
+        && let Some(bytes) = load(&system)
+    {
+        defs.font_data.insert(UI_SYSTEM.into(), font(bytes, system.index, None));
+        chord.push(UI_SYSTEM.to_owned());
+    }
+    defs.families.insert(FontFamily::Name(CHORD_FAMILY.into()), chord);
     defs.families.insert(FontFamily::Proportional, proportional);
     defs.families
         .insert(FontFamily::Name(STRONG_FAMILY.into()), strong);
@@ -305,6 +338,7 @@ mod tests {
                 FontFamily::Proportional,
                 FontFamily::Monospace,
                 strong.clone(),
+                chord_family(),
             ] {
                 let names = defs.families.get(&family).unwrap_or_else(|| {
                     panic!("family {family:?} has no entry, which egui treats as fatal")
@@ -317,6 +351,43 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Checked against the font files, because this is what was trusted and
+    /// wrong: `⌥` is in none of the fonts the chords used to be drawn with, so
+    /// three rows of the keyboard overlay showed a box where the Option key is.
+    /// Only where the system UI font exists -- egui's bundled fonts cannot
+    /// spell a macOS chord, which is why other platforms write `Ctrl+Alt+S`.
+    #[test]
+    fn every_macos_chord_can_be_drawn_in_the_chord_family() {
+        use read_fonts::TableProvider as _;
+        let Some(ui) = default_ui_face() else { return };
+        // With the default interface font, and with one that is not it.
+        for defs in [definitions(Some(&ui), None, None), definitions(None, None, None)] {
+        let covers = |family: &FontFamily, c: char| {
+            defs.families[family].iter().any(|name| {
+                let data = &defs.font_data[name];
+                read_fonts::FontRef::from_index(&data.font, data.index)
+                    .ok()
+                    .and_then(|font| font.cmap().ok())
+                    .is_some_and(|cmap| cmap.map_codepoint(c).is_some())
+            })
+        };
+        assert!(
+            !covers(&FontFamily::Monospace, '⌥'),
+            "the monospace chain has gained ⌥; the chord family may no longer be needed"
+        );
+        let mut labels: Vec<&str> = crate::keys::bindings().iter().map(|b| b.mac).collect();
+        labels.push("⌘⇧D"); // `hotkey::LABEL` as macOS writes it
+        for label in labels {
+            for c in label.chars() {
+                assert!(covers(&chord_family(), c), "{c:?} in {label} would be drawn as a box");
+            }
+        }
+        // The same chain in front, so chords keep the face they had.
+        let mono = &defs.families[&FontFamily::Monospace];
+        assert_eq!(&defs.families[&chord_family()][..mono.len()], &mono[..]);
         }
     }
 
