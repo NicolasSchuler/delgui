@@ -583,12 +583,51 @@ mod tests {
     // sound in isolation, so serialize only the integration-style tests.
     static LIVE_WATCH: Mutex<()> = Mutex::new(());
 
-    /// Let the watch take effect and discard anything the platform reports
-    /// from just before it did. macOS `FSEvents` delivers with latency and will
-    /// happily hand over an event for a write that happened moments earlier.
+    /// Confirm the directory watch streams are live and drain startup events
+    /// from just before registration. Observing a probe write in each watched
+    /// directory shows the watcher is receiving events for that directory
+    /// without paying a blind 400 ms sleep.
     fn settle(w: &mut FileWatcher) {
-        std::thread::sleep(Duration::from_millis(400));
+        static NONCE: AtomicUsize = AtomicUsize::new(0);
+        let dirs: Vec<_> = w.dirs.keys().cloned().collect();
+        if dirs.is_empty() {
+            w.poll();
+            return;
+        }
+        let id = NONCE.fetch_add(1, Ordering::Relaxed);
+        let probes: Vec<_> = dirs
+            .into_iter()
+            .enumerate()
+            .map(|(i, dir)| dir.join(format!(".delgui-settle-probe-{id}-{i}")))
+            .collect();
+        for probe in &probes {
+            w.watch(probe).unwrap();
+        }
+        let mut remaining = probes.clone();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut tick = 0usize;
+        while !remaining.is_empty() && Instant::now() < deadline {
+            if tick.is_multiple_of(8) {
+                for probe in &remaining {
+                    std::fs::write(probe, format!("{tick}")).expect("write readiness probe");
+                }
+            }
+            tick += 1;
+            let seen = w.poll();
+            remaining.retain(|probe| !seen.iter().any(|p| p == probe));
+            if !remaining.is_empty() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        for probe in &probes {
+            w.unwatch(probe);
+            let _ = std::fs::remove_file(probe);
+        }
         w.poll();
+        assert!(
+            remaining.is_empty(),
+            "watcher never observed readiness probe in {remaining:?}"
+        );
     }
 
     fn wait_for(w: &mut FileWatcher, want: &std::path::Path, secs: u64) -> bool {
@@ -597,7 +636,7 @@ mod tests {
             if w.poll().iter().any(|p| p == want) {
                 return true;
             }
-            std::thread::sleep(Duration::from_millis(40));
+            std::thread::sleep(Duration::from_millis(5));
         }
         false
     }
@@ -651,46 +690,90 @@ mod tests {
         let _serial = LIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("dpw-sib-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let (watched, other) = (dir.join("a.txt"), dir.join("b.txt"));
+        let (watched, other, sentinel) = (
+            dir.join("a.txt"),
+            dir.join("b.txt"),
+            dir.join("sentinel.txt"),
+        );
         std::fs::write(&watched, "one").unwrap();
 
         let mut w = FileWatcher::new(|| {}).unwrap();
         w.watch(&watched).unwrap();
+        w.watch(&sentinel).unwrap();
         settle(&mut w);
+        // Writing a watched sentinel in the same directory after `other` gives a
+        // causal barrier instead of a blind sleep: once `sentinel` arrives, the
+        // earlier write to `other` has already traversed the watcher callback.
         std::fs::write(&other, "unrelated").unwrap();
-        std::thread::sleep(Duration::from_millis(600));
+        std::fs::write(&sentinel, "done").unwrap();
 
-        let changed = w.poll();
+        let mut observed = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !observed.iter().any(|p| p == &sentinel) {
+            observed.extend(w.poll());
+            if !observed.iter().any(|p| p == &sentinel) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        observed.extend(w.poll());
         std::fs::remove_dir_all(&dir).ok();
         assert!(
-            changed.is_empty(),
-            "reported an unwatched sibling: {changed:?}"
+            observed.iter().any(|p| p == &sentinel),
+            "watcher never observed sentinel write"
+        );
+        observed.retain(|p| p != &sentinel);
+        assert!(
+            observed.is_empty(),
+            "reported an unwatched sibling: {observed:?}"
         );
     }
 
     #[test]
     fn unwatch_stops_reporting() {
         let _serial = LIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("dpw-un-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("dpw-un-{}", std::process::id()));
+        let dir = root.join("watched");
+        let sentinel_dir = root.join("sentinel");
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&sentinel_dir).unwrap();
         let file = dir.join("a.txt");
+        let sentinel = sentinel_dir.join("ping.txt");
         std::fs::write(&file, "one").unwrap();
 
         let mut w = FileWatcher::new(|| {}).unwrap();
         w.watch(&file).unwrap();
+        w.watch(&sentinel).unwrap();
         assert!(w.is_watching(&file));
         settle(&mut w);
         w.unwatch(&file);
         assert!(!w.is_watching(&file));
+        // `unwatch` drops `dir`, which restarts `notify`'s `FSEventStream` on
+        // macOS; confirm the remaining watch on `sentinel_dir` is live again.
+        settle(&mut w);
 
         std::fs::write(&file, "two").unwrap();
-        std::thread::sleep(Duration::from_millis(600));
+        std::fs::write(&sentinel, "done").unwrap();
 
-        let changed = w.poll();
-        std::fs::remove_dir_all(&dir).ok();
+        let mut observed = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !observed.iter().any(|p| p == &sentinel) {
+            observed.extend(w.poll());
+            if !observed.iter().any(|p| p == &sentinel) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        observed.extend(w.poll());
+        std::fs::remove_dir_all(&root).ok();
         assert!(
-            changed.is_empty(),
-            "still reporting after unwatch: {changed:?}"
+            observed.iter().any(|p| p == &sentinel),
+            "watcher never observed sentinel write"
+        );
+        observed.retain(|p| p != &sentinel);
+        assert!(
+            observed.is_empty(),
+            "still reporting after unwatch: {observed:?}"
         );
     }
 

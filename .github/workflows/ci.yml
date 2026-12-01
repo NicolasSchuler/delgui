@@ -15,7 +15,10 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
+  # Denies compiler and Clippy warnings on workspace crates (stabilized in
+  # Cargo 1.97) without mutating `RUSTFLAGS` fingerprints or overriding
+  # `.cargo/config.toml`.
+  CARGO_BUILD_WARNINGS: deny
 
 jobs:
   test:
@@ -59,21 +62,23 @@ jobs:
           git --version
           cargo --version
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
       - name: Install GUI build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libxkbcommon-dev libwayland-dev xvfb xauth
 
-      - name: Build
-        run: cargo build --locked --workspace --all-targets
-
+      # Fail fast on compiler and Clippy lints (`.rmeta` check mode) before
+      # paying for full LLVM codegen and linking.
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets
 
       # The rustdoc lints in Cargo.toml (broken or private intra-doc links,
       # bare URLs, a missing crate-level doc) only run under rustdoc, which
-      # clippy does not invoke. RUSTFLAGS does not reach rustdoc either.
+      # clippy does not invoke.
       - name: Docs
         run: cargo doc --locked --workspace --no-deps
         env:
@@ -82,14 +87,24 @@ jobs:
       # Not `cargo fmt --check`: the tree is hand-formatted in a deliberately
       # compact style with no rustfmt.toml, so it does not and should not pass.
 
+      # Link the production `delgui` binary (`cargo nextest` only compiles
+      # `cfg(test)` harnesses, and the MSRV job type-checks without linking).
+      - name: Build
+        run: cargo build --locked -p delgui --bin delgui
+
+      # Single process-per-test run across unit and integration tests.
       - name: Test
-        run: cargo test --locked --workspace
+        run: cargo nextest run --locked --workspace --all-targets --profile ci
+
+      # `cargo-nextest` does not execute doctests; Edition 2024 merges them.
+      - name: Doctests
+        run: cargo test --locked --workspace --doc
 
       - name: Verify X11 shortcut registration
         if: runner.os == 'Linux'
         run: |
-          xvfb-run -a cargo test --locked -p delgui hotkey::linux::tests::x11_shortcut_can_have_only_one_owner -- --exact --ignored
-          env -u DISPLAY cargo test --locked -p delgui hotkey::linux::tests::disconnected_x11_worker_cannot_confirm_a_shortcut -- --exact --ignored
+          xvfb-run -a cargo nextest run --locked --profile ci -p delgui --run-ignored ignored-only -E 'test(=hotkey::linux::tests::x11_shortcut_can_have_only_one_owner)'
+          env -u DISPLAY cargo nextest run --locked --profile ci -p delgui --run-ignored ignored-only -E 'test(=hotkey::linux::tests::disconnected_x11_worker_cannot_confirm_a_shortcut)'
 
   msrv:
     name: MSRV (1.95)
@@ -98,6 +113,7 @@ jobs:
       # Installing a default alone does not override rust-toolchain.toml's
       # stable channel. Pin both the build and cache to the promised floor.
       RUSTUP_TOOLCHAIN: "1.95.0"
+      RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.95.0
@@ -110,6 +126,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libxkbcommon-dev libwayland-dev
-      # Building is enough: the tests need delta, and the floor is about whether
-      # the code compiles on the Rust version the manifest promises.
-      - run: cargo build --locked --workspace
+      # Type-checking all targets (including tests and examples) verifies the
+      # promised compiler floor at a fraction of `cargo build`'s time and cache.
+      - run: cargo check --locked --workspace --all-targets

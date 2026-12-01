@@ -114,9 +114,13 @@ pub fn default_ui_face() -> Option<Face> {
 /// cold one, so this belongs on a thread -- it exists to fill a picker, not to
 /// hold up the first frame.
 pub fn scan() -> Vec<Family> {
-    use std::collections::BTreeMap;
     let mut db = fontdb::Database::new();
     db.load_system_fonts();
+    scan_from_db(&db)
+}
+
+fn scan_from_db(db: &fontdb::Database) -> Vec<Family> {
+    use std::collections::BTreeMap;
 
     // Keyed by family name so several weights of the same family collapse into
     // one entry rather than flooding the list.
@@ -152,7 +156,7 @@ pub fn scan() -> Vec<Family> {
         // "Regular" is whatever sits closest to 400 from below; SF Mono ships at
         // 295, so an equality test would drop it.
         let current = &mut entry.regular;
-        if weight <= 450 && better_regular(weight, face_weight(&db, current)) {
+        if weight <= 450 && better_regular(weight, face_weight(db, current)) {
             *current = this.clone();
         }
         if (560..=760).contains(&weight) {
@@ -408,9 +412,9 @@ mod tests {
     /// offer in the picker has to be one we can actually install.
     #[test]
     fn scanned_families_are_loadable_and_use_normal_faces() {
-        let found = scan();
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
+        let found = scan_from_db(&db);
         for family in &found {
             let face = db
                 .faces()

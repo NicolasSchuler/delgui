@@ -1028,6 +1028,7 @@ pub struct App {
     installed: (Option<Face>, Option<Face>, Option<Face>, f32, f32),
     catalog: Vec<Family>,
     catalog_rx: Option<Receiver<Vec<Family>>>,
+    catalog_started: bool,
     probe: Option<Probe>,
     /// The pass in which the font definitions were last replaced, until the
     /// pass after it has dropped what the old faces shaped and measured.
@@ -1223,7 +1224,19 @@ const SETTINGS_FIELDS: &[&str] = &[
 const SETTINGS_DRAWER_WIDTH: f32 = 400.0;
 
 impl App {
-    pub fn new(delta: Delta, mut settings: Settings, launch: Launch) -> Self {
+    pub fn new(delta: Delta, settings: Settings, launch: Launch) -> Self {
+        let themes = delta.syntax_themes();
+        let gitconfig = config::discover(None);
+        Self::new_with_environment(delta, settings, launch, themes, gitconfig)
+    }
+
+    fn new_with_environment(
+        delta: Delta,
+        mut settings: Settings,
+        launch: Launch,
+        themes: Vec<(String, bool)>,
+        gitconfig: DeltaConfig,
+    ) -> Self {
         let Launch {
             preload,
             paste_skipped,
@@ -1307,9 +1320,7 @@ impl App {
         // is not text has nothing to compare at all.
         let compared = !mergetool_load_failed
             && panels.iter().take(2).all(|p| !p.is_empty() && p.not_text.is_none());
-        let themes = delta.syntax_themes();
         let syntax_theme_reset = settings.sanitise_syntax_theme(&themes);
-        let gitconfig = config::discover(None);
         let available_features: BTreeSet<_> = gitconfig.selectable_features().into_iter().collect();
         let (features, features_gone): (BTreeSet<String>, Vec<&String>) = if settings.inherit_gitconfig {
             settings.features.as_ref().map_or_else(
@@ -1350,12 +1361,10 @@ impl App {
         let notice = (!startup_notices.is_empty()).then(|| startup_notices.join(" "));
 
         // Enumerating installed fonts takes a few hundred milliseconds warm and
-        // considerably longer cold. It fills a picker, so it has no business
-        // holding up the first frame.
-        let (font_tx, catalog_rx) = channel();
-        std::thread::spawn(move || {
-            let _ = font_tx.send(fonts::scan());
-        });
+        // considerably longer cold. Start it on the first frame the Settings
+        // drawer is open (where `egui::Context` can wake the UI on completion):
+        // a quick `git difftool` session or a headless test that never opens
+        // Settings pays nothing.
         let show_settings = settings.settings_open;
         // The empty launch says the panels are ready to paste into, so make
         // that true without requiring a preparatory click. A launch carrying
@@ -1385,7 +1394,8 @@ impl App {
             },
             installed,
             catalog: Vec::new(),
-            catalog_rx: Some(catalog_rx),
+            catalog_rx: None,
+            catalog_started: false,
             probe: None,
             fonts_replaced: None,
             settings,
@@ -3204,7 +3214,13 @@ impl App {
                     self.opts.wrap = !self.opts.wrap;
                     self.take_view_control(before);
                 }
-                Action::ToggleSettings => self.show_settings = !self.show_settings,
+                Action::ToggleSettings => {
+                    self.show_settings = !self.show_settings;
+                    self.ensure_catalog(ctx);
+                    if self.show_settings {
+                        ctx.request_repaint();
+                    }
+                }
                 Action::ToggleHelp => self.show_help = !self.show_help,
                 Action::Find => self.open_find(),
                 // Walking the matches only makes sense once there is something
@@ -3448,12 +3464,32 @@ impl App {
         self.opts.appearance = Some(appearance);
     }
 
-    fn poll_catalog(&mut self) {
-        if let Some(rx) = &self.catalog_rx
-            && let Ok(found) = rx.try_recv()
-        {
-            self.catalog = found;
-            self.catalog_rx = None;
+    fn ensure_catalog(&mut self, ctx: &egui::Context) {
+        if self.show_settings && !self.catalog_started {
+            let (font_tx, catalog_rx) = channel();
+            let repaint_ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = font_tx.send(fonts::scan());
+                repaint_ctx.request_repaint();
+            });
+            self.catalog_rx = Some(catalog_rx);
+            self.catalog_started = true;
+        }
+    }
+
+    fn poll_catalog(&mut self, ctx: &egui::Context) {
+        self.ensure_catalog(ctx);
+        if let Some(rx) = &self.catalog_rx {
+            match rx.try_recv() {
+                Ok(found) => {
+                    self.catalog = found;
+                    self.catalog_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.catalog_rx = None;
+                }
+            }
         }
     }
 
@@ -3586,6 +3622,7 @@ impl App {
         }
         if toggle_settings {
             self.show_settings = !self.show_settings;
+            self.ensure_catalog(ctx);
         }
         if toggle_help {
             self.show_help = !self.show_help;
@@ -5448,7 +5485,7 @@ impl App {
                 });
                 self.settings.theme = theme;
 
-                let catalog_ready = self.catalog_rx.is_none();
+                let catalog_ready = self.catalog_started && self.catalog_rx.is_none();
                 ui::field(ui, &t, fields, "Interface", |ui| {
                     self.font_combo(ui, false, catalog_ready);
                 });
@@ -6739,7 +6776,7 @@ impl eframe::App for App {
         let ctx = &ui.ctx().clone();
         self.sync_appearance(ctx);
         self.poll();
-        self.poll_catalog();
+        self.poll_catalog(ctx);
         self.poll_watches();
         // Consume shortcuts before widgets see Enter, then dispatch after the
         // editors have applied this frame's text. Save must include an edit
@@ -6991,7 +7028,7 @@ mod tests {
     use super::*;
 
     fn test_app_with_settings(settings: Settings) -> App {
-        App::new(
+        App::new_with_environment(
             Delta {
                 path: PathBuf::from("delgui-test-delta-does-not-exist"),
                 version: (0, 19, 0),
@@ -6999,6 +7036,8 @@ mod tests {
             },
             settings,
             Launch::default(),
+            Vec::new(),
+            DeltaConfig::default(),
         )
     }
 
@@ -7541,7 +7580,7 @@ mod tests {
 
     fn test_mergetool_app(files: &[PathBuf], merged: PathBuf) -> (App, Arc<AtomicBool>) {
         let resolved = Arc::new(AtomicBool::new(false));
-        let app = App::new(
+        let app = App::new_with_environment(
             Delta {
                 path: PathBuf::from("delgui-test-delta-does-not-exist"),
                 version: (0, 19, 0),
@@ -7556,6 +7595,8 @@ mod tests {
                 }),
                 ..Launch::default()
             },
+            Vec::new(),
+            DeltaConfig::default(),
         );
         (app, resolved)
     }
@@ -12335,5 +12376,51 @@ mod tests {
             app.diff_offset,
             at_end - before,
         );
+    }
+
+    #[test]
+    fn catalog_scan_stays_idle_until_settings_opens_and_clears_on_disconnect() {
+        let closed = test_app();
+        assert!(!closed.catalog_started);
+        assert!(closed.catalog_rx.is_none());
+
+        let mut open = test_app_with_settings(Settings {
+            settings_open: true,
+            ..Settings::default()
+        });
+        assert!(!open.catalog_started);
+        assert!(open.catalog_rx.is_none());
+
+        let (tx, rx) = channel::<Vec<Family>>();
+        drop(tx);
+        open.catalog_started = true;
+        open.catalog_rx = Some(rx);
+        let ctx = egui::Context::default();
+        open.poll_catalog(&ctx);
+        assert!(open.catalog_rx.is_none());
+    }
+
+    #[test]
+    fn opening_settings_starts_catalog_scan_and_completion_requests_repaint() {
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            ctx.run_ui(Default::default(), |_ui| {}).textures_delta.clear();
+        }
+        let mut app = test_app();
+        app.show_settings = true;
+        app.ensure_catalog(&ctx);
+        assert!(app.catalog_started);
+        assert!(app.catalog_rx.is_some());
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while Instant::now() < deadline && !ctx.has_requested_repaint() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            ctx.has_requested_repaint(),
+            "font catalog completion never requested a repaint"
+        );
+        app.poll_catalog(&ctx);
+        assert!(app.catalog_rx.is_none());
     }
 }

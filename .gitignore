@@ -1,1 +1,14 @@
 /target
+/junit.xml
+.DS_Store
+
+# Subagent worktrees & local env overrides
+.claude/worktrees/
+.worktrees/
+.direnv/
+.env
+.env.local
+
+# Backup preference files created on corrupt settings recovery
+*.unreadable.ron
+*.unreadable.*.ron

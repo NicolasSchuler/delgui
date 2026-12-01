@@ -46,9 +46,28 @@ fn a_saved_file_changes_what_delta_renders() {
 
     let mut watcher = FileWatcher::new(|| {}).unwrap();
     watcher.watch(&right).unwrap();
-    // Discard anything the platform reports from just before the watch began.
-    std::thread::sleep(Duration::from_millis(400));
+    // Confirm the directory watch stream is live and drain anything the platform
+    // reports from just before registration, without paying a blind 400 ms sleep.
+    let probe = dir.join(".delgui-rerender-probe");
+    watcher.watch(&probe).unwrap();
+    let probe_deadline = Instant::now() + Duration::from_secs(5);
+    let mut tick = 0usize;
+    let mut probe_seen = false;
+    while Instant::now() < probe_deadline {
+        if tick.is_multiple_of(8) {
+            std::fs::write(&probe, format!("{tick}")).expect("write readiness probe");
+        }
+        tick += 1;
+        if watcher.poll().iter().any(|p| p == &probe) {
+            probe_seen = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    watcher.unwatch(&probe);
+    let _ = std::fs::remove_file(&probe);
     watcher.poll();
+    assert!(probe_seen, "watcher never observed readiness probe");
 
     // Save the way an editor does: write a sibling, rename it over the target.
     let tmp = dir.join("b.rs.tmp");
@@ -64,7 +83,7 @@ fn a_saved_file_changes_what_delta_renders() {
     while Instant::now() < deadline && !noticed {
         noticed = watcher.poll().iter().any(|p| p == &right);
         if !noticed {
-            std::thread::sleep(Duration::from_millis(40));
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
     assert!(noticed, "the watcher never reported the save");

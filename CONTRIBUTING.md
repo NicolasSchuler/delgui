@@ -25,16 +25,18 @@ the GUI build dependencies: `sudo apt-get install libgtk-3-dev libxkbcommon-dev 
 ```sh
 cargo build --release
 cargo run -- examples/config_before.rs examples/config_after.rs   # try it by hand
-cargo test                                                        # whole workspace
+cargo nextest run --workspace                                     # process-per-test runner (or `cargo test`)
+cargo test --workspace --doc                                      # doctests
 cargo test -p delgui-core --test fidelity                         # delta-output regressions
-cargo clippy --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 DELGUI_BLESS=1 cargo test -p delgui docs::                        # regenerate docs/reference.md
 ```
 
 The suite runs against **your installed delta**, not a fixture, and asserts among other things
 that the parser understands every escape sequence delta emits. A delta upgrade that changes its
-output is *meant* to fail a test rather than mis-render silently. The watch tests sleep on real
-filesystem events, so the suite is not instant.
+output is *meant* to fail a test rather than mis-render silently. The watch tests run against real
+filesystem events, synchronized with readiness probes and `.config/nextest.toml`'s `fsevents`
+group on macOS.
 
 CI builds and tests on macOS and Linux against a real delta, with `-D warnings`, and also runs
 weekly, so that a delta release which changes its output shows up as a failing test rather than

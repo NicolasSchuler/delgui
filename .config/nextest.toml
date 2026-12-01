@@ -1,0 +1,40 @@
+# Configuration for `cargo-nextest` (compatible with 0.9.98+).
+# Run with `cargo nextest run --workspace` plus `cargo test --workspace --doc`.
+nextest-version = { required = "0.9.98" }
+
+# Cross-process mutex for live OS filesystem-watcher smoke tests. Under
+# nextest's process-per-test model an in-process `std::sync::Mutex` does not
+# serialize across tests, and macOS routes all `RecommendedWatcher` streams
+# through a single `fseventsd` service.
+[test-groups]
+fsevents = { max-threads = 1 }
+
+[profile.default]
+slow-timeout = { period = "15s", terminate-after = 2, grace-period = "5s" }
+leak-timeout = { period = "200ms", result = "fail" }
+fail-fast = true
+
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "macos")'
+filter = '(package(delgui-core) and test(/^watch::tests::/)) or binary(watch_rerender) or test(watch_rerender)'
+test-group = "fsevents"
+priority = 40
+
+# Spawns 8 worker threads running concurrent `git diff` + `delta` pipelines.
+[[profile.default.overrides]]
+filter = 'test(=concurrent_renders_do_not_race_over_dev_fd_numbers)'
+threads-required = 8
+priority = 60
+
+# Schedule the 12k-line cancellation check early so it never trails the suite.
+[[profile.default.overrides]]
+filter = 'test(=a_cancelled_render_stops_promptly_and_leaks_nothing)'
+threads-required = 2
+priority = 50
+
+[profile.ci]
+fail-fast = false
+status-level = "fail"
+final-status-level = "slow"
+slow-timeout = { period = "30s", terminate-after = 2, grace-period = "10s" }
+leak-timeout = { period = "500ms", result = "fail" }

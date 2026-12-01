@@ -7,7 +7,6 @@ version = "0.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/NicolasSchuler/delgui"
-homepage = "https://github.com/NicolasSchuler/delgui"
 authors = ["Nicolas Schuler"]
 # egui and eframe 0.36 require Rust 1.95, which sets the workspace's build floor.
 rust-version = "1.95"
@@ -16,10 +15,42 @@ rust-version = "1.95"
 delgui-core = { path = "crates/delgui-core" }
 anstyle-parse = "1.0"
 
-# The profile that 'dist' will build with
+# Keep file:line panic backtraces in workspace crates while stripping debuginfo
+# from third-party dependencies (substantially shrinks target/debug and speeds
+# up codegen). `[profile.test]` is deliberately left uncustomized so it inherits
+# `[profile.dev]` 1:1 and shares compiled `.rlib` artifacts.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Optimize only the small CPU-hot UI, glyph-shaping, rasterization, and ANSI
+# crates so debug runs stay smooth without paying -O2/-O3 compile time on
+# `wgpu`, `naga`, `objc2`, or `syn`.
+[profile.dev.package.egui]
+opt-level = 2
+[profile.dev.package.epaint]
+opt-level = 2
+[profile.dev.package.vello_cpu]
+opt-level = 2
+[profile.dev.package.harfrust]
+opt-level = 2
+[profile.dev.package.skrifa]
+opt-level = 2
+[profile.dev.package.read-fonts]
+opt-level = 2
+[profile.dev.package.anstyle-parse]
+opt-level = 2
+
+# The profile that 'dist' will build with. Cargo already strips debuginfo on
+# release profiles by default (since Rust 1.77), and stating it explicitly
+# keeps the archive size policy clear while preserving function names in crash
+# backtraces.
 [profile.dist]
 inherits = "release"
 lto = "thin"
+strip = "debuginfo"
 
 # The documentation convention (RFC 1574 and the API guidelines' C-DOC items),
 # enforced the way rustc and clippy already know how to: every public item has

@@ -10,13 +10,17 @@ use delgui_core::delta::{
 };
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
+use std::sync::OnceLock;
 
 const LEFT: &str = "fn main() {\n\tlet s = \"héllo wörld\";\n\tprintln!(\"{}\", s);\n}\n";
 const RIGHT: &str =
     "fn main() {\n\tlet s = \"héllo, wörld!\";\n\tlet n = 42;\n\tprintln!(\"{} {}\", s, n);\n}\n";
 
-fn delta() -> Delta {
-    Delta::discover().expect("these tests require `delta` on PATH (brew install git-delta)")
+fn delta() -> &'static Delta {
+    static DELTA: OnceLock<Delta> = OnceLock::new();
+    DELTA.get_or_init(|| {
+        Delta::discover().expect("these tests require `delta` on PATH (brew install git-delta)")
+    })
 }
 
 fn buffers() -> (Input, Input) {
@@ -120,6 +124,70 @@ fn all_modes() -> Vec<(&'static str, Options)> {
     ]
 }
 
+/// Invoke delta's native two-file mode (`delta left right`) without going
+/// through `Delta::diff`, so parity tests compare the owned pipeline against
+/// what delta actually draws itself.
+fn render_delta_two_file(
+    d: &Delta,
+    left: &std::path::Path,
+    right: &std::path::Path,
+    opts: &Options,
+) -> Vec<u8> {
+    let mut cmd = Command::new(&d.path);
+    cmd.args(opts.to_args()).arg(left).arg(right);
+    cmd.env("COLORTERM", "truecolor");
+    if std::env::var_os("TERM").is_none() {
+        cmd.env("TERM", "xterm-256color");
+    }
+    if let Some(dir) = &opts.working_dir {
+        cmd.current_dir(dir);
+    }
+    if !opts.inherit_gitconfig {
+        cmd.env_remove("DELTA_FEATURES");
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+        cmd.env("GIT_CONFIG_SYSTEM", "/dev/null");
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+    }
+    let out = cmd.output().expect("spawn delta two-file mode");
+    assert!(
+        matches!(out.status.code(), Some(0 | 1)),
+        "delta two-file mode failed with {:?}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr),
+    );
+    out.stdout
+}
+
+/// `delta a b` invokes `git diff --color=always`, which wraps its header
+/// (`diff --git`, `index`, `---`, `+++`) in bold (`\x1b[1m...\x1b[m`) and its
+/// `@@` hunk header in cyan (`\x1b[36m...\x1b[m`), whereas `Delta::diff`
+/// deliberately passes `--no-color`. Under `--color-only` and `--raw`, delta
+/// passes those lines through untouched, so strip only those Git header
+/// wrappers there.
+fn normalize_passthrough_git_headers(rendered: &[u8]) -> String {
+    String::from_utf8_lossy(rendered)
+        .lines()
+        .map(|line| {
+            if let Some(rest) = line.strip_prefix("\x1b[1m").and_then(|s| s.strip_suffix("\x1b[m"))
+                && (rest.starts_with("diff --git ")
+                    || rest.starts_with("index ")
+                    || rest.starts_with("--- ")
+                    || rest.starts_with("+++ "))
+            {
+                rest
+            } else if let Some(rest) =
+                line.strip_prefix("\x1b[36m").and_then(|s| s.strip_suffix("\x1b[m"))
+                && rest.starts_with("@@ ")
+            {
+                rest
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The frontend runs the `git diff --no-index` step itself for every render,
 /// not only while merging, because everything decided before delta sees a patch
 /// -- the context width, where each hunk begins and ends -- never reaches
@@ -132,34 +200,37 @@ fn all_modes() -> Vec<(&'static str, Options)> {
 #[test]
 fn patch_path_matches_two_file_mode() {
     let d = delta();
-    for (name, opts) in all_modes() {
-        let (l, r) = buffers();
-        let direct = d.render(&l, &r, &opts).expect("render");
-        let patch = d.diff(&l, &r, &opts).expect("diff");
+    let modes = all_modes();
+    let dir = unique_test_dir("patch-modes");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (pl, pr) = (dir.join("left"), dir.join("right"));
+    std::fs::write(&pl, LEFT).unwrap();
+    std::fs::write(&pr, RIGHT).unwrap();
+    let expected_diff_args = modes[0].1.git_diff_args();
+    let expected_working_dir = modes[0].1.working_dir.clone();
+    let patch = d
+        .diff(&Input::Path(pl.clone()), &Input::Path(pr.clone()), &modes[0].1)
+        .expect("diff");
+    for (name, opts) in modes {
+        assert_eq!(opts.git_diff_args(), expected_diff_args, "mode {name:?} changed git_diff_args");
+        assert_eq!(opts.working_dir, expected_working_dir, "mode {name:?} changed working_dir");
+        let direct = render_delta_two_file(d, &pl, &pr, &opts);
         let piped = d.render_patch(&patch, &opts).expect("render patch");
-        assert_eq!(
-            anonymous_descriptors(&direct),
-            anonymous_descriptors(&piped),
-            "mode {name:?}: owning the diff step changed the rendering",
-        );
+        if matches!(name, "color-only" | "raw") {
+            assert_eq!(
+                normalize_passthrough_git_headers(&direct),
+                normalize_passthrough_git_headers(&piped),
+                "mode {name:?}: owning the diff step changed the rendering",
+            );
+        } else {
+            assert_eq!(
+                String::from_utf8_lossy(&direct),
+                String::from_utf8_lossy(&piped),
+                "mode {name:?}: owning the diff step changed the rendering",
+            );
+        }
     }
-}
-
-/// The number in `/dev/fd/7` is whatever the kernel handed that spawn, and two
-/// spawns are two numbers. It reaches the output only in `--color-only`, which
-/// passes Git's `diff --git a/… b/…` header through untouched -- so comparing
-/// two renderings means comparing everything except it.
-fn anonymous_descriptors(rendered: &[u8]) -> String {
-    let text = String::from_utf8_lossy(rendered);
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text.as_ref();
-    while let Some(at) = rest.find("/dev/fd/") {
-        out.push_str(&rest[..at]);
-        out.push_str("/dev/fd/N");
-        rest = rest[at + "/dev/fd/".len()..].trim_start_matches(|c: char| c.is_ascii_digit());
-    }
-    out.push_str(rest);
-    out
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// The same, for the inputs that reach delta as real paths -- where delta infers
@@ -177,9 +248,7 @@ fn patch_path_matches_two_file_mode_for_files_too() {
         inherit_gitconfig: false,
         ..Options::default()
     };
-    let direct = d
-        .render(&Input::Path(pl.clone()), &Input::Path(pr.clone()), &opts)
-        .expect("render");
+    let direct = render_delta_two_file(d, &pl, &pr, &opts);
     let patch = d
         .diff(&Input::Path(pl), &Input::Path(pr), &opts)
         .expect("diff");
@@ -310,9 +379,15 @@ fn granularity_narrows_what_is_emphasized() {
 #[test]
 fn parser_understands_every_escape_delta_emits() {
     let d = delta();
-    for (name, opts) in all_modes() {
-        let (l, r) = buffers();
-        let out = d.render(&l, &r, &opts).expect("render");
+    let modes = all_modes();
+    let (l, r) = buffers();
+    let expected_diff_args = modes[0].1.git_diff_args();
+    let expected_working_dir = modes[0].1.working_dir.clone();
+    let patch = d.diff(&l, &r, &modes[0].1).expect("diff");
+    for (name, opts) in modes {
+        assert_eq!(opts.git_diff_args(), expected_diff_args, "mode {name:?} changed git_diff_args");
+        assert_eq!(opts.working_dir, expected_working_dir, "mode {name:?} changed working_dir");
+        let out = d.render_patch(&patch, &opts).expect("render patch");
         let (_, unknown) = ansi::parse_reporting_unknown(&out);
         assert!(
             unknown.is_empty(),
@@ -403,9 +478,15 @@ fn listed_language_extensions_control_real_pasted_text_highlighting() {
 #[test]
 fn parsing_preserves_visible_text_exactly() {
     let d = delta();
-    for (name, opts) in all_modes() {
-        let (l, r) = buffers();
-        let out = d.render(&l, &r, &opts).expect("render");
+    let modes = all_modes();
+    let (l, r) = buffers();
+    let expected_diff_args = modes[0].1.git_diff_args();
+    let expected_working_dir = modes[0].1.working_dir.clone();
+    let patch = d.diff(&l, &r, &modes[0].1).expect("diff");
+    for (name, opts) in modes {
+        assert_eq!(opts.git_diff_args(), expected_diff_args, "mode {name:?} changed git_diff_args");
+        assert_eq!(opts.working_dir, expected_working_dir, "mode {name:?} changed working_dir");
+        let out = d.render_patch(&patch, &opts).expect("render patch");
         let parsed: String = ansi::parse(&out)
             .iter()
             .map(|line| line.plain_text())
@@ -900,7 +981,15 @@ fn a_cancelled_render_stops_promptly_and_leaks_nothing() {
 /// the suite or weakening its leak assertion. Returns true in the parent.
 fn run_descriptor_check_in_subprocess(test: &str) -> bool {
     const CHILD: &str = "DELGUI_DESCRIPTOR_CHECK_CHILD";
-    if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(test)) {
+    // `cargo-nextest` in process-per-test mode already isolates each test in
+    // its own process, so no sibling test is opening `/dev/fd` pipes.
+    let under_nextest =
+        std::env::var_os("NEXTEST").as_deref() == Some(std::ffi::OsStr::new("1"))
+            && std::env::var_os("NEXTEST_EXECUTION_MODE").as_deref()
+                == Some(std::ffi::OsStr::new("process-per-test"));
+    if under_nextest
+        || std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(test))
+    {
         return false;
     }
     let status = Command::new(std::env::current_exe().unwrap())

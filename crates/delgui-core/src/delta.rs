@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
@@ -47,6 +47,7 @@ pub const TIMEOUT_PER_MEGABYTE: Duration = Duration::from_secs(8);
 /// wrapping of a single minified line can exhaust the render budget.
 pub const WRAP_MAX_LINES: u32 = 8;
 
+const INITIAL_POLL_INTERVAL: Duration = Duration::from_micros(250);
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// A request to stop a render nobody is waiting for any more.
@@ -728,26 +729,31 @@ enum StreamRead {
 fn read_bounded<R: Read>(
     mut stream: R,
     limit: usize,
+    initial_capacity: usize,
     signal: Arc<AtomicU8>,
     signal_value: u8,
+    wakeup: Arc<(Mutex<u32>, Condvar)>,
 ) -> StreamRead {
-    let mut output = Vec::with_capacity(limit.min(64 * 1024));
+    let mut output = Vec::with_capacity(limit.min(initial_capacity));
     let mut chunk = [0_u8; 16 * 1024];
-    loop {
+    let outcome = loop {
         match stream.read(&mut chunk) {
-            Ok(0) => return StreamRead::Data(output),
+            Ok(0) => break StreamRead::Data(output),
             Ok(read) if read > limit.saturating_sub(output.len()) => {
                 signal.store(signal_value, Ordering::Release);
-                return StreamRead::TooLarge;
+                break StreamRead::TooLarge;
             }
             Ok(read) => output.extend_from_slice(&chunk[..read]),
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => {
                 signal.store(3, Ordering::Release);
-                return StreamRead::Io(error);
+                break StreamRead::Io(error);
             }
         }
-    }
+    };
+    *wakeup.0.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+    wakeup.1.notify_one();
+    outcome
 }
 
 fn capture_child(
@@ -761,18 +767,27 @@ fn capture_child(
     let stdout = child.stdout.take().expect("stdout was piped");
     let stderr = child.stderr.take().expect("stderr was piped");
     let signal = Arc::new(AtomicU8::new(0));
+    let wakeup = Arc::new((Mutex::new(0_u32), Condvar::new()));
     let stdout_signal = Arc::clone(&signal);
     let stderr_signal = Arc::clone(&signal);
-    let stdout_reader =
-        std::thread::spawn(move || read_bounded(stdout, limits.stdout_bytes, stdout_signal, 1));
-    let stderr_reader =
-        std::thread::spawn(move || read_bounded(stderr, limits.stderr_bytes, stderr_signal, 2));
+    let stdout_wakeup = Arc::clone(&wakeup);
+    let stderr_wakeup = Arc::clone(&wakeup);
+    // Stdout normally carries a patch or ANSI diff; stderr is empty unless a
+    // child complains, so avoid pre-allocating 64 KiB for it on every spawn.
+    let stdout_reader = std::thread::spawn(move || {
+        read_bounded(stdout, limits.stdout_bytes, 4 * 1024, stdout_signal, 1, stdout_wakeup)
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        read_bounded(stderr, limits.stderr_bytes, 0, stderr_signal, 2, stderr_wakeup)
+    });
 
     let started = Instant::now();
+    let mut poll_interval = INITIAL_POLL_INTERVAL;
     let mut timed_out = false;
     let mut cancelled = false;
     let mut poll_error = None;
     let status = loop {
+        let seen = *wakeup.0.lock().unwrap_or_else(PoisonError::into_inner);
         if signal.load(Ordering::Acquire) != 0 {
             terminate_child(&mut child);
             break None;
@@ -788,19 +803,40 @@ fn capture_child(
             terminate_child(&mut child);
             break None;
         }
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() >= limits.timeout => {
-                timed_out = true;
-                terminate_child(&mut child);
-                break None;
+        if seen == 2 {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {}
+                Err(error) => {
+                    poll_error = Some(error);
+                    terminate_child(&mut child);
+                    break None;
+                }
             }
-            Ok(None) => std::thread::sleep(PROCESS_POLL_INTERVAL),
-            Err(error) => {
-                poll_error = Some(error);
-                terminate_child(&mut child);
-                break None;
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= limits.timeout {
+            timed_out = true;
+            terminate_child(&mut child);
+            break None;
+        }
+        // Wake immediately when stdout or stderr closes (or hits its byte cap)
+        // instead of paying a 10 ms sleep floor on a 2 ms `git diff`; back off
+        // to 10 ms while a long render is quiet.
+        let wait = poll_interval.min(limits.timeout - elapsed);
+        let guard = wakeup.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if *guard == seen {
+            let (guard, _) = wakeup
+                .1
+                .wait_timeout(guard, wait)
+                .unwrap_or_else(PoisonError::into_inner);
+            if *guard != seen {
+                poll_interval = INITIAL_POLL_INTERVAL;
+            } else {
+                poll_interval = (poll_interval * 2).min(PROCESS_POLL_INTERVAL);
             }
+        } else {
+            poll_interval = INITIAL_POLL_INTERVAL;
         }
     };
 
@@ -1795,5 +1831,59 @@ mod tests {
             delta.diff_cancellable(&input(), &input(), &Options::default(), &cancel),
             Err(DeltaError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn capture_times_out_when_a_descendant_keeps_stdout_open() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30 & exit 0"]);
+        let started = Instant::now();
+        let error = run_simple_command(
+            command,
+            "test child",
+            test_limits(Duration::from_millis(50), 1024),
+        )
+        .expect_err("descendant holding stdout should time out");
+        assert!(
+            matches!(error, RunError::TimedOut { .. }),
+            "unexpected timeout result"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout did not promptly kill descendant and return"
+        );
+    }
+
+    #[test]
+    fn capture_cancels_when_a_descendant_keeps_stdout_open() {
+        let cancel = Cancel::default();
+        let raise = cancel.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            raise.cancel();
+        });
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30 & exit 0"]);
+        prepare_command(&mut command, Stdio::null());
+        let child = command.spawn().expect("spawn test child");
+        let started = Instant::now();
+        let error = capture_child(
+            child,
+            Vec::new(),
+            Vec::new(),
+            "test child",
+            test_limits(Duration::from_secs(30), 1024),
+            Some(&cancel),
+        )
+        .expect_err("descendant holding stdout should cancel");
+        canceller.join().unwrap();
+        assert!(
+            matches!(error, RunError::Cancelled),
+            "unexpected cancel result"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancel did not promptly kill descendant and return"
+        );
     }
 }

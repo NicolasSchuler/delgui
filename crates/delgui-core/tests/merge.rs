@@ -7,12 +7,17 @@
 //! inspection, and all of them produce output that looks plausible in a buffer
 //! the user is about to write to disk.
 
+use std::sync::OnceLock;
+
 use delgui_core::ansi::{self, Line};
 use delgui_core::delta::{Delta, Input, Options};
 use delgui_core::merge::{self, Hunk};
 
-fn delta() -> Delta {
-    Delta::discover().expect("these tests require `delta` on PATH (brew install git-delta)")
+fn delta() -> &'static Delta {
+    static DELTA: OnceLock<Delta> = OnceLock::new();
+    DELTA.get_or_init(|| {
+        Delta::discover().expect("these tests require `delta` on PATH (brew install git-delta)")
+    })
 }
 
 /// Exactly what merge mode passes.
@@ -139,27 +144,40 @@ fn taking_the_first_hunk_repeatedly_converges_on_the_candidate() {
 /// differently from the way they always have -- which is worth failing over.
 #[test]
 fn dropping_the_marked_rows_restores_the_unmarked_rendering() {
-    for side_by_side in [false, true] {
-        for context in [0u32, 3] {
-            let marked = Options {
-                hunk_headers: false,
-                side_by_side,
-                context,
-                ..options()
-            };
-            let unmarked = Options {
-                marked_hunks: false,
-                ..marked.clone()
-            };
-            for (name, base, cand) in CASES {
-                let (hunks, lines) = pipeline(base, cand, &marked);
+    let delta = delta();
+    for context in [0u32, 3] {
+        let diff_opts = Options {
+            context,
+            ..options()
+        };
+        for (name, base, cand) in CASES {
+            // Neither `side_by_side` nor `marked_hunks` reaches `git diff`, so
+            // compute the patch once per `(context, case)` instead of four times.
+            let (left, right) = (
+                Input::Buffer(base.as_bytes().to_vec()),
+                Input::Buffer(cand.as_bytes().to_vec()),
+            );
+            let patch = delta.diff(&left, &right, &diff_opts).expect("git diff");
+            let hunks = merge::parse(&patch);
+            for side_by_side in [false, true] {
+                let marked = Options {
+                    hunk_headers: false,
+                    side_by_side,
+                    context,
+                    ..options()
+                };
+                let unmarked = Options {
+                    marked_hunks: false,
+                    ..marked.clone()
+                };
+                let lines = ansi::parse(&delta.render_patch(&patch, &marked).expect("delta"));
                 let (drawn, spans) = merge::prepare_rows(rows(&lines), hunks.len(), false);
                 assert!(
                     spans.is_some() || hunks.is_empty(),
                     "{name}: could not locate {} hunks at context {context}",
                     hunks.len(),
                 );
-                let (_, plain) = pipeline(base, cand, &unmarked);
+                let plain = ansi::parse(&delta.render_patch(&patch, &unmarked).expect("delta"));
                 assert_eq!(
                     drawn,
                     ansi::body(&plain),
@@ -222,6 +240,20 @@ fn a_kept_marked_row_is_the_header_without_its_mark() {
 /// it is where a delta upgrade should draw blood.
 #[test]
 fn every_hunk_is_marked_exactly_once_in_the_rendering() {
+    let delta = delta();
+    let diff_opts = options();
+    let patches: Vec<_> = CASES
+        .iter()
+        .map(|&(name, base, cand)| {
+            let (left, right) = (
+                Input::Buffer(base.as_bytes().to_vec()),
+                Input::Buffer(cand.as_bytes().to_vec()),
+            );
+            let patch = delta.diff(&left, &right, &diff_opts).expect("git diff");
+            let hunks = merge::parse(&patch);
+            (name, patch, hunks)
+        })
+        .collect();
     let modes = [
         ("unified", Options { ..options() }),
         (
@@ -270,8 +302,8 @@ fn every_hunk_is_marked_exactly_once_in_the_rendering() {
         ),
     ];
     for (mode, opts) in modes {
-        for (name, base, cand) in CASES {
-            let (hunks, lines) = pipeline(base, cand, &opts);
+        for (name, patch, hunks) in &patches {
+            let lines = ansi::parse(&delta.render_patch(patch, &opts).expect("delta"));
             let located = merge::locate(rows(&lines), hunks.len());
             let located = located.unwrap_or_else(|| {
                 panic!("{mode}/{name}: marks do not match {} hunks", hunks.len())

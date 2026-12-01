@@ -15,12 +15,14 @@ app prints why and exits. Never add a substitute renderer.
 cargo build --release
 cargo run -- examples/config_before.rs examples/config_after.rs   # try it by hand
 cargo run -- --help                                               # incl. the git difftool recipe
-cargo test                                                        # whole workspace
+cargo nextest run --workspace                                     # fast process-per-test runner
+cargo test --workspace --doc                                      # doctests (not run by nextest)
+cargo test                                                        # fallback whole-workspace runner
 cargo test -p delgui-core --test fidelity                     # delta-output regressions
 cargo test -p delgui-core --test merge                        # the take arithmetic
 cargo test -p delgui-core --test fidelity parser_understands   # one test by name substring
 cargo test -p delgui-core watch::tests                         # unit tests inside a module
-cargo clippy --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps        # intra-doc links, crate docs
 DELGUI_BLESS=1 cargo test -p delgui docs::                # regenerate docs/reference.md
 ```
@@ -31,8 +33,19 @@ files unrelated to your change. Match the surrounding layout by hand instead.
 
 Tests run against **your installed delta** (`brew install git-delta`), not a fixture. They will
 fail without it, and a delta upgrade that changes its output is *meant* to fail
-`parser_understands_every_escape_delta_emits` rather than mis-render silently. Watch tests sleep
-on real filesystem events (~0.4–5 s each), so the suite is not instant.
+`parser_understands_every_escape_delta_emits` rather than mis-render silently. Watch tests run
+against real filesystem events (`FSEvents` on macOS, serialized via `.config/nextest.toml`'s
+`fsevents` group), using causal probe writes rather than fixed sleeps.
+
+### Subagents and worktrees
+
+Never point concurrent subagents or git worktrees at a shared `CARGO_TARGET_DIR`: Cargo's build
+lock serializes them and cross-worktree mtimes can skip rebuilding edited workspace crates
+(`rust-lang/cargo#17312`). Instead, seed each worktree's `./target` via Copy-on-Write (`cp -cpR`
+on macOS APFS) with `scripts/worktree-seed.sh` — which cleans workspace crate artifacts so the
+worktree always compiles its own source while keeping dependencies warm — and source
+`scripts/agent-env.sh` to cap Cargo/test concurrency (and enable optional `sccache` when no warm
+`target/` exists). Remove the worktree when finished.
 
 ## Architecture
 
@@ -137,8 +150,9 @@ Each of these is load-bearing and pinned by a test or documented in `docs/resear
 - **The app owns the diff step, for every render.** delta's two-file mode shells out to
   `git diff --no-index` itself, so `Delta::diff` runs that step and `Delta::render_patch` pipes the
   same bytes back in to be drawn. The two are byte-identical — `research.md` §7 and §15 measured
-  it, `patch_path_matches_two_file_mode` pins it, and `anonymous_descriptors` in that test exists
-  because `--color-only` passes Git's `a/dev/fd/7` header through and two spawns get two numbers.
+  it, and `patch_path_matches_two_file_mode` pins it against delta's native two-file invocation
+  (normalizing only `--color-only` and `--raw`'s Git header/hunk-header colours from delta's
+  internal `git diff --color=always`).
   What it buys is that the app knows the diff it is showing: the context width and the hunk ranges
   are decided before delta sees a patch, never reach delta's argv, and cannot be read back out of
   the rendering. Do not "simplify" it back to `Delta::render` for the non-merge case, and do not
