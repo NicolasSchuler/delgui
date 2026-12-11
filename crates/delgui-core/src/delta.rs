@@ -1,15 +1,11 @@
 //! Locating, probing and invoking the `delta` binary.
 
-use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
+use crate::process::{RunError, over_two_inputs, run_simple_command, run_with_stdin};
+pub use crate::process::{Cancel, Input, PROCESS_LIMITS, ProcessLimits, TIMEOUT_PER_MEGABYTE};
 
 /// Oldest delta we are willing to drive, as `(major, minor)`.
 ///
@@ -19,67 +15,11 @@ use std::os::unix::process::CommandExt;
 /// costs little.
 pub const MINIMUM_VERSION: (u32, u32) = (0, 18);
 
-/// The ceilings every child process starts from.
-///
-/// Public so a frontend can state the ceilings it renders under.
-///
-/// `timeout` is the floor. A child handed input is allowed
-/// [`TIMEOUT_PER_MEGABYTE`] more for every megabyte of it; see
-/// [`ProcessLimits::for_input`].
-pub const PROCESS_LIMITS: ProcessLimits = ProcessLimits {
-    timeout: Duration::from_secs(15),
-    stdout_bytes: 128 * 1024 * 1024,
-    stderr_bytes: 1024 * 1024,
-};
-
-/// How much longer a child may run for each megabyte it is handed.
-///
-/// A fixed 15 s failed exactly the inputs the GUI admits. delta's cost follows
-/// how much of the pair differs -- the patch -- far more than the pair's size.
-/// Side by side, delta 0.20.1 on an Apple M4: two 4 MB panels with 5% of lines
-/// changed render in 1.2 s, and with 65% changed (a 7 MB patch) in 5 to 8 s;
-/// one dense pair of that size has been timed at 29.8 s, twice the old ceiling.
-/// Eight seconds a megabyte gives that patch about 70 s, over twice the worst
-/// time seen, while a 50 KB patch gets 15.4 s where it had 15 (research.md §20).
-pub const TIMEOUT_PER_MEGABYTE: Duration = Duration::from_secs(8);
-
 /// Maximum side-by-side continuations per line when Wrap is on. Unlimited
 /// wrapping of a single minified line can exhaust the render budget.
 pub const WRAP_MAX_LINES: u32 = 8;
 
-const INITIAL_POLL_INTERVAL: Duration = Duration::from_micros(250);
-const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
-
-/// A request to stop a render nobody is waiting for any more.
-///
-/// Shared between whoever may change their mind and the thread running the
-/// render. The running child is polled every 10 ms anyway, for its timeout, so
-/// a cancelled one is killed as a process group within about that long -- the
-/// same way a timeout is -- and the thread returns [`DeltaError::Cancelled`].
-/// Nothing else is shared: the thread that spawned the child is the only one
-/// that kills or reaps it, so the pid cannot have been reused by the time the
-/// signal is sent.
-#[derive(Clone, Debug, Default)]
-pub struct Cancel(Arc<AtomicBool>);
-
-impl Cancel {
-    /// Raise the request, for this handle and every clone of it.
-    ///
-    /// There is no lowering it again, so a `Cancel` serves one render. A render
-    /// handed one that is already raised returns [`DeltaError::Cancelled`]
-    /// without spawning anything.
-    pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
-    }
-
-    /// Whether [`Cancel::cancel`] has been called on this handle or any clone.
-    pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
-}
-
-/// Every way locating or running delta, or the `git diff` step in front of it,
-/// can fail.
+/// Every way a comparison or discovery command can fail.
 ///
 /// `Display` is written for a person: it names the program, quotes the first
 /// line of its complaint, and for a missing delta says how to install one.
@@ -110,8 +50,7 @@ pub enum DeltaError {
     /// is where exit 1 means "the inputs differ"; delta itself must exit 0 after
     /// consuming that patch.
     ///
-    /// Also how [`Delta::discover_at`] reports a `delta --version` that exits
-    /// non-zero.
+    /// Also used when a version probe or catalog lookup exits non-zero.
     Refused {
         /// delta's exit status; `None` when a signal killed it.
         code: Option<i32>,
@@ -128,19 +67,18 @@ pub enum DeltaError {
     /// inputs differ; exit 1 without one is still a failure such as a vanished
     /// input.
     ///
-    /// Also how [`require_git`] reports a `git --version` that exits non-zero.
+    /// Also used when [`require_git`] or [`crate::config::try_discover`] fails.
     GitRefused {
         /// Git's exit status; `None` when a signal killed it.
         code: Option<i32>,
-        /// The first non-blank line of Git's stderr, trimmed the way
-        /// [`DeltaError::Refused`] trims delta's.
+        /// Git's first complaint, or advice on checking the configuration
+        /// when its diagnostics could include private values.
         message: String,
     },
     /// A child ran past its timeout and was killed along with its process
     /// group, so any helper it launched went with it.
     TimedOut {
-        /// Which child: `"delta"`, `"git diff"` for the diff step, or `"git"`
-        /// for [`require_git`].
+        /// Which child ran too long, such as `"delta"`, `"git diff"` or `"git config"`.
         program: &'static str,
         /// The timeout it overran, not a measured run time. For a render that
         /// is [`PROCESS_LIMITS`] scaled by [`ProcessLimits::for_input`] for what
@@ -164,8 +102,8 @@ pub enum DeltaError {
     Cancelled,
     /// The operating system failed in some other way: spawning a child for a
     /// reason other than its absence, setting up a `/dev/fd` pipe, feeding a
-    /// child its input, or waiting on it. A helper thread that panics is
-    /// reported here too.
+    /// child its input, or waiting on it. This also covers malformed catalog
+    /// output and a helper thread that panics.
     Io(std::io::Error),
 }
 
@@ -197,8 +135,8 @@ impl std::fmt::Display for DeltaError {
                  so it needs Git too."
             ),
             Self::GitRefused { code, message } => match code {
-                Some(c) => write!(f, "git diff exited with status {c}.\n{message}"),
-                None => write!(f, "git diff was killed by a signal.\n{message}"),
+                Some(c) => write!(f, "git exited with status {c}.\n{message}"),
+                None => write!(f, "git was killed by a signal.\n{message}"),
             },
             Self::TimedOut { program, after } => write!(
                 f,
@@ -211,7 +149,7 @@ impl std::fmt::Display for DeltaError {
                 limit,
             } => write!(f, "{program} produced more than {limit} bytes on {stream}"),
             Self::Cancelled => write!(f, "the render was cancelled before it finished"),
-            Self::Io(e) => write!(f, "failed to run delta: {e}"),
+            Self::Io(e) => write!(f, "comparison command failed: {e}"),
         }
     }
 }
@@ -270,17 +208,8 @@ impl Delta {
     ///   overruns [`PROCESS_LIMITS`], and [`DeltaError::Io`] if it cannot be run
     ///   for any other reason.
     pub fn discover_at(path: &Path) -> Result<Self, DeltaError> {
-        let mut cmd = Command::new(path);
-        cmd.arg("--version");
-        let out = run_simple_command(cmd, "delta", PROCESS_LIMITS)
-            .map_err(|e| map_run_error(e, DeltaError::NotFound))?;
-        if !out.status.success() {
-            return Err(DeltaError::Refused {
-                code: out.status.code(),
-                message: first_complaint(&out.stderr),
-            });
-        }
-        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let output = probe_delta(path, &["--version"])?;
+        let text = String::from_utf8_lossy(&output).trim().to_string();
         let version = parse_version(&text).ok_or_else(|| DeltaError::UnreadableVersion {
             output: text.clone(),
         })?;
@@ -298,46 +227,64 @@ impl Delta {
 
     /// Syntax themes this delta build knows about, as `(name, is_dark)`.
     ///
-    /// Empty, rather than an error, if delta fails to list them.
+    /// Returns an empty list on failure. Use [`Self::try_syntax_themes`] to
+    /// distinguish a failed lookup from an empty catalog.
     pub fn syntax_themes(&self) -> Vec<(String, bool)> {
-        let mut cmd = Command::new(&self.path);
-        cmd.arg("--list-syntax-themes");
-        let Ok(out) = run_simple_command(cmd, "delta", PROCESS_LIMITS) else {
-            return Vec::new();
-        };
-        if !out.status.success() {
-            return Vec::new();
-        }
-        String::from_utf8_lossy(&out.stdout)
+        self.try_syntax_themes().unwrap_or_default()
+    }
+
+    /// List syntax themes as `(name, is_dark)`, reporting lookup failures.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DeltaError`] if the command fails, exceeds [`PROCESS_LIMITS`]
+    /// or prints an unrecognized listing.
+    pub fn try_syntax_themes(&self) -> Result<Vec<(String, bool)>, DeltaError> {
+        let output = probe_delta(&self.path, &["--no-gitconfig", "--list-syntax-themes"])?;
+        let listing = String::from_utf8_lossy(&output);
+        let themes = listing
             .lines()
             .filter_map(|l| {
                 let (kind, name) = l.split_once('\t')?;
                 Some((name.trim().to_string(), kind.trim() == "dark"))
             })
             .filter(|(name, _)| !name.is_empty())
-            .collect()
+            .collect::<Vec<_>>();
+        if themes.is_empty() && !listing.trim().is_empty() {
+            return Err(invalid_listing("--list-syntax-themes"));
+        }
+        Ok(themes)
     }
 
     /// The file extensions delta lists for `--default-language`, sorted and
     /// lowercased for case-insensitive lookup.
     ///
-    /// Empty, rather than an error, if delta fails to list them.
+    /// Returns an empty list on failure. Use [`Self::try_languages`] to
+    /// distinguish a failed lookup from an empty catalog.
     pub fn languages(&self) -> Vec<String> {
-        let mut cmd = Command::new(&self.path);
-        cmd.args(["--no-gitconfig", "--list-languages"]);
-        let Ok(out) = run_simple_command(cmd, "delta", PROCESS_LIMITS) else {
-            return Vec::new();
-        };
-        if !out.status.success() {
-            return Vec::new();
+        self.try_languages().unwrap_or_default()
+    }
+
+    /// List sorted, lowercase language extensions, reporting lookup failures.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DeltaError`] if the command fails, exceeds [`PROCESS_LIMITS`]
+    /// or prints an unrecognized listing.
+    pub fn try_languages(&self) -> Result<Vec<String>, DeltaError> {
+        let output = probe_delta(&self.path, &["--no-gitconfig", "--list-languages"])?;
+        let listing = strip_sgr(&String::from_utf8_lossy(&output));
+        let extensions = parse_languages(&listing);
+        if extensions.is_empty() && !listing.trim().is_empty() {
+            return Err(invalid_listing("--list-languages"));
         }
-        parse_languages(&strip_sgr(&String::from_utf8_lossy(&out.stdout)))
+        Ok(extensions)
     }
 
     /// Render a comparison, returning delta's raw ANSI stdout.
     ///
     /// [`Delta::diff`] and then [`Delta::render_patch`] over its result, with no
-    /// way to cancel. The frontend calls the two `_cancellable` forms itself,
+    /// way to cancel. The core comparison pipeline calls the two `_cancellable` forms itself,
     /// because it keeps the patch as well as the rendering and abandons a
     /// render whose panels have changed under it.
     ///
@@ -493,25 +440,10 @@ impl Delta {
         let mut cmd = Command::new(&self.path);
         cmd.args(opts.to_args());
         opts.apply_env(&mut cmd);
-        prepare_command(&mut cmd, Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                DeltaError::NotFound
-            } else {
-                DeltaError::Io(e)
-            }
-        })?;
-        // On a thread for the same reason the `/dev/fd` writers are: a pipe
-        // holds ~64 KiB, and delta does not read all of its input before it
-        // starts producing output. Dropping the handle at the end of the closure
-        // is what tells delta the diff is over.
-        let mut stdin = child.stdin.take().expect("stdin was piped");
-        let bytes = patch.to_vec();
-        let pump = std::thread::spawn(move || stdin.write_all(&bytes));
         // Scaled by the patch rather than by the panels: the patch is all delta
         // is handed, and it is what grows with how much of the pair differs.
         let limits = PROCESS_LIMITS.for_input(patch.len() as u64);
-        let out = capture_child(child, vec![pump], Vec::new(), "delta", limits, Some(cancel))
+        let out = run_with_stdin(cmd, patch, "delta", limits, cancel)
             .map_err(|e| map_run_error(e, DeltaError::NotFound))?;
         if !out.status.success() {
             return Err(DeltaError::Refused {
@@ -547,7 +479,7 @@ pub struct Rendering {
 /// could otherwise fill [`ProcessLimits::stderr_bytes`] with them.
 pub const MAX_WARNINGS: usize = 4;
 
-/// Confirm Git is present, before a render needs it.
+/// Confirm Git can compare the pipes that carry panel contents.
 ///
 /// Every render owns its `git diff --no-index` step, so a missing Git is as
 /// fatal as a missing delta. Asking once at startup is the difference between a
@@ -557,134 +489,78 @@ pub const MAX_WARNINGS: usize = 4;
 /// # Errors
 ///
 /// [`DeltaError::GitNotFound`] if `git` is not on `PATH`, and
-/// [`DeltaError::GitRefused`] if `git --version` exits non-zero or is killed.
+/// [`DeltaError::GitRefused`] if Git cannot read both test buffers.
 /// [`DeltaError::TimedOut`], [`DeltaError::OutputTooLarge`] and
 /// [`DeltaError::Io`] arise as they do for any child.
 pub fn require_git() -> Result<(), DeltaError> {
-    let mut cmd = Command::new("git");
-    cmd.arg("--version");
-    let out = run_simple_command(cmd, "git", PROCESS_LIMITS)
+    check_git_pipes(Command::new("git"))
+}
+
+fn check_git_pipes(mut cmd: Command) -> Result<(), DeltaError> {
+    // Older Git on Linux successfully compares the two /dev/fd symlink
+    // targets ("pipe:[...]") instead of reading either file. Check both
+    // payloads so treating both pipes as empty cannot pass either.
+    let opts = Options { inherit_gitconfig: false, ..Options::default() };
+    let mut args = opts.git_diff_args();
+    // A repository can mark all files as binary. Force text for this probe.
+    args.insert(args.len() - 1, "--text".into());
+    cmd.args(args);
+    opts.apply_env(&mut cmd);
+    let left = Input::Buffer(b"delgui-left\n".to_vec());
+    let right = Input::Buffer(b"delgui-right\n".to_vec());
+    let out = over_two_inputs(cmd, &left, &right, "git diff", PROCESS_LIMITS, None)
         .map_err(|e| map_run_error(e, DeltaError::GitNotFound))?;
-    if !out.status.success() {
-        return Err(DeltaError::GitRefused {
-            code: out.status.code(),
-            message: first_complaint(&out.stderr),
-        });
+    if out.status.code() != Some(1) || !out.stdout.ends_with(b"\n-delgui-left\n+delgui-right\n") {
+        let mut message = String::from(
+            "Git could not compare panel buffers. Use Git 2.42 or newer with named pipe support."
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if let Some(detail) = stderr.lines().map(str::trim).find(|line| !line.is_empty()) {
+            message.push('\n');
+            message.push_str(detail);
+        }
+        return Err(DeltaError::GitRefused { code: out.status.code(), message });
+    }
+    if let Some(error) = out.input_error {
+        return Err(DeltaError::Io(error));
     }
     Ok(())
 }
 
-/// Run a command over two inputs given as arguments, keeping the pipe discipline
-/// the `/dev/fd` trick depends on.
-fn over_two_inputs(
-    mut cmd: Command,
-    left: &Input,
-    right: &Input,
-    program: &'static str,
-    limits: ProcessLimits,
-    cancel: Option<&Cancel>,
-) -> Result<Captured, RunError> {
-    let mut pipes = Pipes::default();
-    let left_arg = left.as_argument(&mut pipes)?;
-    let right_arg = right.as_argument(&mut pipes)?;
-    cmd.arg(left_arg).arg(right_arg);
-
-    prepare_command(&mut cmd, Stdio::null());
-    let child = cmd.spawn()?;
-
-    // Feed every in-memory panel concurrently: a pipe holds ~64 KiB, so
-    // writing them in sequence would deadlock on anything larger.
-    let pumps: Vec<_> = pipes
-        .writers
-        .into_iter()
-        .map(|(mut w, buf)| std::thread::spawn(move || w.write_all(&buf)))
-        .collect();
-
-    // `/dev/fd/N` is resolved by name by the child at whatever moment it gets
-    // round to it. The descriptor has to still be ours for the whole run, or a
-    // concurrent render can be handed the number in the meantime.
-    //
-    // Dropped, though, and not leaked as this once did. Leaking cost two
-    // descriptors per render, and the GUI renders per keystroke -- a few
-    // minutes of typing reached the 256-descriptor ceiling a Finder-launched
-    // process gets, and everything failed from there on.
-    capture_child(child, pumps, pipes.readers, program, limits, cancel)
+fn probe_delta(path: &Path, args: &[&str]) -> Result<Vec<u8>, DeltaError> {
+    let mut cmd = Command::new(path);
+    cmd.args(args).env_remove("DELTA_FEATURES");
+    let out = run_simple_command(cmd, "delta", PROCESS_LIMITS)
+        .map_err(|e| map_run_error(e, DeltaError::NotFound))?;
+    if !out.status.success() {
+        return Err(DeltaError::Refused {
+            code: out.status.code(),
+            message: first_complaint(&out.stderr),
+        });
+    }
+    Ok(out.stdout)
 }
 
-/// Ceilings on one child process: how long it may run and how much it may
-/// print.
-///
-/// A child that goes past any of them is killed along with its process group,
-/// and the call returns [`DeltaError::TimedOut`] or
-/// [`DeltaError::OutputTooLarge`]. [`PROCESS_LIMITS`] holds the values every
-/// child starts from.
-#[derive(Clone, Copy)]
-pub struct ProcessLimits {
-    /// How long the child may run. In [`PROCESS_LIMITS`] this is the floor
-    /// that [`ProcessLimits::for_input`] adds to for each megabyte of input.
-    pub timeout: Duration,
-    /// How many bytes of the child's stdout are read before it is killed,
-    /// rather than buffered without bound.
-    pub stdout_bytes: usize,
-    /// The same cap on stderr, set far lower: only its first non-blank line is
-    /// ever used, as the message of a refusal.
-    pub stderr_bytes: usize,
+fn invalid_listing(flag: &str) -> DeltaError {
+    DeltaError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("could not read the output of `delta {flag}`"),
+    ))
 }
 
-impl ProcessLimits {
-    /// These limits for a child handed `bytes` of input.
-    ///
-    /// The timeout grows by [`TIMEOUT_PER_MEGABYTE`] for each (decimal)
-    /// megabyte, pro rata, and nothing else changes. The one place the
-    /// allowance is computed, so that what a frontend documents and what a
-    /// render is given cannot drift apart.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use delgui_core::delta::{PROCESS_LIMITS, TIMEOUT_PER_MEGABYTE};
-    ///
-    /// let limits = PROCESS_LIMITS.for_input(2_000_000);
-    /// assert_eq!(limits.timeout, PROCESS_LIMITS.timeout + 2 * TIMEOUT_PER_MEGABYTE);
-    /// assert_eq!(limits.stdout_bytes, PROCESS_LIMITS.stdout_bytes);
-    /// ```
-    pub fn for_input(self, bytes: u64) -> Self {
-        Self {
-            timeout: self.timeout + TIMEOUT_PER_MEGABYTE.mul_f64(bytes as f64 / 1e6),
-            ..self
+/// Discovery must see the same Git configuration as the diff and render steps.
+pub(crate) fn clear_config_overrides(cmd: &mut Command) {
+    cmd.env_remove("GIT_CONFIG_PARAMETERS");
+    cmd.env_remove("GIT_CONFIG_COUNT");
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy();
+        if name.starts_with("GIT_CONFIG_KEY_") || name.starts_with("GIT_CONFIG_VALUE_") {
+            cmd.env_remove(key);
         }
     }
 }
 
-#[derive(Debug)]
-struct Captured {
-    status: ExitStatus,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    input_error: Option<std::io::Error>,
-}
-
-enum RunError {
-    Io(std::io::Error),
-    TimedOut {
-        program: &'static str,
-        after: Duration,
-    },
-    OutputTooLarge {
-        program: &'static str,
-        stream: &'static str,
-        limit: usize,
-    },
-    Cancelled,
-}
-
-impl From<std::io::Error> for RunError {
-    fn from(error: std::io::Error) -> Self {
-        Self::Io(error)
-    }
-}
-
-fn map_run_error(error: RunError, not_found: DeltaError) -> DeltaError {
+pub(crate) fn map_run_error(error: RunError, not_found: DeltaError) -> DeltaError {
     match error {
         RunError::Io(error) if error.kind() == std::io::ErrorKind::NotFound => not_found,
         RunError::Io(error) => DeltaError::Io(error),
@@ -702,221 +578,6 @@ fn map_run_error(error: RunError, not_found: DeltaError) -> DeltaError {
     }
 }
 
-fn run_simple_command(
-    mut cmd: Command,
-    program: &'static str,
-    limits: ProcessLimits,
-) -> Result<Captured, RunError> {
-    prepare_command(&mut cmd, Stdio::null());
-    let child = cmd.spawn()?;
-    capture_child(child, Vec::new(), Vec::new(), program, limits, None)
-}
-
-fn prepare_command(cmd: &mut Command, stdin: Stdio) {
-    cmd.stdin(stdin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    cmd.process_group(0);
-}
-
-enum StreamRead {
-    Data(Vec<u8>),
-    TooLarge,
-    Io(std::io::Error),
-}
-
-fn read_bounded<R: Read>(
-    mut stream: R,
-    limit: usize,
-    initial_capacity: usize,
-    signal: Arc<AtomicU8>,
-    signal_value: u8,
-    wakeup: Arc<(Mutex<u32>, Condvar)>,
-) -> StreamRead {
-    let mut output = Vec::with_capacity(limit.min(initial_capacity));
-    let mut chunk = [0_u8; 16 * 1024];
-    let outcome = loop {
-        match stream.read(&mut chunk) {
-            Ok(0) => break StreamRead::Data(output),
-            Ok(read) if read > limit.saturating_sub(output.len()) => {
-                signal.store(signal_value, Ordering::Release);
-                break StreamRead::TooLarge;
-            }
-            Ok(read) => output.extend_from_slice(&chunk[..read]),
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => {
-                signal.store(3, Ordering::Release);
-                break StreamRead::Io(error);
-            }
-        }
-    };
-    *wakeup.0.lock().unwrap_or_else(PoisonError::into_inner) += 1;
-    wakeup.1.notify_one();
-    outcome
-}
-
-fn capture_child(
-    mut child: Child,
-    pumps: Vec<std::thread::JoinHandle<std::io::Result<()>>>,
-    inherited_readers: Vec<std::io::PipeReader>,
-    program: &'static str,
-    limits: ProcessLimits,
-    cancel: Option<&Cancel>,
-) -> Result<Captured, RunError> {
-    let stdout = child.stdout.take().expect("stdout was piped");
-    let stderr = child.stderr.take().expect("stderr was piped");
-    let signal = Arc::new(AtomicU8::new(0));
-    let wakeup = Arc::new((Mutex::new(0_u32), Condvar::new()));
-    let stdout_signal = Arc::clone(&signal);
-    let stderr_signal = Arc::clone(&signal);
-    let stdout_wakeup = Arc::clone(&wakeup);
-    let stderr_wakeup = Arc::clone(&wakeup);
-    // Stdout normally carries a patch or ANSI diff; stderr is empty unless a
-    // child complains, so avoid pre-allocating 64 KiB for it on every spawn.
-    let stdout_reader = std::thread::spawn(move || {
-        read_bounded(stdout, limits.stdout_bytes, 4 * 1024, stdout_signal, 1, stdout_wakeup)
-    });
-    let stderr_reader = std::thread::spawn(move || {
-        read_bounded(stderr, limits.stderr_bytes, 0, stderr_signal, 2, stderr_wakeup)
-    });
-
-    let started = Instant::now();
-    let mut poll_interval = INITIAL_POLL_INTERVAL;
-    let mut timed_out = false;
-    let mut cancelled = false;
-    let mut poll_error = None;
-    let status = loop {
-        let seen = *wakeup.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if signal.load(Ordering::Acquire) != 0 {
-            terminate_child(&mut child);
-            break None;
-        }
-        // Killed exactly as a timeout is, so everything below -- dropping the
-        // read ends, joining the pumps -- runs the same way. A pump blocked on a
-        // full pipe is released once no process holds a read end: the group is
-        // dead and ours are dropped next. A render spawned concurrently can
-        // have inherited one, since a `/dev/fd` read end is deliberately not
-        // close-on-exec; that holds the pump only until that child exits.
-        if cancel.is_some_and(Cancel::is_cancelled) {
-            cancelled = true;
-            terminate_child(&mut child);
-            break None;
-        }
-        if seen == 2 {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) => {}
-                Err(error) => {
-                    poll_error = Some(error);
-                    terminate_child(&mut child);
-                    break None;
-                }
-            }
-        }
-        let elapsed = started.elapsed();
-        if elapsed >= limits.timeout {
-            timed_out = true;
-            terminate_child(&mut child);
-            break None;
-        }
-        // Wake immediately when stdout or stderr closes (or hits its byte cap)
-        // instead of paying a 10 ms sleep floor on a 2 ms `git diff`; back off
-        // to 10 ms while a long render is quiet.
-        let wait = poll_interval.min(limits.timeout - elapsed);
-        let guard = wakeup.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if *guard == seen {
-            let (guard, _) = wakeup
-                .1
-                .wait_timeout(guard, wait)
-                .unwrap_or_else(PoisonError::into_inner);
-            if *guard != seen {
-                poll_interval = INITIAL_POLL_INTERVAL;
-            } else {
-                poll_interval = (poll_interval * 2).min(PROCESS_POLL_INTERVAL);
-            }
-        } else {
-            poll_interval = INITIAL_POLL_INTERVAL;
-        }
-    };
-
-    // The parent-held read ends must survive until the child exits, but must be
-    // closed before joining writers or an early-exiting child can leave those
-    // writers blocked forever.
-    drop(inherited_readers);
-    let mut input_error = None;
-    for pump in pumps {
-        match pump.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) if input_error.is_none() => input_error = Some(error),
-            Err(_) if input_error.is_none() => {
-                input_error = Some(std::io::Error::other("input pump thread panicked"));
-            }
-            Ok(Err(_)) | Err(_) => {}
-        }
-    }
-
-    let stdout = stdout_reader
-        .join()
-        .map_err(|_| RunError::Io(std::io::Error::other("stdout reader thread panicked")))?;
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| RunError::Io(std::io::Error::other("stderr reader thread panicked")))?;
-
-    if cancelled {
-        return Err(RunError::Cancelled);
-    }
-    if timed_out {
-        return Err(RunError::TimedOut {
-            program,
-            after: limits.timeout,
-        });
-    }
-    if let Some(error) = poll_error {
-        return Err(RunError::Io(error));
-    }
-    let stdout = match stdout {
-        StreamRead::Data(output) => output,
-        StreamRead::TooLarge => {
-            return Err(RunError::OutputTooLarge {
-                program,
-                stream: "stdout",
-                limit: limits.stdout_bytes,
-            });
-        }
-        StreamRead::Io(error) => return Err(RunError::Io(error)),
-    };
-    let stderr = match stderr {
-        StreamRead::Data(output) => output,
-        StreamRead::TooLarge => {
-            return Err(RunError::OutputTooLarge {
-                program,
-                stream: "stderr",
-                limit: limits.stderr_bytes,
-            });
-        }
-        StreamRead::Io(error) => return Err(RunError::Io(error)),
-    };
-    Ok(Captured {
-        status: status.expect("child status is present after a normal exit"),
-        stdout,
-        stderr,
-        input_error,
-    })
-}
-
-fn terminate_child(child: &mut Child) {
-    #[cfg(unix)]
-    unsafe {
-        // Every child is placed in its own process group by `prepare_command`,
-        // so terminate helpers it may have launched as well as the immediate
-        // process. A negative pid addresses that group.
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 /// The useful part of delta's stderr: clap prints a one-line error followed by
 /// a usage block naming every flag it knows, which is not something to put in
 /// front of a user.
@@ -927,7 +588,7 @@ fn first_complaint(stderr: &[u8]) -> String {
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
-        .unwrap_or("delta printed nothing to explain itself.")
+        .unwrap_or("The command printed no diagnostic.")
         .to_string()
 }
 
@@ -1006,66 +667,6 @@ fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
             })
             .unwrap_or(0),
     ))
-}
-
-/// One side of a comparison.
-pub enum Input {
-    /// A real path. delta infers the syntax from its extension.
-    Path(PathBuf),
-    /// An in-memory buffer, handed to delta as `/dev/fd/N` -- exactly what the
-    /// shell does for `delta <(pbpaste) file.rs`.
-    Buffer(Vec<u8>),
-}
-
-/// The pipes standing in for temp files, held together so their lifetimes are
-/// obvious: the read ends must outlive `spawn`, the write ends must outlive it
-/// by longer still, since they are what feeds the child.
-#[derive(Default)]
-struct Pipes {
-    readers: Vec<std::io::PipeReader>,
-    writers: Vec<(std::io::PipeWriter, Vec<u8>)>,
-}
-
-impl Input {
-    /// The bytes this side will hand delta, when they are in memory.
-    ///
-    /// Merge mode requires both sides to be buffers, so that the line ranges it
-    /// splices provably describe the same text that was diffed -- a `Path` side
-    /// is re-read by git at diff time and can have changed since.
-    pub fn as_bytes(&self) -> Option<&[u8]> {
-        match self {
-            Self::Buffer(bytes) => Some(bytes),
-            Self::Path(_) => None,
-        }
-    }
-
-    /// How many bytes this side holds, for sizing the timeout. A path that
-    /// cannot be read counts as empty and leaves the floor: the diff is about to
-    /// fail on it anyway, and say why.
-    fn size(&self) -> u64 {
-        match self {
-            Self::Buffer(bytes) => bytes.len() as u64,
-            Self::Path(p) => std::fs::metadata(p).map_or(0, |m| m.len()),
-        }
-    }
-
-    fn as_argument(&self, pipes: &mut Pipes) -> std::io::Result<PathBuf> {
-        match self {
-            Self::Path(p) => Ok(p.clone()),
-            Self::Buffer(bytes) => {
-                let (reader, writer) = std::io::pipe()?;
-                let fd = reader.as_raw_fd();
-                // Rust marks its file descriptors close-on-exec; clear that so
-                // the fd survives into delta at the same number we name here.
-                if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                pipes.readers.push(reader);
-                pipes.writers.push((writer, bytes.clone()));
-                Ok(PathBuf::from(format!("/dev/fd/{fd}")))
-            }
-        }
-    }
 }
 
 /// Which of delta's two colour schemes to render in.
@@ -1260,7 +861,8 @@ pub struct Options {
     pub default_language: Option<String>,
     /// Named feature presets to activate, passed as `--features`.
     pub features: Vec<String>,
-    /// Inherit `[delta]` from gitconfig and `DELTA_FEATURES`. When false we
+    /// Inherit `[delta]` from gitconfig. The resolved `DELTA_FEATURES` selection
+    /// belongs in [`features`](Self::features) after discovery. When false we
     /// pass `--no-gitconfig`, which is the only way to get reproducible output
     /// for tests (`GIT_CONFIG_GLOBAL` is *not* honoured by delta).
     pub inherit_gitconfig: bool,
@@ -1304,8 +906,8 @@ impl Default for Options {
 impl Options {
     /// The owned Git half of the render pipeline.
     ///
-    /// This is public so a frontend can show the pipeline it actually runs
-    /// without duplicating safety-critical flags in presentation code.
+    /// Includes the final `--` before the two operands, so a frontend can
+    /// show the actual pipeline without duplicating safety-critical flags.
     pub fn git_diff_args(&self) -> Vec<String> {
         let mut a = vec![
             "--no-pager".into(),
@@ -1342,6 +944,12 @@ impl Options {
         // Stated rather than inherited from `diff.context`, because the width is
         // a control the app offers and merge mode depends on it being zero.
         a.push(format!("--unified={}", self.context));
+        if self.context == 0 {
+            // Even at zero context Git may join nearby edits according to
+            // diff.interHunkContext. They must be separately takeable.
+            a.push("--inter-hunk-context=0".into());
+        }
+        a.push("--".into());
         a
     }
 
@@ -1431,9 +1039,8 @@ impl Options {
             a.push(format!("--default-language={l}"));
         }
         a.push(self.granularity.arg().into());
-        // Emitted even when empty, and only then: an omitted `--features` lets
-        // `delta.features` and `DELTA_FEATURES` apply, so unticking every box in
-        // the UI would otherwise silently leave them all on.
+        // Even when empty: omitting this lets delta.features re-enable presets
+        // the user has just unticked. apply_env also clears DELTA_FEATURES.
         if self.inherit_gitconfig || !self.features.is_empty() {
             a.push(format!("--features={}", self.features.join(" ")));
         }
@@ -1450,13 +1057,15 @@ impl Options {
     /// The frontend keys its render cache off this and not off [`to_args`],
     /// which mentions nothing that shapes the diff: a setting that moves only
     /// that step would otherwise leave the cache serving the previous render
-    /// forever. Both argument lists whole, rather than the diff-only settings
-    /// spelled out again here, so that adding one cannot forget this.
+    /// forever. Both argument lists are included whole, along with the working
+    /// directory that determines repository-local settings.
     ///
     /// [`to_args`]: Options::to_args
     pub fn fingerprint(&self) -> Vec<String> {
         let mut a = self.to_args();
         a.extend(self.git_diff_args());
+        // Path's Debug escapes non-UTF-8 bytes that display() would collapse.
+        a.push(format!("cwd={:?}", self.working_dir));
         a
     }
 
@@ -1478,17 +1087,13 @@ impl Options {
         // guard; clearing the environment also protects delta subcommands and
         // old Git versions from inheriting an injected configuration layer.
         cmd.env_remove("GIT_EXTERNAL_DIFF");
-        cmd.env_remove("GIT_CONFIG_PARAMETERS");
-        cmd.env_remove("GIT_CONFIG_COUNT");
-        for (key, _) in std::env::vars_os() {
-            let key_text = key.to_string_lossy();
-            if key_text.starts_with("GIT_CONFIG_KEY_") || key_text.starts_with("GIT_CONFIG_VALUE_")
-            {
-                cmd.env_remove(key);
-            }
-        }
+        // Git consults GIT_DIFF_OPTS even with an explicit --unified argument.
+        cmd.env_remove("GIT_DIFF_OPTS");
+        // Discovery has already incorporated these presets. delta reads this
+        // variable *after* --features, which would undo a toolbar selection.
+        cmd.env_remove("DELTA_FEATURES");
+        clear_config_overrides(cmd);
         if !self.inherit_gitconfig {
-            cmd.env_remove("DELTA_FEATURES");
             // delta ignores `GIT_CONFIG_GLOBAL` (research.md §4) but the `git
             // diff` step honours it. Without this, "output that does not depend
             // on your gitconfig" would still leave the hunk boundaries to
@@ -1503,14 +1108,6 @@ impl Options {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-
-    fn test_limits(timeout: Duration, stdout_bytes: usize) -> ProcessLimits {
-        ProcessLimits {
-            timeout,
-            stdout_bytes,
-            stderr_bytes: 1024,
-        }
-    }
 
     #[test]
     fn a_language_listing_yields_extensions_including_continuations() {
@@ -1547,6 +1144,7 @@ mod tests {
                 "--diff-algorithm=myers",
                 "--no-indent-heuristic",
                 "--unified=7",
+                "--",
             ]
         );
     }
@@ -1641,6 +1239,24 @@ mod tests {
         super::require_git().expect("these tests already require git on PATH");
     }
 
+    #[test]
+    fn git_must_compare_buffer_contents_at_startup() {
+        for (script, status) in [
+            ("echo '-pipe:[100]'; echo '+pipe:[101]'; exit 1", 1),
+            ("exit 0", 0),
+            ("echo 'cannot read pipe' >&2; exit 128", 128),
+        ] {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script]);
+            let error = check_git_pipes(cmd).unwrap_err();
+            assert!(matches!(error, DeltaError::GitRefused { code: Some(code), .. } if code == status));
+            assert!(error.to_string().contains("Git 2.42"));
+            if status == 128 {
+                assert!(error.to_string().contains("cannot read pipe"));
+            }
+        }
+    }
+
     /// The safety flags are not negotiable; the two that shape the diff are.
     /// `diff.indentHeuristic` is on by default and decides whether an added
     /// function arrives whole or split mid-comment, and delta's own two-file
@@ -1703,112 +1319,15 @@ mod tests {
     }
 
     #[test]
-    fn capture_times_out_and_reaps_a_stuck_child() {
-        let mut command = Command::new("sh");
-        command.args(["-c", "sleep 30"]);
-        let started = Instant::now();
-        let error = run_simple_command(
-            command,
-            "test child",
-            test_limits(Duration::from_millis(50), 1024),
-        )
-        .expect_err("sleeping child should time out");
-        assert!(
-            matches!(error, RunError::TimedOut { .. }),
-            "unexpected timeout result"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "timeout did not promptly cancel and reap the child"
-        );
-    }
-
-    #[test]
-    fn capture_stops_an_unbounded_stdout_stream() {
-        let mut command = Command::new("sh");
-        command.args(["-c", "while :; do printf 0123456789abcdef; done"]);
-        let error = run_simple_command(
-            command,
-            "test child",
-            test_limits(Duration::from_secs(2), 1024),
-        )
-        .expect_err("unbounded stdout should hit the cap");
-        assert!(
-            matches!(
-                error,
-                RunError::OutputTooLarge {
-                    stream: "stdout",
-                    limit: 1024,
-                    ..
-                }
-            ),
-            "unexpected output-limit result"
-        );
-    }
-
-    /// The allowance is pro rata on top of the floor, and touches nothing but
-    /// the timeout. A small input keeps essentially the timeout it always had;
-    /// a 7 MB patch, about what two dense 4 MB panels make, gets 71 s against
-    /// the 29.8 s the slowest of them has been measured at.
-    #[test]
-    fn the_timeout_grows_with_what_the_child_is_handed() {
-        let timeout = |bytes| PROCESS_LIMITS.for_input(bytes).timeout;
-        assert_eq!(timeout(0), PROCESS_LIMITS.timeout);
-        assert_eq!(timeout(1_000_000), Duration::from_secs(23));
-        assert_eq!(timeout(500_000), Duration::from_secs(19));
-        assert_eq!(timeout(7_000_000), Duration::from_secs(71));
-        assert!(timeout(50_000) < Duration::from_millis(15_500));
-        let scaled = PROCESS_LIMITS.for_input(8_000_000);
-        assert_eq!(scaled.stdout_bytes, PROCESS_LIMITS.stdout_bytes);
-        assert_eq!(scaled.stderr_bytes, PROCESS_LIMITS.stderr_bytes);
-    }
-
-    /// A child that never reads its `/dev/fd` inputs leaves both pumps blocked
-    /// on a full pipe -- a megabyte each against ~64 KiB of buffer. Cancelling
-    /// has to kill it and release them, or the render thread never returns and
-    /// its four descriptors are never closed.
-    #[test]
-    fn a_cancelled_child_is_killed_and_releases_its_pumps_and_descriptors() {
-        let run_and_cancel = || {
-            let cancel = Cancel::default();
-            let raise = cancel.clone();
-            let canceller = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(25));
-                raise.cancel();
-            });
-            let mut command = Command::new("sh");
-            command.args(["-c", "sleep 30"]);
-            let big = || Input::Buffer(vec![b'x'; 1_000_000]);
-            let started = Instant::now();
-            let result = over_two_inputs(
-                command,
-                &big(),
-                &big(),
-                "test child",
-                test_limits(Duration::from_secs(60), 1024),
-                Some(&cancel),
-            );
-            canceller.join().unwrap();
-            assert!(matches!(result, Err(RunError::Cancelled)), "not reported as cancelled");
-            // Generous, because a child another test spawns meanwhile can
-            // inherit a read end and hold a pump until it exits. Blocked for
-            // good would be thirty seconds, or forever.
-            assert!(
-                started.elapsed() < Duration::from_secs(5),
-                "cancelling took {:?}",
-                started.elapsed()
-            );
-        };
-        run_and_cancel();
-        let before = std::fs::read_dir("/dev/fd").map(|d| d.count()).unwrap_or(0);
-        for _ in 0..8 {
-            run_and_cancel();
-        }
-        let after = std::fs::read_dir("/dev/fd").map(|d| d.count()).unwrap_or(0);
-        assert!(
-            after <= before + 4,
-            "8 cancelled runs went from {before} open descriptors to {after}"
-        );
+    fn fingerprint_includes_the_working_directory_without_lossy_conversion() {
+        use std::os::unix::ffi::OsStrExt;
+        let key = |directory: &[u8]| Options {
+            working_dir: Some(std::ffi::OsStr::from_bytes(directory).into()),
+            ..Options::default()
+        }.fingerprint();
+        assert_ne!(key(b"repo-a"), key(b"repo-b"));
+        assert_ne!(key(b"repo-\xff"), key(b"repo-\xfe"));
+        assert_ne!(key(b""), Options::default().fingerprint());
     }
 
     /// Withdrawn before it started, nothing is spawned at all.
@@ -1831,59 +1350,5 @@ mod tests {
             delta.diff_cancellable(&input(), &input(), &Options::default(), &cancel),
             Err(DeltaError::Cancelled)
         ));
-    }
-
-    #[test]
-    fn capture_times_out_when_a_descendant_keeps_stdout_open() {
-        let mut command = Command::new("sh");
-        command.args(["-c", "sleep 30 & exit 0"]);
-        let started = Instant::now();
-        let error = run_simple_command(
-            command,
-            "test child",
-            test_limits(Duration::from_millis(50), 1024),
-        )
-        .expect_err("descendant holding stdout should time out");
-        assert!(
-            matches!(error, RunError::TimedOut { .. }),
-            "unexpected timeout result"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "timeout did not promptly kill descendant and return"
-        );
-    }
-
-    #[test]
-    fn capture_cancels_when_a_descendant_keeps_stdout_open() {
-        let cancel = Cancel::default();
-        let raise = cancel.clone();
-        let canceller = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(30));
-            raise.cancel();
-        });
-        let mut command = Command::new("sh");
-        command.args(["-c", "sleep 30 & exit 0"]);
-        prepare_command(&mut command, Stdio::null());
-        let child = command.spawn().expect("spawn test child");
-        let started = Instant::now();
-        let error = capture_child(
-            child,
-            Vec::new(),
-            Vec::new(),
-            "test child",
-            test_limits(Duration::from_secs(30), 1024),
-            Some(&cancel),
-        )
-        .expect_err("descendant holding stdout should cancel");
-        canceller.join().unwrap();
-        assert!(
-            matches!(error, RunError::Cancelled),
-            "unexpected cancel result"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "cancel did not promptly kill descendant and return"
-        );
     }
 }

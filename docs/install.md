@@ -7,9 +7,9 @@ and removing delgui again. delgui is a window around delta, so you need both.
 
 - **delta** 0.18 or newer, on your `PATH`. delgui draws no diff itself: every line comes from
   delta.
-- **Git** on your `PATH`. delgui runs `git diff` itself and hands the result to delta. Any recent
-  Git works; Settings › Differences › **Ignore lines matching** needs 2.30 or newer, because it
-  passes an option older versions refuse.
+- **Git** with [named pipe support](https://github.com/git/git/blob/master/Documentation/RelNotes/2.42.0.adoc)
+  on your `PATH`. Use Git 2.42 or newer. delgui checks that Git reads both test buffers
+  at startup, so a distribution with the fix backported can work too.
 - **macOS** (Apple Silicon or Intel) or **Linux**. The prebuilt Linux binary is for x86-64.
 
 There is no Windows build: the way delgui passes your text to delta without temporary files exists
@@ -75,7 +75,8 @@ macOS shell) and open a new terminal.
 
 You need Rust 1.95 or newer (`rustup update` brings an older toolchain up to date). On Linux the
 build also needs the GTK 3, xkbcommon and Wayland development packages; on Debian or Ubuntu,
-`sudo apt-get install libgtk-3-dev libxkbcommon-dev libwayland-dev`. Then either:
+`sudo apt-get install libgtk-3-dev libxkbcommon-dev libwayland-dev libxkbcommon-x11-0`.
+The last package is needed at runtime on X11. Then either:
 
 ```sh
 # let Cargo fetch the source

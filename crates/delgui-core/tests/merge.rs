@@ -11,7 +11,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use delgui_core::ansi::{self, Line};
-use delgui_core::delta::{Delta, Input, Options};
+use delgui_core::comparison::{Comparison, HunkUnavailable, Mode, compare};
+use delgui_core::delta::{Cancel, Delta, Input, Options, Whitespace};
 use delgui_core::merge::{self, Hunk};
 
 fn delta() -> &'static Delta {
@@ -479,4 +480,96 @@ fn identical_buffers_have_nothing_to_take() {
     assert!(hunks.is_empty());
     assert!(rows(&lines).is_empty());
     assert!(merge::verify("same\ntext\n", "same\ntext\n", &hunks));
+}
+
+#[test]
+fn mismatched_marks_never_remove_a_row_of_file_content() {
+    let opts = Options { line_numbers: false, ..options() };
+    let (hunks, rendered) = pipeline("␟foo\n", "␟bar\n", &opts);
+    let (drawn, mapping) = merge::prepare_rows(rows(&rendered), hunks.len(), false);
+    assert!(mapping.is_none());
+    assert!(drawn.iter().any(|line| line.plain_text() == "␟foo"));
+    assert!(drawn.iter().any(|line| line.plain_text() == "␟bar"));
+}
+
+fn comparison(base: &str, candidate: &str, opts: &Options, mode: Mode) -> Comparison {
+    compare(
+        delta(),
+        &Input::Buffer(base.as_bytes().to_vec()),
+        &Input::Buffer(candidate.as_bytes().to_vec()),
+        opts,
+        mode,
+        &Cancel::default(),
+    ).unwrap()
+}
+
+#[test]
+fn marker_content_is_drawn_verbatim_without_unsafe_actions() {
+    let opts = Options { line_numbers: false, ..options() };
+    for mode in [Mode::Read, Mode::Merge] {
+        let diff = comparison("␟foo\n", "␟bar\n", &opts, mode);
+        assert!(!diff.is_equal());
+        assert_eq!(diff.hunks, Err(HunkUnavailable::Unmapped));
+        assert_eq!(diff.lines.iter().map(Line::plain_text).collect::<Vec<_>>(), ["␟foo", "␟bar"]);
+    }
+}
+
+#[test]
+fn a_blank_line_is_a_displayable_and_takeable_change() {
+    let opts = Options { line_numbers: false, ..options() };
+    let diff = comparison("", "\n", &opts, Mode::Merge);
+    assert!(!diff.is_equal());
+    assert_eq!(diff.lines.len(), 1);
+    assert!(diff.lines[0].spans.is_empty());
+    assert!(diff.lines[0].fill_to_eol.is_some());
+    let [(hunk, span)] = diff.hunks.as_ref().unwrap().as_slice() else { panic!("expected one change") };
+    assert_eq!(*span, 0..1);
+    assert_eq!(merge::take("", "\n", hunk).as_deref(), Some("\n"));
+}
+
+#[test]
+fn equality_respects_filters_only_when_reading() {
+    let opts = Options {
+        whitespace: Whitespace::All,
+        ignore_matching: Some(".*".into()),
+        context: 3,
+        ..options()
+    };
+    let base = "one\ntwo\nthree\n";
+    let candidate = " one\ntwo\n three\n";
+    let read = comparison(base, candidate, &opts, Mode::Read);
+    assert!(read.is_equal());
+    assert!(read.hunks.unwrap().is_empty());
+    let merging = comparison(base, candidate, &opts, Mode::Merge);
+    assert!(!merging.is_equal());
+    assert_eq!(merging.changes, 2);
+    assert_eq!(merging.hunks.unwrap().len(), 2);
+    assert_eq!(opts.context, 3);
+    assert!(opts.ignoring().is_some());
+}
+
+#[test]
+fn a_path_can_be_read_but_not_verified_for_takes() {
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/config_before.rs");
+    let diff = compare(delta(), &Input::Path(file), &Input::Buffer(Vec::new()),
+        &options(), Mode::Merge, &Cancel::default()).unwrap();
+    assert!(!diff.is_equal());
+    assert!(!diff.lines.is_empty());
+    assert_eq!(diff.hunks, Err(HunkUnavailable::Unverified));
+}
+
+#[test]
+fn comparison_keeps_ordered_presets_and_extra_delta_options() {
+    let opts = Options {
+        features: vec!["zebra".into(), "apple".into()],
+        extra_args: vec!["--max-syntax-highlighting-length=40".into(), "--hyperlinks".into()],
+        ..options()
+    };
+    for mode in [Mode::Read, Mode::Merge] {
+        let args = mode.options(&opts).to_args();
+        assert!(args.contains(&"--features=zebra apple".into()));
+        assert!(args.ends_with(&opts.extra_args));
+        let result = comparison("old\n", "new\n", &opts, mode);
+        assert_eq!(result.hunks.unwrap().len(), 1);
+    }
 }

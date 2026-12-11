@@ -13,15 +13,15 @@
 //!
 //! The git and delta subprocesses, the ANSI parser and the hunk arithmetic live
 //! in [`delgui_core`], which has no GUI dependency. This crate is the egui
-//! frontend over it: [`app`] holds all state and the frame loop, [`render`]
+//! frontend over it: [`app`] coordinates document state and the frame loop, [`render`]
 //! places parsed lines by arithmetic and shapes only the rows near the
 //! viewport, [`theme`], [`fonts`] and [`ui`] are how it looks, [`keys`] is the
 //! single keymap, [`settings`] is what survives a restart, and [`hotkey`] and
-//! [`menu`] reach past the window into the platform -- a system-wide paste
-//! shortcut and the macOS Quit item.
+//! `menu` handle the system-wide paste shortcut and macOS Quit requests.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod cli;
 /// Compiled only for tests: it exists to generate `docs/reference.md` and to
 /// fail when the code it documents moves out from under it.
 #[cfg(test)]
@@ -29,6 +29,7 @@ mod docs;
 mod fonts;
 mod hotkey;
 mod keys;
+#[cfg(target_os = "macos")]
 mod menu;
 mod render;
 mod settings;
@@ -41,6 +42,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use delgui_core::delta::{self, Delta, DeltaError};
 
+use cli::{Command, Inputs};
+
 /// What `git config` needs to make delgui Git's diff and merge tool.
 ///
 /// One copy, printed by `--help` and `docs/reference.md`, and checked against
@@ -48,7 +51,7 @@ use delgui_core::delta::{self, Delta, DeltaError};
 /// others did not, and that setting changes every difftool, not only this one.
 const GIT_SETUP: &str = "\
 git config --global diff.tool delgui
-git config --global difftool.delgui.cmd 'delgui \"$LOCAL\" \"$REMOTE\"'
+git config --global difftool.delgui.cmd 'delgui -- \"$LOCAL\" \"$REMOTE\"'
 git config --global merge.tool delgui
 git config --global mergetool.delgui.cmd \\
     'delgui --mergetool \"$BASE\" \"$LOCAL\" \"$REMOTE\" \"$MERGED\"'
@@ -64,7 +67,8 @@ fn usage() -> String {
         "\
 delgui — paste two versions, see the real delta diff, merge them a click at a time
 
-  delgui [OPTIONS] [FILE]...
+  delgui [OPTIONS] [--] [FILE]...
+  delgui --mergetool BASE LOCAL REMOTE MERGED
 
   delgui                       two empty panels to paste into
   delgui old.rs new.rs         compare two files
@@ -75,11 +79,12 @@ delgui — paste two versions, see the real delta diff, merge them a click at a 
   --watch       re-diff when a file given here changes on disk
   --hotkey      capture with {hotkey} from another app while delgui is running
                 Linux requires an X11 desktop. In delgui, use {paste} to paste into a fresh panel.
-  --mergetool   resolve a conflict for git: BASE LOCAL REMOTE MERGED
+  --mergetool   resolve a conflict for git using exactly four literal paths
+  --            treat all following arguments as files, even if they start with -
   --version     print the version and exit
   -h, --help    this message
 
-Needs delta {major}.{minor} or newer and git on PATH. Rendering is done by the
+Needs delta {major}.{minor} or newer and Git 2.42 or newer (with named pipe support) on PATH. Rendering is done by the
 real delta binary, so your [delta] gitconfig applies.
 
 Drop a file onto a panel to load it there. In the app, {help} or the ? button
@@ -98,53 +103,35 @@ Documentation: {docs}
     )
 }
 
-const FLAGS: [&str; 8] = [
-    "--paste",
-    "--combine",
-    "--watch",
-    "--hotkey",
-    "--mergetool",
-    "--version",
-    "--help",
-    "-h",
-];
-
 fn main() -> eframe::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        print!("{}", usage());
-        return Ok(());
-    }
-    // Before delta is looked for: a version query has to answer on a machine
-    // that cannot run the app, which is when someone is most likely to ask.
-    if args.iter().any(|a| a == "--version") {
-        println!("delgui {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
-    }
-    // Silently ignoring an unknown flag means `--wach` starts an app that does
-    // not watch and never says why.
-    if let Some(bad) = args
-        .iter()
-        .find(|a| a.starts_with('-') && !FLAGS.contains(&a.as_str()))
-    {
-        eprintln!("delgui: unknown option {bad}\n");
-        eprint!("{}", usage());
-        std::process::exit(2);
-    }
-    let flag = |name: &str| args.iter().any(|a| a == name);
-    let pasted = flag("--paste").then(clipboard_text);
+    let (inputs, watch, want_hotkey) = match cli::parse(std::env::args_os().skip(1)) {
+        Ok(Command::Help) => {
+            print!("{}", usage());
+            return Ok(());
+        }
+        Ok(Command::Version) => {
+            println!("delgui {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Ok(Command::Open { inputs, watch, hotkey }) => (inputs, watch, hotkey),
+        Err(message) => {
+            eprintln!("delgui: {message}\n");
+            eprint!("{}", usage());
+            std::process::exit(2);
+        }
+    };
+    let (files, merged, paste, combine) = match inputs {
+        Inputs::Panels { files, paste, combine } => (files, None, paste, combine),
+        Inputs::Merge { files, merged } => (files.into(), Some(merged), false, false),
+    };
+    #[cfg(target_os = "macos")]
+    menu::install();
+    let pasted = paste.then(clipboard_text);
     // Asked for and not possible, which the window says: the flag would
     // otherwise be dropped without a word, and the first file would sit in the
     // panel the paste was meant for.
     let paste_skipped = pasted == Some(None);
     let preload = pasted.flatten();
-    // Positional paths mirror `delta A B`, so the app is a drop-in for the
-    // shell invocation as well as a paste target.
-    let files: Vec<std::path::PathBuf> = args
-        .iter()
-        .filter(|a| !a.starts_with('-'))
-        .map(std::path::PathBuf::from)
-        .collect();
 
     // delta is a hard dependency by design: if it is missing we say so rather
     // than quietly rendering a worse diff ourselves. Git is one too, and for the
@@ -154,33 +141,8 @@ fn main() -> eframe::Result<()> {
     let delta = Delta::discover().unwrap_or_else(cannot_start);
     delta::require_git().unwrap_or_else(cannot_start);
 
-    let want_hotkey = flag("--hotkey");
-    let watch = flag("--watch");
-    let combine = flag("--combine");
-    // Git's four, in git's order. Refused rather than guessed at: a merge tool
-    // that took the wrong file for the ancestor would produce a plausible merge
-    // of the wrong two things.
-    let mergetool = flag("--mergetool").then(|| {
-        let [base, local, remote, merged] = files.as_slice() else {
-            eprintln!(
-                "delgui: --mergetool needs exactly four files — BASE LOCAL REMOTE MERGED, \
-                 which is what git passes.\n"
-            );
-            eprint!("{}", usage());
-            std::process::exit(2);
-        };
-        (
-            [base.clone(), local.clone(), remote.clone()],
-            merged.clone(),
-        )
-    });
     let resolved = Arc::new(AtomicBool::new(false));
-    // Only the three inputs become panels; the fourth is where the answer goes.
-    let files = match &mergetool {
-        Some((inputs, _)) => inputs.to_vec(),
-        None => files,
-    };
-    let mergetool = mergetool.map(|(_, merged)| app::MergeTool {
+    let mergetool = merged.map(|merged| app::MergeTool {
         merged,
         resolved: Arc::clone(&resolved),
     });
@@ -198,6 +160,8 @@ fn main() -> eframe::Result<()> {
             ..Default::default()
         },
         Box::new(move |cc| {
+            #[cfg(target_os = "macos")]
+            menu::connect(&cc.egui_ctx);
             let settings::Loaded { settings, original, notices } =
                 settings::Settings::load(settings_file.as_deref());
             // Fonts before the theme: the type scale names a font family that
@@ -235,7 +199,7 @@ fn main() -> eframe::Result<()> {
     // Git stages the file it handed over only on a zero exit, and only with
     // `trustExitCode`. Closing the window without writing the merge is a real
     // answer -- "not resolved" -- and has to be reported as one. `App::on_exit`
-    // asks the same function, for the macOS quit that never gets back here.
+    // uses the same decision if macOS ends the loop without returning here.
     if let Some(status) = app::mergetool_exit_status(in_mergetool.then(|| resolved.load(Ordering::Relaxed))) {
         outcome?;
         std::process::exit(status);
@@ -298,7 +262,7 @@ mod tests {
     fn usage_names_every_flag() {
         let usage = super::usage();
         let words: Vec<&str> = usage.split(|c: char| c.is_whitespace() || c == ',').collect();
-        for flag in super::FLAGS {
+        for flag in super::cli::flags() {
             assert!(words.contains(&flag), "--help does not mention {flag}:\n{usage}");
         }
     }

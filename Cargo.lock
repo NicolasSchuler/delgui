@@ -741,6 +741,7 @@ version = "0.3.0"
 dependencies = [
  "anstyle-parse",
  "libc",
+ "memchr",
  "notify",
 ]
 

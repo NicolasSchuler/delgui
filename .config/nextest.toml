@@ -44,7 +44,7 @@ priority = 50
 # Schedule the remaining half-second tests early so they overlap with the
 # shorter unit tests instead of extending the tail.
 [[profile.default.overrides]]
-filter = 'test(=a_cancelled_child_is_killed_and_releases_its_pumps_and_descriptors) or test(=loaded_large_inputs_explain_compare_without_starting_an_automatic_render) or test(=opening_settings_starts_catalog_scan_and_completion_requests_repaint)'
+filter = 'test(=process::tests::a_cancelled_child_is_killed_and_releases_its_pumps_and_descriptors) or test(=app::tests::interaction::loaded_large_inputs_explain_compare_without_starting_an_automatic_render) or test(=app::tests::preferences::opening_settings_starts_catalog_scan_and_completion_requests_repaint)'
 priority = 45
 
 [profile.ci]

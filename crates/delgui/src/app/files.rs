@@ -1,0 +1,287 @@
+//! File snapshots, overwrite checks and atomic replacement.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
+
+use super::{MAX_PANEL_BYTES, MAX_TARGET_BYTES};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct SavedFileStamp {
+    pub(super) len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+pub(super) fn saved_file_stamp(path: &Path) -> Option<SavedFileStamp> {
+    let metadata = path.metadata().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(SavedFileStamp {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(SavedFileStamp {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
+}
+
+/// Why a file did not become a panel's text, as the sentence to show.
+///
+/// Two cases because one of them is not a failure of the path: a file that is
+/// there and is not text is still a file Git can report as changed, and
+/// `Panel::bind_git_diff_input` keeps its place in the comparison.
+#[derive(Debug)]
+pub(super) enum ReadFailure {
+    /// The bytes were read and are not UTF-8.
+    NotText(String),
+    /// Anything else: no such file, a folder, no permission, too large.
+    Other(String),
+}
+
+impl From<ReadFailure> for String {
+    fn from(failure: ReadFailure) -> Self {
+        match failure {
+            ReadFailure::NotText(message) | ReadFailure::Other(message) => message,
+        }
+    }
+}
+
+/// Read at most one byte beyond the supported panel size. Checking only after
+/// `read_to_string` lets a multi-gigabyte file freeze or exhaust the GUI before
+/// the friendly size error can ever be shown.
+pub(super) fn read_panel_text(path: &Path) -> Result<String, ReadFailure> {
+    let meta = std::fs::metadata(path).map_err(|e| panel_read_error(path, &e))?;
+    if meta.file_type().is_dir() {
+        return Err(ReadFailure::Other(format!(
+            "{} is a folder. delgui compares one pair of files at a time.",
+            path.display()
+        )));
+    }
+    if !meta.file_type().is_file() {
+        return Err(ReadFailure::Other(format!(
+            "Could not read {} as text: it is not a regular file.",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_PANEL_BYTES as u64 {
+        return Err(panel_too_large(path, meta.len() as usize));
+    }
+    let mut file = File::open(path).map_err(|e| panel_read_error(path, &e))?;
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take((MAX_PANEL_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| panel_read_error(path, &e))?;
+    if bytes.len() > MAX_PANEL_BYTES {
+        return Err(panel_too_large(path, bytes.len()));
+    }
+    String::from_utf8(bytes).map_err(|e| {
+        ReadFailure::NotText(format!(
+            "Could not read {} as text: {e}. delgui compares text.",
+            path.display()
+        ))
+    })
+}
+
+/// The operating system's reason, and nothing about text: a path that does not
+/// exist used to be reported as "could not read as text … delgui compares
+/// text", which is beside the point when the cause is the path.
+fn panel_read_error(path: &Path, error: &std::io::Error) -> ReadFailure {
+    ReadFailure::Other(format!("Could not read {}: {error}.", path.display()))
+}
+
+fn panel_too_large(path: &Path, bytes: usize) -> ReadFailure {
+    ReadFailure::Other(format!(
+        "Could not read {}: it is {:.1} MB. delgui stops at {} MB so the GUI stays responsive.",
+        path.display(),
+        bytes as f64 / 1e6,
+        MAX_PANEL_BYTES / 1_000_000
+    ))
+}
+
+pub(super) fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(a), Ok(b)) = (a.canonicalize(), b.canonicalize())
+        && a == b
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Ok(a), Ok(b)) = (a.metadata(), b.metadata()) {
+            return a.dev() == b.dev() && a.ino() == b.ino();
+        }
+    }
+    false
+}
+
+static SAVE_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// Replace `path` only after all bytes have reached a sibling file. A failed
+/// write therefore leaves the previous saved result intact.
+pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_then_replace(path, bytes, &SAVE_NONCE, |from, to| std::fs::rename(from, to))
+}
+
+fn write_then_replace(
+    path: &Path,
+    bytes: &[u8],
+    nonce: &AtomicU64,
+    replace: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    if let Ok(metadata) = path.metadata() && !metadata.is_file() {
+        return Err(io::Error::other("choose a regular file as the destination"));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("result");
+    let mut last_collision = None;
+    for _ in 0..32 {
+        let nonce = nonce.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(".{name}.delgui-{}-{nonce}", std::process::id()));
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_collision = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let result = (|| {
+            if let Ok(meta) = path.metadata() {
+                file.set_permissions(meta.permissions())?;
+            }
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            replace(&temp, path)?;
+            // Best effort: not every platform lets a directory be opened, but
+            // where it does this also makes the rename durable across power loss.
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        return result;
+    }
+    Err(last_collision.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not reserve a save file",
+        )
+    }))
+}
+
+
+/// Rename replaces a directory entry, even when two names currently point to
+/// the same inode. Resolve parent aliases without following the last symlink.
+pub(super) fn same_entry(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let entry = |path: &Path| {
+        let parent = path.parent()?.as_os_str();
+        let parent = if parent.is_empty() { Path::new(".") } else { Path::new(parent) };
+        Some(parent.canonicalize().ok()?.join(path.file_name()?))
+    };
+    entry(a).zip(entry(b)).is_some_and(|(a, b)| a == b)
+}
+
+/// Git's conflict target can contain all three inputs, markers and context.
+/// Reject devices and bound the read even if the file grows after metadata.
+pub(super) fn target_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    const LIMIT: u64 = MAX_TARGET_BYTES as u64;
+    let metadata = path.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    let too_large = || io::Error::other("the file is too large to verify safely");
+    if metadata.len() > LIMIT {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+pub(super) fn matches_snapshot(path: &Path, expected: &[u8]) -> io::Result<bool> {
+    let metadata = path.metadata()?;
+    if !metadata.is_file() || metadata.len() != expected.len() as u64 {
+        return Ok(false);
+    }
+    Ok(target_bytes(path)? == expected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn a_failed_replace_cleans_up_only_its_own_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("result");
+        let collision = dir.path().join(format!(".result.delgui-{}-0", std::process::id()));
+        fs::write(&target, b"saved").unwrap();
+        fs::write(&collision, b"someone else's file").unwrap();
+        let nonce = AtomicU64::new(0);
+        let error = write_then_replace(&target, b"new", &nonce, |temp, path| {
+            assert_ne!(temp, collision);
+            assert_eq!(fs::read(temp).unwrap(), b"new");
+            assert_eq!(fs::read(path).unwrap(), b"saved");
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        }).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(nonce.load(Ordering::Relaxed), 2);
+        assert_eq!(fs::read(&target).unwrap(), b"saved");
+        assert_eq!(fs::read(&collision).unwrap(), b"someone else's file");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn exhausting_save_names_leaves_all_files_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("result");
+        fs::write(&target, b"saved").unwrap();
+        let sibling = |i| dir.path().join(format!(".result.delgui-{}-{i}", std::process::id()));
+        for i in 0..32 {
+            fs::write(sibling(i), [i]).unwrap();
+        }
+        let error = write_then_replace(&target, b"new", &AtomicU64::new(0), |_, _| {
+            panic!("no save name was available")
+        }).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(target).unwrap(), b"saved");
+        for i in 0..32 {
+            assert_eq!(fs::read(sibling(i)).unwrap(), [i]);
+        }
+    }
+}

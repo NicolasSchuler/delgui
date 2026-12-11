@@ -14,6 +14,7 @@ categories = ["development-tools", "parser-implementations"]
 [dependencies]
 anstyle-parse.workspace = true
 libc = "0.2"
+memchr = "2"
 notify = "8"
 
 [lints]

@@ -36,8 +36,8 @@ delgui is a desktop diff and merge app for macOS and Linux in which every line i
 
 ## Install
 
-You need [delta](https://github.com/dandavison/delta#installation) 0.18 or newer and git on your
-`PATH` (`brew install git-delta`). Then:
+You need [delta](https://github.com/dandavison/delta#installation) 0.18 or newer and Git
+with named pipe support (2.42 or newer) on your `PATH` (`brew install git-delta git`). Then:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/NicolasSchuler/delgui/releases/latest/download/delgui-installer.sh | sh

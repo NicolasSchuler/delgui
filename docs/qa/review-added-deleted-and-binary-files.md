@@ -11,7 +11,7 @@ git init -q
 git config --local user.name "GUI Review"
 git config --local user.email "delgui-qa@example.invalid"
 git config --local commit.gpgsign false
-git config --local difftool.delgui.cmd 'delgui "$LOCAL" "$REMOTE"'
+git config --local difftool.delgui.cmd 'delgui -- "$LOCAL" "$REMOTE"'
 
 printf 'retries = 2\n' > kept.toml
 printf 'legacy = true\n' > removed.toml

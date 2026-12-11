@@ -5,6 +5,7 @@
 //! delta upgrades changing something underneath us.
 
 use delgui_core::ansi::{self, Color};
+use delgui_core::comparison::{HunkUnavailable, Mode, compare};
 use delgui_core::delta::{
     Appearance, Cancel, Delta, DeltaError, Granularity, Input, Options, Whitespace,
 };
@@ -159,7 +160,7 @@ fn render_delta_two_file(
     opts: &Options,
 ) -> Vec<u8> {
     let mut cmd = Command::new(&d.path);
-    cmd.args(opts.to_args()).arg(left).arg(right);
+    cmd.args(opts.to_args()).arg("--").arg(left).arg(right);
     cmd.env("COLORTERM", "truecolor");
     if std::env::var_os("TERM").is_none() {
         cmd.env("TERM", "xterm-256color");
@@ -820,6 +821,86 @@ fn partial_stdout_does_not_hide_a_delta_failure() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+#[test]
+fn a_nonempty_patch_cannot_become_equal_when_delta_omits_rows_or_markers() {
+    let dir = unique_test_dir("missing-render");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("delta");
+    let d = Delta { path, version: (0, 19, 2), version_string: "delta test".into() };
+    let (left, right) = buffers();
+    for (output, expected) in [
+        ("", HunkUnavailable::NoRows),
+        ("unmarked text", HunkUnavailable::Unmapped),
+    ] {
+        write_executable(&d.path, &format!("#!/bin/sh\ncat >/dev/null\nprintf '{output}'\n"));
+        let result = compare(&d, &left, &right, &Options::default(), Mode::Merge, &Cancel::default()).unwrap();
+        assert!(!result.is_equal());
+        assert_eq!(result.hunks, Err(expected));
+        assert_eq!(result.lines.iter().map(ansi::Line::plain_text).collect::<String>(), output);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn catalogs_distinguish_failure_from_empty_and_can_be_retried() {
+    let dir = unique_test_dir("catalogs");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("delta");
+    let d = Delta { path, version: (0, 19, 2), version_string: "delta test".into() };
+    write_executable(&d.path, "#!/bin/sh\necho 'unavailable' >&2\nexit 2\n");
+    assert!(matches!(d.try_languages(), Err(DeltaError::Refused { code: Some(2), .. })));
+    assert!(matches!(d.try_syntax_themes(), Err(DeltaError::Refused { code: Some(2), .. })));
+    assert!(d.languages().is_empty() && d.syntax_themes().is_empty());
+
+    write_executable(&d.path, "#!/bin/sh\necho 'malformed'\n");
+    assert!(d.try_languages().is_err() && d.try_syntax_themes().is_err());
+    write_executable(&d.path, "#!/bin/sh\nexit 0\n");
+    assert!(d.try_languages().unwrap().is_empty());
+    assert!(d.try_syntax_themes().unwrap().is_empty());
+
+    write_executable(&d.path, "#!/bin/sh\nexec delta \"$@\"\n");
+    assert!(d.try_languages().unwrap().iter().any(|ext| ext == "rs"));
+    assert!(!d.try_syntax_themes().unwrap().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn git_configuration_can_be_retried_after_a_read_failure() {
+    const CHILD: &str = "DELGUI_TEST_CONFIG_RETRY";
+    if let Ok(case) = std::env::var(CHILD) {
+        let config = delgui_core::config::try_discover(None);
+        match case.as_str() {
+            "empty" => assert!(config.unwrap().is_empty()),
+            "broken" => assert!(matches!(config, Err(DeltaError::GitRefused { .. }))),
+            "recovered" => assert_eq!(config.unwrap().active, ["review"]),
+            _ => panic!("unexpected case"),
+        }
+        return;
+    }
+
+    let dir = unique_test_dir("config-retry");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(".gitconfig");
+    for (case, text) in [
+        ("empty", ""),
+        ("broken", "[invalid section\n"),
+        ("recovered", "[delta]\nfeatures = review\n"),
+    ] {
+        std::fs::write(&path, text).unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "git_configuration_can_be_retried_after_a_read_failure"])
+            .current_dir(&dir)
+            .env(CHILD, case)
+            .env("GIT_CONFIG_GLOBAL", &path)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("DELTA_FEATURES")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{case}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The GUI owns the Git invocation. Neither the legacy external-diff variable
 /// nor Git's environment-only config layer may replace it with a helper, even
 /// when normal gitconfig inheritance is enabled.
@@ -872,6 +953,113 @@ fn hostile_external_diff_environment_is_ignored() {
     assert!(status.success(), "isolated helper-injection check failed");
     assert!(!sentinel.exists(), "external helper left its sentinel");
     std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn path_operands_remain_files_even_when_they_look_like_options() {
+    let dir = unique_test_dir("path-operands");
+    std::fs::create_dir_all(&dir).unwrap();
+    let opts = Options {
+        working_dir: Some(dir.clone()),
+        inherit_gitconfig: false,
+        ..Options::default()
+    };
+    for (left, right) in [("--version", "--help"), ("--", "-"), ("-a", "-u3")] {
+        std::fs::write(dir.join(left), "before\n").unwrap();
+        std::fs::write(dir.join(right), "after\n").unwrap();
+        let patch = delta().diff(&Input::Path(left.into()), &Input::Path(right.into()), &opts).unwrap();
+        assert!(String::from_utf8_lossy(&patch).contains("-before\n+after\n"), "{left} and {right}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Check the actual patch, not just the presence of `--unified=0`. Git honours
+/// `GIT_DIFF_OPTS` even with an explicit context and can join changes via config.
+#[test]
+fn tight_context_keeps_changes_separate_under_inherited_git_settings() {
+    const CHILD: &str = "DELGUI_TEST_TIGHT_CONTEXT";
+    if std::env::var_os(CHILD).is_some() {
+        let left = Input::Buffer(b"a\n1\n2\n3\nb\n".to_vec());
+        let right = Input::Buffer(b"c\n1\n2\n3\nd\n".to_vec());
+        for pin_hunk_structure in [false, true] {
+            let opts = Options { context: 0, pin_hunk_structure, ..Options::default() };
+            let patch = delta().diff(&left, &right, &opts).unwrap();
+            let hunks = delgui_core::merge::parse(&patch);
+            assert_eq!(hunks.len(), 2, "{hunks:?}");
+            assert_eq!(hunks[0].old, 0..1);
+            assert_eq!(hunks[1].old, 4..5);
+        }
+        return;
+    }
+
+    let dir = unique_test_dir("tight-context");
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join(".gitconfig");
+    std::fs::write(&config, "[diff]\ninterHunkContext = 5\n").unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tight_context_keeps_changes_separate_under_inherited_git_settings"])
+        .current_dir(&dir)
+        .env(CHILD, "1")
+        .env("GIT_CONFIG_GLOBAL", config)
+        .env("GIT_DIFF_OPTS", "-u8")
+        .status()
+        .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(status.success());
+}
+
+/// Resolve the environment at discovery. Unticking the feature afterwards must
+/// override it, including when the selected list is empty.
+#[test]
+fn feature_environment_is_applied_once() {
+    const CHILD: &str = "DELGUI_TEST_FEATURE_ENVIRONMENT";
+    if std::env::var_os(CHILD).is_some() {
+        let config = delgui_core::config::discover(None);
+        if std::env::var("DELTA_FEATURES").unwrap().starts_with('+') {
+            assert_eq!(config.active, ["line-numbers", "side-by-side"]);
+        } else {
+            assert_eq!(config.active, ["side-by-side"]);
+        }
+        let (left, right) = buffers();
+        let opts = Options { line_numbers: false, ..Options::default() };
+        let patch = delta().diff(&left, &right, &opts).unwrap();
+        let draw = |features: &[&str]| delta().render_patch(
+            &patch,
+            &Options {
+                features: features.iter().map(|name| name.to_string()).collect(),
+                ..opts.clone()
+            },
+        ).unwrap();
+        let plain = delta().render_patch(
+            &patch,
+            &Options { inherit_gitconfig: false, ..opts.clone() },
+        ).unwrap();
+        assert!(draw(&[]) == plain, "unticked presets still active");
+        assert!(draw(&["side-by-side"]) != plain, "selected preset missing");
+        return;
+    }
+
+    let dir = unique_test_dir("feature-environment");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(".gitconfig"), "[delta]\nfeatures = line-numbers\n").unwrap();
+    for features in ["side-by-side", "+side-by-side"] {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "feature_environment_is_applied_once"])
+            .current_dir(&dir)
+            .env(CHILD, "1")
+            .env("HOME", &dir)
+            .env("XDG_CONFIG_HOME", &dir)
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "delta.features")
+            .env("GIT_CONFIG_VALUE_0", "hidden")
+            .env("DELTA_FEATURES", features)
+            .status()
+            .unwrap();
+        assert!(status.success(), "DELTA_FEATURES={features}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Identical inputs are delta's way of saying "no difference": empty stdout and

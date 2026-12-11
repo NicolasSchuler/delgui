@@ -72,7 +72,7 @@ impl Context {
         match self {
             Self::Tight => 0,
             Self::Normal => 3,
-            Self::Whole => 1_000_000,
+            Self::Whole => crate::app::MAX_PANEL_BYTES as u32,
         }
     }
 }

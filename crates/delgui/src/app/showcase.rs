@@ -139,7 +139,7 @@ fn shoot(theme: ThemeChoice, combine: bool, height: f32) -> Harness<'static, App
     // delta ends a wrapped line with ↵, or with ↴ when the overflow is short
     // enough to be right-aligned on the row below -- which is how a window a
     // column too narrow wraps.
-    let rows = &app.cache[&app.shown].lines;
+    let rows = &app.renders.cache[&app.shown].lines;
     assert!(
         !rows.iter().any(|row| row.plain_text().contains(['↵', '↴'])),
         "delta wrapped a line at {} columns; widen the scene",
@@ -160,11 +160,11 @@ fn settle(harness: &mut Harness<'static, App>) {
     loop {
         harness.step();
         let app = harness.state();
-        assert!(app.failed.is_none(), "delta failed: {:?}", app.error);
+        assert!(app.renders.failed.is_none(), "delta failed: {:?}", app.error);
         if settled(app) {
             break;
         }
-        assert!(Instant::now() < deadline, "the diff never settled; in flight: {}", app.in_flight.is_some());
+        assert!(Instant::now() < deadline, "the diff never settled; in flight: {}", app.renders.in_flight().is_some());
         std::thread::sleep(Duration::from_millis(10));
     }
     // A few more passes: merge mode measures its control rows the first time it
@@ -175,9 +175,9 @@ fn settle(harness: &mut Harness<'static, App>) {
 /// The current comparison has been rendered at the current width and laid out.
 fn settled(app: &App) -> bool {
     let key = app.current_key();
-    app.in_flight.is_none()
+    app.renders.in_flight().is_none()
         && app.pending_resize.is_none()
-        && app.cache.get(&app.shown).is_some_and(|cached| cached.key == key)
+        && app.renders.cache.get(&app.shown).is_some_and(|cached| cached.key == key)
         && app.prepared.as_ref().is_some_and(|prepared| prepared.render_key == key)
 }
 
@@ -206,7 +206,7 @@ fn assert_inside(rect: egui::Rect, within: egui::Rect, what: &str, where_: &str)
 /// edge, the caret on the last line was cut and a scrollbar track showed.
 fn assert_result_unclipped(harness: &Harness<'static, App>) {
     let i = harness.state().result_panel().expect("a result panel");
-    let editor = harness.ctx.read_response(result_edit_id(i)).expect("the result editor was laid out");
+    let editor = harness.ctx.read_response(harness.state().panels[i].editor_id()).expect("the result editor was laid out");
     assert!(
         editor.interact_rect.expand(0.5).contains_rect(editor.rect),
         "the result editor at {:?} is cut off by its viewport at {:?}; raise MERGE_HEIGHT",

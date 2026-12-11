@@ -6,6 +6,55 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `delgui -- FILE...` accepts literal paths starting with a dash. The Git difftool
+  setup now uses this separator. All four `--mergetool` arguments are literal paths.
+- Before quitting a merge unresolved, **Save disk copy…** can keep an earlier save
+  or an external edit in a separate file before Git restores its backup.
+- Settings can retry failed theme and Git discovery. The language menu checks
+  extensions in the background and offers a retry if delta could not list them.
+
+### Changed
+
+- Large comparisons with many differences spend less time on off-screen
+  rows when accessibility is inactive. Screen readers still reach every row.
+- Taking a difference now copies the three relevant text slices directly,
+  reducing temporary memory use on files with many short lines.
+- The 4 MB panel limit also applies to typing, pastes, clipboard captures and
+  taking differences. The capture queue holds six presses and reports overflow.
+  Git target verification is limited to 16 MB and requires a regular file.
+- Worktree seeding checks repository identity. Copying private environment files
+  now requires `--copy-env`.
+
+### Fixed
+
+- On macOS, application Quit now uses the same unsaved-work prompt as closing
+  the window, including when delgui is hidden or minimised.
+- Startup detects Git versions that compare pipe names and display false
+  differences on Linux. Use Git 2.42 or newer with named pipe support.
+- A late language lookup warning no longer moves **Detect automatically**
+  during a click.
+- RGB colours with an empty colour-space field in a colon-separated ANSI
+  escape now keep all three components.
+- Replacing a panel or restarting a result invalidates the previous document's
+  diff and typing history. Undo and Take cannot restore earlier document contents.
+- Restarting a merge retains the last verified Git save. Exporting over a different
+  entry that links to Git's file cannot retarget Save or mark the conflict resolved.
+- A filtered Git patch determines equality. Ambiguous hunk markers preserve file
+  text, and changed blank lines remain visible and selectable.
+- Navigation, Take and Save respect shortcut order. Tab skips hidden take buttons.
+  Switching candidates keeps navigation and pending scroll changes separate.
+- Return and Shift+Return move between Find matches. An incomplete ignore expression
+  stays out of the comparison until confirmed or the field loses focus.
+- Whole-file context covers the panel limit. Inherited Git context settings can no
+  longer join independent changes while building a result.
+- Feature choices keep their order and survive disabling configuration inheritance
+  across restarts. A failed discovery no longer clears saved selections.
+- Following files handles rescans and replaced parent directories, with an
+  independent reload deadline for each path. Saving identical bytes keeps
+  the current diff, Copy diff and Take available.
+
 ## [0.3.0] - 2026-12-11
 
 ### Added

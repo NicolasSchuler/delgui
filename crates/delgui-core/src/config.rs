@@ -10,6 +10,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::delta::{DeltaError, clear_config_overrides, map_run_error};
+use crate::process::{PROCESS_LIMITS, ProcessLimits, run_simple_command};
+
 /// delta options as git reported them, from option name to raw value.
 ///
 /// Names carry neither the `delta.` prefix nor a feature name (`side-by-side`,
@@ -49,7 +52,7 @@ const BUILTIN_FEATURES: &[&str] = &[
 
 /// The `[delta]` configuration git reports, split the way delta reads it.
 ///
-/// Built by [`discover`]. delta still reads the gitconfig itself whenever it
+/// Built by [`try_discover`]. delta still reads the gitconfig itself whenever it
 /// is inherited; this copy exists so the app can show where the settings came
 /// from, offer the feature presets, and work out whether a toolbar choice
 /// contradicts them.
@@ -178,22 +181,30 @@ fn parse_bool(value: &str) -> Option<bool> {
     }
 }
 
-/// Ask git what delta would see. `cwd` decides whether a repo-local `[delta]`
-/// section is included, which is why the caller has to choose it explicitly.
+/// Ask Git what delta would see, returning an empty configuration on failure.
 ///
-/// If `git` cannot be started the whole result is empty, `DELTA_FEATURES`
-/// included, rather than an error: the app then behaves as if there were no
-/// configuration to inherit.
+/// Use [`try_discover`] when saved preferences depend on this answer.
 pub fn discover(cwd: Option<&Path>) -> DeltaConfig {
+    try_discover(cwd).unwrap_or_default()
+}
+
+/// Read delta settings from Git and apply `DELTA_FEATURES` once.
+///
+/// The working directory determines whether a repository's local settings
+/// are visible. A successful lookup can return an empty configuration.
+///
+/// # Errors
+///
+/// Returns [`DeltaError`] if Git cannot read its configuration, fails to
+/// start or exceeds [`PROCESS_LIMITS`].
+pub fn try_discover(cwd: Option<&Path>) -> Result<DeltaConfig, DeltaError> {
     let mut cmd = Command::new("git");
     cmd.args(["config", "--show-origin", "--get-regexp", r"^delta\."]);
+    clear_config_overrides(&mut cmd);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    let Ok(out) = cmd.output() else {
-        return DeltaConfig::default();
-    };
-    let mut cfg = parse_git_output(&String::from_utf8_lossy(&out.stdout));
+    let mut cfg = read_config(cmd, PROCESS_LIMITS)?;
 
     // DELTA_FEATURES is read after delta.features and can add to it. A leading
     // '+' means "append to what gitconfig said"; without it, it replaces.
@@ -207,7 +218,24 @@ pub fn discover(cwd: Option<&Path>) -> DeltaConfig {
             None => {}
         }
     }
-    cfg
+    Ok(cfg)
+}
+
+fn read_config(cmd: Command, limits: ProcessLimits) -> Result<DeltaConfig, DeltaError> {
+    let out = run_simple_command(cmd, "git config", limits)
+        .map_err(|e| map_run_error(e, DeltaError::GitNotFound))?;
+    // --get-regexp exits 1 with no output when the user has no [delta] entries.
+    if out.status.code() == Some(1) && out.stdout.is_empty() && out.stderr.is_empty() {
+        return Ok(DeltaConfig::default());
+    }
+    if !out.status.success() {
+        // A malformed config can contain credentials. Do not echo its contents.
+        return Err(DeltaError::GitRefused {
+            code: out.status.code(),
+            message: "Could not read the Git configuration. Check it with `git config --list`.".into(),
+        });
+    }
+    Ok(parse_git_output(&String::from_utf8_lossy(&out.stdout)))
 }
 
 fn parse_git_output(text: &str) -> DeltaConfig {
@@ -256,7 +284,34 @@ fn parse_git_output(text: &str) -> DeltaConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{InheritedViewModes, parse_git_output};
+    use super::{DeltaError, InheritedViewModes, PROCESS_LIMITS, ProcessLimits, parse_git_output, read_config};
+    use std::process::Command;
+    use std::time::Duration;
+
+    #[test]
+    fn config_discovery_distinguishes_no_matches_from_failure_and_limits() {
+        let run = |script: &str, limits| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            read_config(command, limits)
+        };
+        assert!(run("exit 1", PROCESS_LIMITS).unwrap().is_empty());
+        for script in ["echo private >&2; exit 1", "echo 'delta.key private'; exit 3"] {
+            let error = run(script, PROCESS_LIMITS).unwrap_err();
+            assert!(matches!(error, DeltaError::GitRefused { .. }));
+            assert!(!error.to_string().contains("private"));
+        }
+        let short = ProcessLimits { timeout: Duration::from_millis(50), ..PROCESS_LIMITS };
+        assert!(matches!(
+            run("sleep 30", short),
+            Err(DeltaError::TimedOut { program: "git config", .. })
+        ));
+        let small = ProcessLimits { stdout_bytes: 8, ..PROCESS_LIMITS };
+        assert!(matches!(
+            run("echo 'delta.features review'", small),
+            Err(DeltaError::OutputTooLarge { program: "git config", .. })
+        ));
+    }
 
     fn inherited(text: &str, selected: &[&str]) -> InheritedViewModes {
         parse_git_output(text).inherited_view_modes(selected.iter().copied())

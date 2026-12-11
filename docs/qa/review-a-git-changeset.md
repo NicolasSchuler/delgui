@@ -18,7 +18,7 @@ git init -q
 git config --local user.name "GUI Review"
 git config --local user.email "delgui-qa@example.invalid"
 git config --local commit.gpgsign false
-git config --local difftool.delgui.cmd 'delgui "$LOCAL" "$REMOTE"'
+git config --local difftool.delgui.cmd 'delgui -- "$LOCAL" "$REMOTE"'
 
 printf '[client]\ntimeout_seconds = 5\n' > client.toml
 printf 'The client times out after 5 seconds.\n' > operations.md

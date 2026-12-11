@@ -12,7 +12,7 @@ Run these once. They are the same lines `delgui --help` prints:
 
 ```sh
 git config --global diff.tool delgui
-git config --global difftool.delgui.cmd 'delgui "$LOCAL" "$REMOTE"'
+git config --global difftool.delgui.cmd 'delgui -- "$LOCAL" "$REMOTE"'
 git config --global merge.tool delgui
 git config --global mergetool.delgui.cmd \
     'delgui --mergetool "$BASE" "$LOCAL" "$REMOTE" "$MERGED"'
@@ -24,6 +24,10 @@ git config --global mergetool.delgui.trustExitCode true
   the file Git wants the answer written to.
 - The last line tells Git to believe delgui's exit status, so a file is staged only when you
   actually saved a resolution.
+
+The `--` in the difftool command makes every following argument a file path, even a name like
+`--help`. Use it the same way at the terminal, for example `delgui -- before.txt --help`.
+The four arguments after `--mergetool` are always paths, so that command needs no separator.
 
 `git difftool` asks before it opens each file. To stop it asking, you can add
 `git config --global difftool.prompt false`. It is not in the block above because it applies to
@@ -98,6 +102,14 @@ To keep a copy somewhere else, for a colleague say, choose **Export copy…** fr
 If you close the window while Git's file does not hold your result, delgui asks **Git merge is not
 saved** and offers **Save to Git target and quit**, **Quit unresolved** or **Keep working**.
 
+**Quitting unresolved can restore Git’s backup over the working file**, including
+changes made outside delgui or an earlier save. In either case, choose
+**Save disk copy…** to preserve its current contents in a separate file. Use
+**Keep working** and **Export copy…** to preserve your edited result separately.
+
+On macOS, application Quit requests go through the window's close prompt.
+Save your result before logging out or shutting down.
+
 With `trustExitCode` set, delgui's exit status is the answer Git acts on:
 
 | Exit status | When | What Git does |
@@ -113,7 +125,11 @@ whether to carry on with them.
 
 - **Another program changed Git's file after you saved.** The banner says so, and <kbd>⌘S</kbd>
   refuses to overwrite it. Check the file first. To replace it anyway, use **Export copy…** and
-  choose Git's file itself.
+  choose Git's file itself. A separate hard link or symbolic link is an export.
+- **The target cannot be verified.** delgui checks regular files up to 16 MB before
+  a plain Save. If the file is larger or cannot be read, use **Export copy…** to
+  keep the result separately. Preserve the existing file yourself before quitting
+  unresolved when delgui cannot read it.
 - **An input could not be read.** The window is titled "Git merge unavailable" and nothing can be
   saved. Close it, and Git keeps the conflict, so you can retry.
 

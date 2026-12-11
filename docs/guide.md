@@ -90,7 +90,9 @@ menu (<kbd>⌘O</kbd> opens into the candidate on screen), or drop them onto a p
 dropped at once fill that panel and the ones after it, adding panels as needed; if they would not
 fit, nothing is loaded and delgui says so. If loading would replace text that exists only in
 delgui, such as a paste or your edits, delgui asks first. Folders, files that are not text and
-files over 4 MB are refused with a message ([limits](reference.md#limits)).
+files over 4 MB are refused with a message ([limits](reference.md#limits)). The same size limit
+applies to editing, pasting and taking a difference. If a change would exceed it, delgui keeps
+the previous text.
 
 **Clear panel** empties a panel and detaches it from its file. **Remove panel** in the ⋯ menu, or
 <kbd>⌘⇧W</kbd> for the candidate on screen, removes it; there are always at least two. A result
@@ -118,7 +120,8 @@ extension, a guess from the content, or `prose`. The guess leans towards `prose`
 because prose coloured as code is harder to read than prose left plain. Click the chip to type an
 extension such as `rs`, `py` or `json`; delgui warns you if delta does not know it. **Detect
 automatically** goes back to the guess. A comparison is highlighted in the candidate's language,
-or the baseline's if the candidate has none.
+or the baseline's if the candidate has none. If delta cannot list the extensions, choose
+**Retry language lookup** in the chip menu.
 
 ## Reading the diff
 
@@ -151,7 +154,12 @@ difference. It is off by default, but worth having on a long diff.
 A **difference** is one block of changes as Git reports it; Git and delta call it a *hunk*, hence
 **Hunk headers**. **Previous change** and **Next change** (<kbd>⌘⌥↑</kbd> and <kbd>⌘⌥↓</kbd>)
 scroll to each difference in turn, wrapping round at the ends, and the *n of m* counter says where
-you are. This works in every comparison.
+you are. Each pair of documents keeps its own position.
+
+If delgui cannot match the displayed rows to Git's differences, the window explains why
+navigation and Take are unavailable. This happens, for example, if the patch itself contains
+the marker `␟`. You can still read the comparison and use **Copy diff**. Links printed by delta
+remain selectable text because the comparison uses buffer snapshots with temporary pipe names.
 
 How many blocks there are depends on **Show** (see [Ignoring noise](#ignoring-noise)). With
 context around each change, nearby changes share a block and the counter adds a note such as
@@ -162,7 +170,7 @@ change on its own, choose **Changes only**.
 
 <kbd>⌘F</kbd> opens a find bar that looks for exactly what you type in the rendered diff: a
 literal, case-sensitive match, with no regular expressions. Return, **Next** or <kbd>⌘G</kbd>
-moves to the next match, and **Previous** or <kbd>⌘⇧G</kbd> to the one before; both wrap round.
+moves to the next match. Shift+Return, **Previous** or <kbd>⌘⇧G</kbd> moves back. Both wrap round.
 Find scrolls to the matching line but does not highlight the text within it. Press <kbd>⌘F</kbd>
 again to select the query and type a new one, and <kbd>Esc</kbd> to close the bar.
 
@@ -214,8 +222,8 @@ Three more filters sit below them:
   line from the same file saved with LF.
 - **Ignore lines matching**: a regular expression. A change whose lines all match it is not a
   difference; for a generated file that starts with a timestamp and a build number,
-  `^(# generated|build=)` hides both. The pattern applies when you leave the field. If Git rejects
-  it, a banner shows Git's message and the previous diff stays on screen.
+  `^(# generated|build=)` hides both. The pattern applies when you press Return or leave the field.
+  If Git rejects it, a banner shows Git's message and the previous diff stays on screen.
 
 **An ignore is never invisible.** Whatever is left out is written beside the difference counter,
 for example *ignoring whitespace, blank lines*. When nothing else differs, the identical-pair
@@ -327,8 +335,13 @@ close it gets.
 is on by default, so your gitconfig's `[delta]` options apply. Turn it off for output that does
 not depend on your gitconfig at all. Each `[delta "name"]` section, and each feature named in
 `delta.features`, gets a checkbox under *features from your gitconfig*; hover one to see what it
-sets. On first run the boxes match your `delta.features`, and after that delgui remembers your
-choice. The gitconfig files delgui read are listed underneath.
+sets. On first run the boxes reflect `delta.features` and `DELTA_FEATURES`. Later presets take
+precedence when the same option is set twice. Untick and reselect a preset to put it last.
+delgui remembers this order even if you switch inheritance off and restart. The gitconfig
+files delgui read are listed underneath.
+
+If a lookup fails, delgui keeps the saved selection. Use **Retry theme and Git discovery**
+in the **syntax** section of Settings to refresh the lists.
 
 **Themes.** **Theme**, in the **syntax** section, lists every syntax theme your delta knows, each
 labelled light or dark; the first entry, *from your gitconfig*, keeps whatever your gitconfig

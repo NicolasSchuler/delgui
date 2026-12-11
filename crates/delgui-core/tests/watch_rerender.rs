@@ -1,7 +1,7 @@
-//! End-to-end check of the watch loop: a file changes on disk, the watcher
-//! reports it, and re-rendering through delta reflects the new contents.
+//! A real filesystem notification followed by a direct path render through delta.
 //!
-//! This covers everything the GUI does on a watch event except drawing.
+//! The core reads both paths afresh for each render. The GUI has a separate
+//! debounce, buffer reload, cache invalidation and rendering path.
 
 use std::time::{Duration, Instant};
 

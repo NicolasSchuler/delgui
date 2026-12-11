@@ -178,13 +178,8 @@ pub fn bindings() -> Vec<Binding> {
             key: Key::W,
             mods: CMD,
         },
-        // Listed for every platform, live where there is no menu bar to own it
-        // -- Linux and Windows. On macOS AppKit claims the chord for the
-        // application menu's Quit item, which `crate::menu` repoints at the
-        // window so that it lands on `close_requested` and the unsaved-work
-        // guard, exactly as ⌘W does. Whichever path delivers it, quitting is
-        // guarded; as shipped it was not, and took a panel of pasted text with
-        // it without asking.
+        // On macOS AppKit claims the chord for its Quit item. `crate::menu`
+        // delivers the resulting application request to the same guard as ⌘W.
         Binding {
             mac: "⌘Q",
             other: "Ctrl+Q",
@@ -428,37 +423,30 @@ pub fn bindings() -> Vec<Binding> {
     v
 }
 
-/// Actions triggered this frame. Text fields keep ordinary typing to themselves,
-/// but every binding here carries a modifier, so they do not collide.
+/// Shortcuts in the order they were pressed this frame.
 pub fn pressed(input: &egui::InputState) -> Vec<Action> {
-    bindings()
-        .into_iter()
-        .filter(|b| {
-            // The modifier can be released again before this frame is drawn.
-            // Each key event retains the chord that was actually pressed.
-            input.events.iter().any(|event| {
-                matches!(
-                    event,
-                    egui::Event::Key {
-                        key,
-                        pressed: true,
-                        repeat,
-                        modifiers,
-                        ..
-                    } if *key == b.key && b.matches_modifiers(*modifiers)
-                        && (b.action != Action::TakeCurrentDifference || !repeat)
-                )
-            })
-        })
-        .map(|b| b.action)
-        .fold(Vec::new(), |mut actions, action| {
-            // Aliases retain the same once-per-frame behavior as repeated
-            // presses of one chord, instead of toggling the setting twice.
-            if !actions.contains(&action) {
-                actions.push(action);
-            }
-            actions
-        })
+    let bindings = bindings();
+    let mut actions = Vec::new();
+    // A take followed immediately by Save has to write the edited result.
+    // Use each event's modifiers, which may have changed by the end of the frame.
+    for event in &input.events {
+        let egui::Event::Key { key, pressed: true, repeat, modifiers, .. } = event else {
+            continue;
+        };
+        let Some(binding) = bindings.iter().find(|b| b.key == *key && b.matches_modifiers(*modifiers)) else {
+            continue;
+        };
+        let action = binding.action;
+        // Holding Take must never apply a second hunk. Other shortcuts keep
+        // their once-per-frame behavior even when two aliases arrive together.
+        if action == Action::TakeCurrentDifference && *repeat {
+            continue;
+        }
+        if !actions.contains(&action) {
+            actions.push(action);
+        }
+    }
+    actions
 }
 
 /// Claim native fresh-panel pastes before a focused text field can insert them.
@@ -710,6 +698,32 @@ mod tests {
             assert!(!ctx.input(|input| input.key_pressed(Key::Backslash)));
             let mut output = ctx.end_pass();
             output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn shortcuts_in_one_frame_keep_the_order_of_their_first_press() {
+        let next = (Key::ArrowDown, CMD_ALT);
+        let take = (Key::Enter, CMD_SHIFT);
+        let save = (Key::S, CMD);
+        for (chords, expected) in [
+            ([next, take], [Action::NextChange, Action::TakeCurrentDifference]),
+            ([take, next], [Action::TakeCurrentDifference, Action::NextChange]),
+            ([take, save], [Action::TakeCurrentDifference, Action::SaveResult]),
+            ([save, take], [Action::SaveResult, Action::TakeCurrentDifference]),
+        ] {
+            let ctx = egui::Context::default();
+            let mut input = egui::RawInput::default();
+            for (key, modifiers) in chords {
+                for pressed in [true, false] {
+                    input.events.push(egui::Event::Key {
+                        key, modifiers, pressed, physical_key: None, repeat: false,
+                    });
+                }
+            }
+            ctx.begin_pass(input);
+            assert_eq!(ctx.input(pressed), expected);
+            ctx.end_pass().textures_delta.clear();
         }
     }
 

@@ -1,0 +1,165 @@
+//! A comparison of the two inputs, from Git's patch to the rows a frontend draws.
+//!
+//! The patch answers whether the inputs differ under the requested filters.
+//! Rendering supplies positions for navigation and taking changes. Losing that
+//! mapping must never erase the difference or enable a speculative edit.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use crate::delta::{Cancel, Delta, DeltaError, Input, Options, Rendering, Whitespace};
+use crate::{Hunk, Line, ansi, markers, merge};
+
+/// The operation for which a comparison is being prepared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Display the filtered comparison and locate its hunks for navigation.
+    Read,
+    /// Compare exact snapshots and verify the ranges before offering edits.
+    Merge,
+}
+
+impl Mode {
+    /// Apply the comparison policy to a copy of the user's preferences.
+    ///
+    /// Frontends use this same operation to derive their cache key and describe
+    /// the commands. A merge must expose every difference separately. Ignoring
+    /// lines would invalidate the unchanged regions checked by [`merge::verify`].
+    pub fn options(self, preferences: &Options) -> Options {
+        let mut opts = preferences.clone();
+        opts.marked_hunks = true;
+        if self == Self::Merge {
+            opts.hunk_headers = false;
+            opts.pin_hunk_structure = true;
+            opts.context = 0;
+            opts.whitespace = Whitespace::Exact;
+            opts.ignore_blank_lines = false;
+            opts.ignore_cr_at_eol = false;
+            opts.ignore_matching = None;
+        }
+        opts
+    }
+}
+
+/// Why a changed comparison has no safe hunk actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HunkUnavailable {
+    /// The rendered rows cannot be associated unambiguously with Git's hunks.
+    Unmapped,
+    /// The ranges could not be verified against both UTF-8 buffer snapshots.
+    Unverified,
+    /// Git found differences but delta produced no displayable rows.
+    NoRows,
+}
+
+impl std::fmt::Display for HunkUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unmapped => "The differences could not be located in the rendering. Navigation and taking changes are unavailable.",
+            Self::Unverified => "The differences could not be verified against these inputs. Taking changes is unavailable.",
+            Self::NoRows => "Git found differences, but delta produced no rows to display. Check the patch or try another view.",
+        })
+    }
+}
+
+/// A successful comparison, including the original patch for copying.
+#[derive(Debug)]
+pub struct Comparison {
+    /// The filtered unified diff that was passed to delta.
+    pub patch: Box<[u8]>,
+    /// Display rows after removing unambiguous markers and outer separators.
+    pub lines: Arc<[Line]>,
+    /// Git hunks paired with half-open row ranges in [`lines`](Self::lines).
+    ///
+    /// Only [`Mode::Merge`] verifies that these ranges can be used for edits.
+    pub hunks: Result<Vec<(Hunk, Range<usize>)>, HunkUnavailable>,
+    /// Distinct diagnostics from a successful delta invocation.
+    pub warnings: Vec<String>,
+    /// Contiguous runs of changed lines, before context joins them into hunks.
+    pub changes: usize,
+}
+
+impl Comparison {
+    /// Whether Git found no difference under the active filters.
+    pub fn is_equal(&self) -> bool {
+        self.patch.is_empty()
+    }
+}
+
+/// Run one Git diff and draw that same patch with delta.
+///
+/// [`Mode::Read`] supports file paths and buffers. To offer edits in
+/// [`Mode::Merge`], supply two [`Input::Buffer`] snapshots. A missing mapping
+/// leaves the displayed rows and the original patch available to the caller.
+///
+/// # Errors
+///
+/// Returns the error from [`Delta::diff_cancellable`] or
+/// [`Delta::render_patch_reporting`], including [`DeltaError::Cancelled`] when
+/// the caller abandons this comparison.
+pub fn compare(
+    delta: &Delta,
+    left: &Input,
+    right: &Input,
+    preferences: &Options,
+    mode: Mode,
+    cancel: &Cancel,
+) -> Result<Comparison, DeltaError> {
+    let mut opts = mode.options(preferences);
+    let patch = delta.diff_cancellable(left, right, &opts, cancel)?;
+    // A user row can begin with the label when line numbers are hidden. Even
+    // counting markers can give a false match if a style suppresses a header.
+    // Ask for a clean, unmarked rendering in that case and preserve the text.
+    if memchr::memmem::find(&patch, markers::HUNK_LABEL.as_bytes()).is_some() {
+        opts.marked_hunks = false;
+    }
+    let Rendering { output, warnings } = delta.render_patch_reporting(&patch, &opts, cancel)?;
+    if cancel.is_cancelled() {
+        return Err(DeltaError::Cancelled);
+    }
+    let mut lines = ansi::parse(&output);
+    let body = ansi::body_range(&lines);
+    lines.truncate(body.end);
+    lines.drain(..body.start);
+
+    let changes = merge::change_count(&patch);
+    let hunks = merge::parse(&patch);
+    let spans = if opts.marked_hunks {
+        markers::prepare(&mut lines, hunks.len(), opts.hunk_headers)
+    } else {
+        None
+    };
+    let hunks = if patch.is_empty() {
+        Ok(Vec::new())
+    } else if lines.is_empty() {
+        Err(HunkUnavailable::NoRows)
+    } else if let Some(spans) = spans
+        && !spans.is_empty()
+        && spans.iter().all(|span| !span.is_empty())
+    {
+        if mode == Mode::Merge && !verified(left, right, &hunks) {
+            Err(HunkUnavailable::Unverified)
+        } else {
+            Ok(hunks.into_iter().zip(spans).collect())
+        }
+    } else {
+        Err(HunkUnavailable::Unmapped)
+    };
+    if cancel.is_cancelled() {
+        return Err(DeltaError::Cancelled);
+    }
+    Ok(Comparison {
+        patch: patch.into_boxed_slice(),
+        lines: lines.into(),
+        hunks,
+        warnings,
+        changes,
+    })
+}
+
+fn verified(left: &Input, right: &Input, hunks: &[Hunk]) -> bool {
+    fn text(input: &Input) -> Option<&str> {
+        std::str::from_utf8(input.as_bytes()?).ok()
+    }
+    text(left).zip(text(right)).is_some_and(|(base, candidate)| merge::verify(base, candidate, hunks))
+}

@@ -10,7 +10,7 @@ use std::sync::{
 use delgui_core::ansi::{self, Color, Line, Style};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Color32, Context, CursorIcon, Event, EventFilter, FontId, Galley, Id, Key, Modifiers, OpenUrl,
+    Color32, Context, Event, EventFilter, FontId, Galley, Id, Key, Modifiers,
     Rect, Response, Sense, Stroke, Ui, UiBuilder, Vec2, WidgetInfo, WidgetType,
 };
 use unicode_width::UnicodeWidthStr;
@@ -68,17 +68,11 @@ fn xterm256(i: u8, ansi16: &[Color32; 16]) -> Color32 {
     }
 }
 
-/// True when delta printed nothing to draw: the two inputs are the same.
+/// True when delta printed neither text nor a background fill.
+///
+/// The comparison's patch determines equality independently of the rendering.
 pub fn is_empty(lines: &[Line]) -> bool {
     ansi::body(lines).is_empty()
-}
-
-/// One OSC 8 link in a prepared diff, addressed in character offsets so it can
-/// be hit-tested against an egui [`Galley`].
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Hyperlink {
-    pub char_range: Range<usize>,
-    pub target: String,
 }
 
 /// The visual tail requested by ANSI erase-to-end-of-line (`ESC[K`).
@@ -96,14 +90,11 @@ pub struct EraseFill {
 /// Large enough to keep widget overhead low, small enough that scrolling only
 /// submits a few hundred rows to egui's painter and accessibility tree.
 ///
-/// The chunk is also the unit of the accessibility tree: one `Role::Label` node
-/// per chunk, *always* -- registration is what makes a row reachable, and a row
-/// that is merely scrolled out of view must not become unreachable -- with the
-/// per-row `Role::TextRun` children built only while the chunk is drawn. Which
-/// is why [`RENDERED_DIFF_LABEL`] names the enclosing region and never a chunk:
-/// a widget-info label on a `Role::Label` node is written as the node's *value*
-/// (`response.rs:962-968`), i.e. as a claim about what the label says, so a
-/// chunk's own text is the only honest thing to put there.
+/// While AccessKit is active, each chunk gets a `Role::Label` node even when
+/// scrolled out of view. Its per-row `Role::TextRun` children are built only
+/// while the chunk is drawn. [`RENDERED_DIFF_LABEL`] names the enclosing region.
+/// A widget-info label on a `Role::Label` node becomes the node's *value*
+/// (`response.rs:962-968`), so each chunk needs its own text there.
 ///
 /// And it is the unit of shaping: a chunk is shaped whole or not at all, so
 /// scrolling into one costs its 192 rows once (~4 ms at 160 columns) and
@@ -237,7 +228,7 @@ impl MountPlan {
     }
 
     /// Drawn means the galley is shaped and painted and the chunk is handed to
-    /// egui's selection. Registration is unconditional and happens either way.
+    /// egui's selection. AccessKit also needs the undrawn chunks registered.
     fn drawn(&self, index: usize, id: Id) -> bool {
         self.visible.contains(&index) || self.mount(index, id) == Mount::Anchored
     }
@@ -277,8 +268,7 @@ fn accessibility_key(ui: &Ui) -> Id {
     ui.unique_id().with("prepared-diff-accessibility")
 }
 
-/// The diff's single keyboard target, and the name of the region the chunks
-/// land in.
+/// The keyboard target for scrolling the diff and the parent of its chunks.
 ///
 /// Call this once per frame from *inside* the scroll viewport closure, before
 /// the layout is drawn. Three things depend on that placement:
@@ -385,6 +375,41 @@ pub fn diff_region_id() -> Id {
     Id::new("delgui-diff-keyboard")
 }
 
+/// Draw the Take button at the start of a hunk control row.
+pub fn take_button(ui: &mut Ui, button: egui::Button<'_>, live: bool) -> Response {
+    // egui registers a tab stop before it clips a button. Check its leading
+    // edge in the horizontal row first, including after a sideways scroll.
+    // Removing FOCUSABLE also surrenders existing focus before Space or Enter
+    // can trigger a button that has just scrolled away.
+    let button = if ui.clip_rect().contains(ui.next_widget_position()) {
+        button
+    } else {
+        button.sense(Sense::click() - Sense::FOCUSABLE)
+    };
+    let response = ui.add_enabled(live, button);
+    if !ui.clip_rect().contains_rect(response.rect) {
+        if response.gained_focus() {
+            response.scroll_to_me(None);
+        }
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.add_action(egui::accesskit::Action::ScrollIntoView);
+        });
+    }
+    response
+}
+
+/// Keep a selectable hunk location available while its control row is mounted.
+pub fn hunk_location(ui: &mut Ui, text: egui::RichText) -> Response {
+    // Label::ui skips selection on clipped rows. The mount plan keeps both
+    // ends of a selection and the range being copied alive even off screen.
+    let (pos, galley, response) = egui::Label::new(text).selectable(true).layout_in_ui(ui);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, ui.is_enabled(), galley.text()));
+    egui::text_selection::LabelSelectionState::label_text_selection(
+        ui, &response, pos, galley, ui.visuals().text_color(), Stroke::NONE,
+    );
+    response
+}
+
 /// One ring around the whole viewport, painted by the caller *after* the scroll
 /// area's closure so it is not buried under the erase fills the chunks draw.
 pub fn focus_ring(ui: &Ui, rect: Rect) {
@@ -467,7 +492,6 @@ impl ChunkSlot {
 /// again once it is far from view (see [`RETAIN_VIEWPORTS`]).
 struct ShapedChunk {
     galley: Arc<Galley>,
-    hyperlinks: Vec<Hyperlink>,
     erase_fills: Vec<EraseFill>,
 }
 
@@ -523,8 +547,8 @@ struct Place {
 /// characters.
 ///
 /// Cache this alongside the render/style key and draw it with
-/// [`Self::show_viewport`]. The chunks keep egui's cross-label selectable-text
-/// behavior and make OSC 8 spans clickable.
+/// [`Self::show_viewport`]. Selection crosses chunk boundaries and includes
+/// the visible text of OSC 8 spans.
 pub struct PreparedLayout {
     lines: Arc<[Line]>,
     body: Range<usize>,
@@ -561,8 +585,8 @@ impl PreparedLayout {
     /// number of differences. A plain diff has no control rows, and `control`
     /// is never called for one.
     ///
-    /// Culling decides what is *painted*, never what is *reachable*. Every chunk
-    /// gets a `Response` on every frame -- an off-screen one with
+    /// When AccessKit is active every chunk gets a `Response` on every frame.
+    /// Off-screen chunks use
     /// `Sense::hover()`, which is `Sense::empty()`, so `create_widget` skips
     /// `check_for_id_clash`, skips `interested_in_focus` and keeps the rect out
     /// of hit-testing while still consuming AccessKit action requests, which is
@@ -643,8 +667,8 @@ impl PreparedLayout {
         // Touch screens have no hover, so a drag there has to stay available
         // for scrolling. `FOCUSABLE` comes off for the same reason egui's own
         // `Label` strips it (`widgets/label.rs:166`): one chunk per 192 rows
-        // must not be one tab stop each. The diff's single tab stop is
-        // [`diff_region`].
+        // must not be one tab stop each. Only the scroll region and visible
+        // Take buttons need keyboard focus.
         let selection_sense = if ui.input(|i| i.has_touch_screen()) {
             Sense::click()
         } else {
@@ -687,6 +711,12 @@ impl PreparedLayout {
                 );
                 let id = chunk_id(ui, index);
                 let drawn = plan.drawn(index, id);
+                // Selection ends and copies can need rows outside the clip.
+                // Only AccessKit needs a response for the remaining rows.
+                let needs_galley = drawn || ui.is_rect_visible(rect);
+                if !accesskit_active && !needs_galley {
+                    continue;
+                }
                 if drawn {
                     drawn_chunks.push(index);
                 }
@@ -702,8 +732,7 @@ impl PreparedLayout {
                 // Anything painted needs its galley. In the app that is never
                 // more than `drawn`; a test that draws without a scroll area
                 // can put more of the layout inside the clip rect than that.
-                let shaped =
-                    (drawn || ui.is_rect_visible(rect)).then(|| self.shaped(ui.ctx(), index));
+                let shaped = needs_galley.then(|| self.shaped(ui.ctx(), index));
                 let was_drawn = previous_accessibility.drawn.binary_search(&index).is_ok();
                 self.draw_chunk(
                     ui,
@@ -790,13 +819,9 @@ impl PreparedLayout {
         );
     }
 
-    /// True when the body contains at most one row and no characters.
+    /// True when the body contains nothing to draw.
     pub fn is_empty(&self) -> bool {
-        let rows = self.rows();
-        rows.len() < 2
-            && rows
-                .iter()
-                .all(|line| line.spans.iter().all(|span| span.text.is_empty()))
+        is_empty(self.rows())
     }
 
     /// The rendered body as a single string, for checking chunked text against it.
@@ -997,12 +1022,12 @@ impl PreparedLayout {
         &self,
         ui: &Ui,
         index: usize,
-        mut response: Response,
+        response: Response,
         rect: Rect,
         shaped: Option<&ShapedChunk>,
         column_width: f32,
         frame: ChunkFrame,
-    ) -> Response {
+    ) {
         let galley_pos = rect.left_top();
         let visible = ui.is_rect_visible(rect);
 
@@ -1038,7 +1063,7 @@ impl PreparedLayout {
 
         // Not shaped means not drawn: there is nothing to paint or hit-test.
         let Some(shaped) = shaped else {
-            return response;
+            return;
         };
         let galley = shaped.galley.clone();
 
@@ -1072,50 +1097,11 @@ impl PreparedLayout {
                 ui,
                 &response,
                 galley_pos,
-                galley.clone(),
+                galley,
                 ui.visuals().text_color(),
                 Stroke::NONE,
             );
         }
-
-        // Must stay last. `on_label` asks for `CursorIcon::Text` whenever the
-        // response is hovered (`label_text_selection.rs:559-561`) and
-        // `Context::set_cursor_icon` is a plain last-write-wins store
-        // (`context.rs:1643-1645`) -- a child `Ui` does not buffer platform
-        // output, so there is nothing to scope and ordering is the whole fix.
-        // Mid-drag the hand still cannot win, because `on_end_pass` forces the
-        // I-beam unconditionally after all widget code (`:218-220`); that is
-        // correct.
-        if visible {
-            let hovered = ui
-                .input(|i| i.pointer.hover_pos())
-                .filter(|p| rect.contains(*p))
-                .map(|p| galley.cursor_from_pos(p - galley_pos).index.0)
-                .and_then(|index| {
-                    shaped
-                        .hyperlinks
-                        .iter()
-                        .find(|link| link.char_range.contains(&index))
-                });
-            if let Some(link) = hovered {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                if response.clicked_with_open_in_background() {
-                    ui.open_url(OpenUrl {
-                        url: link.target.clone(),
-                        new_tab: true,
-                    });
-                } else if response.clicked() {
-                    ui.open_url(OpenUrl {
-                        url: link.target.clone(),
-                        new_tab: false,
-                    });
-                }
-                if ui.style().url_in_tooltip {
-                    response = response.on_hover_text(link.target.clone());
-                }
-            }
-        }
-        response
     }
 
     #[cfg(test)]
@@ -1331,40 +1317,22 @@ fn shape_chunk(
         line_height: Some(line_height),
         ..Default::default()
     };
-    let mut hyperlinks: Vec<Hyperlink> = Vec::new();
     let mut erase_fills = Vec::new();
-    let mut char_offset = 0usize;
 
     for (row, line) in rows.iter().enumerate() {
         if row > 0 {
             job.append("\n", 0.0, plain.clone());
-            char_offset += 1;
         }
         let mut used = 0usize;
+        // Keep OSC 8 text selectable. This build has no URL opener, and even
+        // a file link can name the /dev/fd pipe used to feed Git a snapshot.
         for span in &line.spans {
-            let start = char_offset;
             used += UnicodeWidthStr::width(span.text.as_str());
-            char_offset += span.text.chars().count();
             job.append(
                 &span.text,
                 0.0,
                 format_for(&span.style, font.clone(), palette, line_height),
             );
-            if let Some(target) = &span.link
-                && start < char_offset
-            {
-                if let Some(last) = hyperlinks.last_mut()
-                    && last.target == *target
-                    && last.char_range.end == start
-                {
-                    last.char_range.end = char_offset;
-                } else {
-                    hyperlinks.push(Hyperlink {
-                        char_range: start..char_offset,
-                        target: target.clone(),
-                    });
-                }
-            }
         }
         if let Some(bg) = line.fill_to_eol
             && columns > used
@@ -1379,7 +1347,6 @@ fn shape_chunk(
 
     ShapedChunk {
         galley: ctx.fonts_mut(|fonts| fonts.layout_job(job)),
-        hyperlinks,
         erase_fills,
     }
 }
@@ -1623,7 +1590,7 @@ mod tests {
     }
 
     #[test]
-    fn prepared_layout_carries_osc8_links_as_character_ranges() {
+    fn link_metadata_cannot_change_selectable_text() {
         egui::__run_test_ui(|ui| {
             let rows = [Line {
                 spans: vec![
@@ -1636,13 +1603,7 @@ mod tests {
             }];
             let prepared = layout_with(&rows, Sections::Whole, 8);
             assert_eq!(prepared.to_text(), "αβγ!");
-            assert_eq!(
-                prepared.shaped_chunk(ui.ctx(), 0).hyperlinks,
-                &[Hyperlink {
-                    char_range: 1..3,
-                    target: "https://example.test/a".into(),
-                }]
-            );
+            assert_eq!(prepared.shaped_chunk(ui.ctx(), 0).galley.text(), "αβγ!");
         });
     }
 
@@ -1657,6 +1618,26 @@ mod tests {
 
         assert_eq!(prepared.chunk_count(), 2);
         assert_eq!(prepared.to_text(), expected);
+    }
+
+    #[test]
+    fn offscreen_chunks_register_when_accessibility_is_enabled() {
+        let ctx = Context::default();
+        let rows = numbered_rows(PREPARED_CHUNK_ROWS * 4);
+        let prepared = layout(&rows);
+        for accessible in [false, true] {
+            if accessible {
+                ctx.enable_accesskit();
+            }
+            let mut out = ctx.run_ui(small_screen(), |ui| {
+                diff_region(ui);
+                let viewport = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(800.0, 400.0));
+                show(&prepared, ui, viewport, 7.0);
+                assert!(ctx.read_response(chunk_id(ui, 0)).is_some());
+                assert_eq!(ctx.read_response(chunk_id(ui, 3)).is_some(), accessible);
+            });
+            out.textures_delta.clear();
+        }
     }
 
     #[test]
@@ -1755,6 +1736,15 @@ mod tests {
         let many = layout(&numbered_rows(PREPARED_CHUNK_ROWS * 2 + 3));
         assert_eq!(many.is_empty(), many.to_text().is_empty());
         assert!(!many.is_empty());
+    }
+
+    #[test]
+    fn a_blank_change_with_only_a_background_still_has_a_body() {
+        let rows = ansi::parse(b"\x1b[48;2;0;40;0m\x1b[0K\x1b[0m\n");
+        let prepared = layout(&rows);
+        assert_eq!(prepared.to_text(), "", "an erase fill contributes no selectable padding");
+        assert!(!is_empty(&rows));
+        assert!(!prepared.is_empty(), "keep the navigation, Find and Copy controls");
     }
 
     #[test]
@@ -1996,6 +1986,47 @@ mod tests {
     }
 
     #[test]
+    fn a_hunk_location_can_still_be_copied_after_scrolling_it_out_of_view() {
+        let ctx = Context::default();
+        let prepared = layout_with(
+            &numbered_rows(300),
+            Sections::Hunks { spans: &spaced_spans(100, 2), control_height: 32.0 },
+            80,
+        );
+        let pass = |offset, events| {
+            let mut first = Rect::NOTHING;
+            let mut output = ctx.run_ui(with_events(events), |ui| {
+                egui::ScrollArea::vertical().vertical_scroll_offset(offset).show_viewport(ui, |ui, viewport| {
+                    diff_region(ui);
+                    prepared.show_viewport(ui, viewport, 7.0, |ui, n| {
+                        let label = hunk_location(ui, format!("location {n}").into());
+                        if n == 0 {
+                            first = label.rect;
+                        }
+                    });
+                });
+            });
+            output.textures_delta.clear();
+            let copied = output.platform_output.commands.into_iter().find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text),
+                _ => None,
+            });
+            (first, copied)
+        };
+        let (first, _) = pass(0.0, vec![]);
+        let start = first.left_center() + Vec2::X;
+        let end = first.right_center() - Vec2::X;
+        pass(0.0, vec![Event::PointerMoved(start), press(start, true)]);
+        pass(0.0, vec![Event::PointerMoved(end)]);
+        pass(0.0, vec![press(end, false)]);
+        let (_, selected) = pass(0.0, vec![Event::Copy]);
+        assert_eq!(selected.as_deref(), Some("location 0"));
+        let (hidden, _) = pass(3200.0, vec![]);
+        assert!(hidden.is_positive() && hidden.bottom() < 0.0);
+        assert_eq!(pass(3200.0, vec![Event::Copy]).1, selected);
+    }
+
+    #[test]
     fn the_diff_is_one_tab_stop_however_many_chunks_it_has() {
         let ctx = Context::default();
         ctx.enable_accesskit();
@@ -2030,36 +2061,82 @@ mod tests {
     }
 
     #[test]
-    fn the_diff_is_one_tab_stop_in_merge_mode_too() {
+    fn tab_and_activation_reach_only_visible_take_buttons() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let prepared = layout_with(
+            &numbered_rows(900),
+            Sections::Hunks { spans: &spaced_spans(300, 2), control_height: 32.0 },
+            200,
+        );
+        let pass = |offset, events| {
+            let mut focused = None;
+            let mut clicked = None;
+            let mut output = ctx.run_ui(with_events(events), |ui| {
+                egui::ScrollArea::both().scroll_offset(offset).show_viewport(ui, |ui, viewport| {
+                    diff_region(ui);
+                    prepared.show_viewport(ui, viewport, 7.0, |ui, n| {
+                        ui.horizontal(|ui| {
+                            let response = take_button(ui, egui::Button::new(format!("take {n}")), true);
+                            if response.has_focus() {
+                                assert!(ui.is_rect_visible(response.rect), "focus reached hidden hunk {n}");
+                                focused = Some(n);
+                            }
+                            if response.clicked() {
+                                clicked = Some(n);
+                            }
+                        });
+                    });
+                });
+            });
+            output.textures_delta.clear();
+            (focused, clicked, output.platform_output.accesskit_update.unwrap())
+        };
+        // Each section is 32 + 2 x 16 points. The controls before 150 are
+        // mounted for overscan but clipped by the real scroll area.
+        let middle = Vec2::new(0.0, 150.0 * 64.0);
+        let (_, _, tree) = pass(middle, vec![]);
+        ctx.memory_mut(|m| m.request_focus(diff_region_id()));
+        assert_eq!(pass(middle, vec![key_press(Key::Tab)]).0, Some(150));
+        assert_eq!(pass(middle, vec![key_press(Key::Space)]).1, Some(150));
+        assert_eq!(pass(middle, vec![key_press(Key::Tab)]).0, Some(151));
+        assert_eq!(pass(middle, vec![key_press(Key::Enter)]).1, Some(151));
+
+        // Moving focus out of view must also revoke an existing tab stop
+        // before egui converts another key event into a click.
+        let (focused, clicked, _) = pass(middle + Vec2::new(0.0, 128.0), vec![key_press(Key::Space)]);
+        assert_eq!((focused, clicked), (None, None));
+        ctx.memory_mut(|m| m.request_focus(diff_region_id()));
+        let right = middle + Vec2::new(300.0, 0.0);
+        assert_eq!(pass(right, vec![key_press(Key::Tab)]).0, None);
+
+        let button = |label| tree.nodes.iter().find(|(_, node)| node.label() == Some(label)).unwrap();
+        assert!(button("take 150").1.supports_action(accesskit::Action::Click));
+        assert!(button("take 149").1.supports_action(accesskit::Action::ScrollIntoView));
+        assert!(!button("take 149").1.supports_action(accesskit::Action::Focus));
+    }
+
+    #[test]
+    fn merge_controls_and_chunks_reach_accesskit_in_document_order() {
         let ctx = Context::default();
         ctx.enable_accesskit();
         let spans = (0..4).map(|n| n * 10..n * 10 + 6 + n).collect::<Vec<_>>();
         let rows = numbered_rows(40);
-        let mut sentinel = None;
-        let pass = |input: RawInput, sentinel: &mut Option<Id>| {
-            let mut output = ctx.run_ui(input, |ui| {
-                let prepared = layout_with(
-                    &rows,
-                    Sections::Hunks {
-                        spans: &spans,
-                        control_height: 24.0,
-                    },
-                    16,
-                );
-                diff_region(ui);
-                let viewport = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(800.0, 400.0));
-                // Stands in for the hunk control row merge mode draws in place
-                // of delta's header.
-                prepared.show_viewport(ui, viewport, 7.0, |ui, _| {
-                    ui.label("take");
-                });
-                *sentinel = Some(ui.button("after").id);
+        let prepared = layout_with(
+            &rows,
+            Sections::Hunks { spans: &spans, control_height: 24.0 },
+            16,
+        );
+        let mut output = ctx.run_ui(small_screen(), |ui| {
+            diff_region(ui);
+            let viewport = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(800.0, 400.0));
+            prepared.show_viewport(ui, viewport, 7.0, |ui, _| {
+                take_button(ui, egui::Button::new("take"), true);
             });
-            output.textures_delta.clear();
-            output.platform_output.accesskit_update
-        };
+        });
+        output.textures_delta.clear();
 
-        let initial = pass(small_screen(), &mut sentinel).expect("AccessKit tree update");
+        let initial = output.platform_output.accesskit_update.expect("AccessKit tree update");
         let scroll = initial
             .nodes
             .iter()
@@ -2104,11 +2181,6 @@ mod tests {
             [true, false].repeat(spans.len()),
             "control rows are missing from the scroll view or out of order",
         );
-
-        let _ = pass(with_events(vec![key_press(Key::Tab)]), &mut sentinel);
-        assert_eq!(ctx.memory(|m| m.focused()), Some(diff_region_id()));
-        let _ = pass(with_events(vec![key_press(Key::Tab)]), &mut sentinel);
-        assert_eq!(ctx.memory(|m| m.focused()), sentinel);
     }
 
     #[test]
@@ -2272,34 +2344,30 @@ mod tests {
     }
 
     #[test]
-    fn a_hovered_link_beats_the_selection_ibeam() {
-        let ctx = Context::default();
-        let rows = [Line {
-            spans: vec![span("link text here", Some("https://example.test/a"))],
-            fill_to_eol: None,
-        }];
-        let mut at = pos2(0.0, 0.0);
-        let mut output = ctx.run_ui(small_screen(), |ui| {
-            at = ui.cursor().left_top() + Vec2::new(6.0, 6.0);
-            show(&layout(&rows), ui, ui.max_rect(), 7.0);
-        });
-        output.textures_delta.clear();
-
-        // Two passes are mandatory: `on_label` asks for the I-beam only when
-        // `response.hovered()`, which is computed at `begin_pass` from the
-        // previous pass's widget rects -- so a single-pass test passes even
-        // with the wrong ordering and pins nothing. No button is pressed: an
-        // active drag makes `on_end_pass` force the I-beam regardless
-        // (label_text_selection.rs:218-220), which is correct.
-        let mut icon = CursorIcon::Default;
-        for _ in 0..2 {
-            let mut output = ctx.run_ui(with_events(vec![Event::PointerMoved(at)]), |ui| {
-                show(&layout(&rows), ui, ui.max_rect(), 7.0);
-            });
-            icon = output.platform_output.cursor_icon;
-            output.textures_delta.clear();
+    fn osc8_targets_are_plain_text_without_an_opener_and_document_provenance() {
+        for target in ["file:///repo/dev/fd/13", "file:///repo/main.rs", "https://example.test/a"] {
+            let ctx = Context::default();
+            let data = format!("\x1b]8;;{target}\x1b\\line 13\x1b]8;;\x1b\\");
+            let rows = ansi::parse(data.as_bytes());
+            assert_eq!(rows[0].spans[0].link.as_deref(), Some(target));
+            let prepared = layout(&rows);
+            let pass = |events| {
+                let mut output = ctx.run_ui(with_events(events), |ui| {
+                    show(&prepared, ui, ui.max_rect(), 7.0);
+                });
+                output.textures_delta.clear();
+                assert!(!output.platform_output.commands.iter().any(|command| {
+                    matches!(command, egui::OutputCommand::OpenUrl(_))
+                }));
+                output.platform_output.cursor_icon
+            };
+            // egui resolves hover against the preceding pass's widgets.
+            let at = pos2(6.0, 6.0);
+            pass(vec![]);
+            assert_eq!(pass(vec![Event::PointerMoved(at)]), egui::CursorIcon::Text);
+            pass(vec![press(at, true)]);
+            pass(vec![press(at, false)]);
         }
-        assert_eq!(icon, CursorIcon::PointingHand);
     }
 
     /// One pass of the production shape: the region, then every chunk, with a

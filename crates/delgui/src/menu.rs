@@ -1,74 +1,73 @@
-//! One edit to the macOS application menu, because its Quit item destroys work.
+//! Route macOS Quit through the same close decision as the window button.
 //!
-//! winit installs a standard application menu for us -- About, Services, Hide,
-//! Show All, Quit -- and everything in it is wanted. The Quit item is not: its
-//! action is `terminate:`, which tears the process down without ever asking a
-//! window to close. `close_requested` is the only signal `App::quit_guard`
-//! can hook, so it never runs, and ⌘Q takes a panel holding pasted text that
-//! exists nowhere else with it. Measured against ⌘W on the same state, which
-//! *is* guarded and offers Discard / Keep working.
-//!
-//! Rebuilding the menu ourselves would mean re-creating four items we already
-//! have and localising their titles. Repointing one action does not:
-//! `performClose:` travels up the responder chain to the key window and asks
-//! it to close, which is exactly the path ⌘W already takes.
-//!
-//! The item keeps its ⌘Q key equivalent, so `AppKit` still claims the chord and
-//! `Action::Quit` in the keymap is the live path only where there is no such
-//! menu -- Linux and Windows. Both end in the same guarded close.
+//! The Dock and application menu can ask `AppKit` to terminate without sending
+//! a window close. Winit owns the delegate and checks its type. Create the
+//! application singleton first, leaving winit's delegate and event loop intact.
 
-/// Point the application menu's Quit item at the window rather than at the
-/// process. Safe to call on every frame; it does nothing once the swap is done,
-/// and nothing at all if the menu is not there yet.
-///
-/// Returns whether the menu is now in the wanted state, which is what lets the
-/// caller stop asking.
-#[cfg(target_os = "macos")]
-pub fn guard_quit() -> bool {
-    use objc2::rc::Retained;
-    use objc2::{MainThreadMarker, sel};
-    use objc2_app_kit::{NSApplication, NSMenuItem};
+use std::cell::{Cell, OnceCell};
 
-    // Called from the frame loop, which is the main thread -- but ask rather
-    // than assert, since every AppKit call below requires it.
-    let Some(mtm) = MainThreadMarker::new() else {
-        return false;
-    };
-    let app = NSApplication::sharedApplication(mtm);
-    // The menu is built during `applicationDidFinishLaunching`, which may not
-    // have run by the first frame. Absent is "not yet", not "never".
-    let Some(menu) = app.mainMenu() else {
-        return false;
-    };
-    let Some(submenu) = menu.itemAtIndex(0).and_then(|item| item.submenu()) else {
-        return false;
-    };
-    // Found by action rather than by title: the title is localised, and
-    // "Quit delgui" is only its English spelling.
-    let quit: Option<Retained<NSMenuItem>> = submenu
-        .itemArray()
-        .iter()
-        .find(|item| item.action() == Some(sel!(terminate:)))
-        .map(|item| item.to_owned());
-    match quit {
-        Some(item) => {
-            // SAFETY: a standard AppKit selector on a menu item we own, sent on
-            // the main thread. `performClose:` is sent to nil, so it walks the
-            // responder chain to the key window -- the same request the window's
-            // own close button makes, and the one `quit_guard` can intercept.
-            unsafe {
-                item.setTarget(None);
-                item.setAction(Some(sel!(performClose:)));
-            }
-            true
-        }
-        // No `terminate:` item left: either we already swapped it, or this
-        // winit no longer installs one. Either way there is nothing to fix.
-        None => true,
-    }
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{ClassType, MainThreadMarker, define_class, msg_send};
+use objc2_app_kit::NSApplication;
+
+thread_local! {
+    static PENDING: Cell<bool> = const { Cell::new(false) };
+    static CONTEXT: OnceCell<egui::Context> = const { OnceCell::new() };
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn guard_quit() -> bool {
-    true
+define_class!(
+    // SAFETY: An NSApplication with no extra ivars and the same main-thread
+    // requirements as its superclass.
+    #[unsafe(super(NSApplication))]
+    #[name = "DelguiApplication"]
+    struct Application;
+
+    impl Application {
+        // SAFETY: Matches -[NSApplication terminate:]. Returning keeps the
+        // event loop alive until eframe has handled the request and saved.
+        #[unsafe(method(terminate:))]
+        fn terminate(&self, _sender: Option<&AnyObject>) {
+            request_quit();
+            if self.isHidden() {
+                self.unhide(None);
+            }
+        }
+    }
+);
+
+/// Run on the main thread before any clipboard, window or menu can create `NSApp`.
+pub(super) fn install() {
+    let _main = MainThreadMarker::new().expect("delgui must start on the main thread");
+    // SAFETY: The inherited +sharedApplication takes no arguments and returns
+    // the process-wide NSApplication. Check the actual class before opening
+    // any documents so an earlier singleton cannot silently bypass the guard.
+    let app: Retained<NSApplication> = unsafe { msg_send![Application::class(), sharedApplication] };
+    assert!(app.downcast_ref::<Application>().is_some(), "NSApp already exists without the Quit guard");
+}
+
+pub(super) fn connect(ctx: &egui::Context) {
+    CONTEXT.with(|slot| {
+        slot.get_or_init(|| ctx.clone());
+    });
+}
+
+pub(super) fn request_quit() {
+    PENDING.set(true);
+    CONTEXT.with(|slot| {
+        if let Some(ctx) = slot.get() {
+            ctx.request_repaint();
+        }
+    });
+}
+
+/// Eframe checks this input after the hook, including on logic-only frames.
+/// Coalesce a simultaneous window close and consume each request once.
+pub(super) fn deliver_quit(input: &mut egui::RawInput) {
+    if input.viewport_id == egui::ViewportId::ROOT && PENDING.replace(false) {
+        let window = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        if !window.close_requested() {
+            window.events.push(egui::ViewportEvent::Close);
+        }
+    }
 }

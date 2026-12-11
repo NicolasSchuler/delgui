@@ -31,12 +31,10 @@ ron = "0.12"
 tempfile = "3"
 global-hotkey = "0.10"
 
-# Already in the tree under winit. Used for one edit to the menu winit builds:
-# repointing its Quit item away from `terminate:`, which destroys unsaved panels
-# without asking -- see `menu.rs`.
+# Already used by winit. Route application Quit to the window's close guard.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSMenu", "NSMenuItem"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder"] }
 
 # Only for the offscreen screenshots in `src/app/showcase.rs`, which
 # `scripts/showcase.sh` runs. `eframe` drives the real `App` and `wgpu` draws it

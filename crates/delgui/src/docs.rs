@@ -40,7 +40,7 @@ use crate::settings::{self, Context, MONO_PT, ResultPlacement, Settings, ThemeCh
 /// Where the generated file lives, relative to the workspace root.
 pub const PATH: &str = "docs/reference.md";
 
-/// What each command-line flag does. Keyed on `crate::FLAGS`, and
+/// What each command-line flag does. Keyed on `crate::cli::flags`, and
 /// `tests::every_flag_is_documented` fails if one is added without a row.
 fn describe_flag(flag: &str) -> Option<(&'static str, &'static str)> {
     Some(match flag {
@@ -62,8 +62,9 @@ fn describe_flag(flag: &str) -> Option<(&'static str, &'static str)> {
         ),
         "--mergetool" => (
             "BASE LOCAL REMOTE MERGED",
-            "Resolve a merge conflict for Git. Exactly four paths, bound by position; see [Use with Git](#use-with-git).",
+            "Resolve a merge conflict for Git. All four arguments are literal paths in Git’s order. See [Use with Git](#use-with-git).",
         ),
+        "--" => ("", "Read every remaining argument as a file path, including names such as `--help`."),
         "--version" => (
             "",
             "Print `delgui` and its version to stdout and exit 0, without looking for delta or Git.",
@@ -89,7 +90,7 @@ fn describe_action(action: Action) -> &'static str {
             "Re-reads any untouched file-backed panels from disk first, like the **Compare** button. This is also how to compare panels over the [automatic comparison](#limits) limit."
         }
         Action::Find => {
-            "Searches the rendered rows for literal, case-sensitive text. Pressed again while the bar is open, it selects the query so typing replaces it. The count also names the context it searched. After a miss in Changes only or Some context, when no result is being built, **Search whole file** switches the Show setting to Whole file and repeats the query. Esc closes Find."
+            "Searches the rendered rows for literal, case-sensitive text. Pressed again while the bar is open, it selects the query so typing replaces it. Return moves to the next match and Shift+Return moves back without leaving the field. The count also names the context it searched. After a miss in Changes only or Some context, when no result is being built, **Search whole file** switches the Show setting to Whole file and repeats the query. Esc closes Find."
         }
         Action::NextMatch => "Wraps at the end.",
         Action::PreviousMatch => "Wraps at the start.",
@@ -226,7 +227,10 @@ fn describe_error(error: &DeltaError) -> (&'static str, &'static str) {
             "`git` is not on `PATH`",
             "delgui says so and exits. Every comparison runs `git diff` first, so Git is required, not optional.",
         ),
-        DeltaError::GitRefused { .. } => ("`git diff` fails", "Reported in a banner."),
+        DeltaError::GitRefused { .. } => (
+            "`git` fails",
+            "Fatal at startup if Git cannot read panel buffers; reported in a banner during a render or discovery.",
+        ),
         DeltaError::TimedOut { .. } => (
             "delta or Git takes longer than its [timeout](#limits)",
             "The render is stopped and reported, suggesting Changes only or smaller inputs.",
@@ -584,7 +588,7 @@ pub fn reference() -> String {
         d,
         "| Ignore lines matching | a regular expression; {} by default | A change whose lines \
          all match, such as a timestamp or a build number, is not a difference. Applied when you \
-         leave the field. Git's `--ignore-matching-lines`. |\n",
+         press Return or leave the field. Git's `--ignore-matching-lines`. |\n",
         if ignore_matching.is_empty() {
             "empty"
         } else {
@@ -621,8 +625,8 @@ pub fn reference() -> String {
     let _ = writeln!(
         d,
         "| Feature presets | one checkbox per `[delta \"name\"]` section, plus anything named in \
-         `delta.features`; {} | Which presets apply. Unticking every box turns them all off. \
-         Listed only while gitconfig is on. |\n",
+         `delta.features`; {} | Later choices take precedence. Unticking every box turns them all off. \
+         Turning inheritance off pauses the selection, including across restarts. |\n",
         match features {
             None => "seeded from your gitconfig on first run",
             Some(_) => "an explicit selection",
@@ -742,9 +746,12 @@ pub fn reference() -> String {
     );
 
     // ---- Command line ---------------------------------------------------------
-    d.push_str("## Command line\n\n```\ndelgui [OPTIONS] [FILE]...\n```\n\n");
+    d.push_str(
+        "## Command line\n\n```\ndelgui [OPTIONS] [--] [FILE]...\n\
+         delgui --mergetool BASE LOCAL REMOTE MERGED\n```\n\n",
+    );
     d.push_str("| flag | what it does |\n| --- | --- |\n");
-    for flag in crate::FLAGS {
+    for flag in crate::cli::flags() {
         let (takes, what) = describe_flag(flag).unwrap_or(("", "undocumented"));
         let flag = if takes.is_empty() {
             format!("`{flag}`")
@@ -755,12 +762,10 @@ pub fn reference() -> String {
     }
     let _ = write!(
         d,
-        "\nFlags take no values: there is no `--flag=value` form and no `--` separator, and \
-         `--mergetool`'s four paths are ordinary file arguments. An unrecognised argument \
-         beginning with `-` is an error — usage goes to stderr and the exit status is 2 — rather \
-         than being ignored, because a silently dropped `--wach` starts an app that never \
-         watches.\n\n\
-         Remaining arguments are file paths. They fill panels from the first empty one, adding \
+        "\nOptions may appear between files until `--`. An unknown option such as `--wach`, including \
+         a `--flag=value` spelling, prints usage to stderr and exits with status 2. \
+         `--mergetool` takes exactly four paths and cannot follow other files or `--paste`.\n\n\
+         In an ordinary comparison, files fill panels from the first empty one, adding \
          panels as needed up to the limit of {}; files beyond it are not loaded and the window \
          names them. A file larger than {} is refused, and so is a folder.\n\n",
         app::MAX_PANELS,
@@ -790,7 +795,9 @@ pub fn reference() -> String {
          | 0 | MERGED holds the merge. Git stages the file. |\n\
          | 1 | It does not. Git leaves the conflict. |\n\n\
          When MERGED holds the saved result, the status says to close the window to return to \
-         Git. Editing the result or changing the saved file on disk updates that status.\n\n",
+         Git. Editing the result or changing the saved file on disk updates that status. \
+         Quitting unresolved can restore Git's backup over the working file. Use **Save disk copy…** \
+         to keep an earlier save or an external edit, and **Export copy…** to keep your result.\n\n",
     );
 
     // ---- Settings file and privacy ---------------------------------------------
@@ -873,13 +880,13 @@ pub fn reference() -> String {
         "## Requirements and errors\n\n\
          | tool | version |\n| --- | --- |\n\
          | `delta` | {major}.{minor} or newer, on `PATH` |\n\
-         | `git` | on `PATH`; **Ignore lines matching** needs 2.30 or newer |\n\n\
+         | `git` | on `PATH` with named pipe support (Git 2.42 or newer) |\n\n\
          delgui looks both up on `PATH` when it starts. There is no setting or environment variable \
          for another location and no bundled copy, and delgui never substitutes a renderer of its own. Git is needed \
          because delgui runs `git diff` itself before every render. See \
          [install.md](install.md#install-delta) to install delta, and \
          [why a copy started from Finder may not find it](install.md#start-delgui-from-a-terminal-on-macos).\n\n\
-         If either is missing, delgui prints why to stderr and exits 1. Started without a \
+         If either is missing or unsupported, delgui prints why to stderr and exits 1. Started without a \
          terminal, it shows the same message in a dialog.\n\n"
     );
     d.push_str("| condition | what happens |\n| --- | --- |\n");
@@ -929,9 +936,20 @@ pub fn reference() -> String {
     let _ = writeln!(
         d,
         "| Panel size | {} | Beyond this delta is the bottleneck: about 0.8 s at 2 MB, producing \
-         roughly seven times its input in terminal colour codes. A larger file is refused rather \
-         than left to hang. |",
+         roughly seven times its input in terminal colour codes. This limit also applies to edits, \
+         pastes, clipboard captures and taking differences. |",
         bytes(app::MAX_PANEL_BYTES)
+    );
+    let _ = writeln!(
+        d,
+        "| Git target verification | {} | Allows all three inputs and conflict markers. \
+         A plain save requires a regular file within this limit or a target still missing since launch. |",
+        bytes(app::MAX_TARGET_BYTES)
+    );
+    let _ = writeln!(
+        d,
+        "| Queued captures | {} | Presses beyond the queue limit are skipped with a notice. |",
+        app::MAX_PANELS
     );
     let _ = writeln!(
         d,
@@ -995,6 +1013,7 @@ pub fn reference() -> String {
         Context::Normal.lines(),
         Context::Whole.lines()
     );
+    d.push_str("| `--inter-hunk-context=0` | Keeps separate changes independently selectable in Changes only and while building a result. |\n");
     d.push_str("| `--ignore-space-change`, `--ignore-all-space`, `--ignore-blank-lines`, `--ignore-cr-at-eol`, `--ignore-matching-lines=PATTERN` | The Differences settings, each only when on. They reach Git's diff step and never delta. The pattern is one argument, so a leading dash stays part of it. |\n");
     d.push_str("| `--paging=never` | There is no pager. |\n");
     let _ = writeln!(
@@ -1014,7 +1033,7 @@ pub fn reference() -> String {
     );
     d.push_str("| `--hunk-header-style=line-number` | Passed while Hunk headers is off. delgui needs one row to find per difference, so delta draws the smallest header it can and delgui removes it before drawing; the result matches `--hunk-header-style=omit` exactly. With Hunk headers on, no style is passed and delta draws its own header, or your gitconfig's. |\n");
     d.push_str("| `--hunk-header-decoration-style=none` | Passed with the style above, so the header row being removed carries no box or rule. |\n");
-    let _ = writeln!(d, "| `--hunk-label={HUNK_LABEL}` | One marked row per difference, so the app can say where each one was drawn. Set on every render, not only while building a result, because Previous change, Next change and the \"n of m\" counter need it too. The marks are taken back out before drawing. With Hunk headers on, the kept header's decoration comes out as wide as the label made it. |");
+    let _ = writeln!(d, "| `--hunk-label={HUNK_LABEL}` | One marked row per difference, so the app can say where each one was drawn. If the patch contains the marker, delgui leaves the original content intact and disables hunk actions. Otherwise Previous change, Next change and the \"n of m\" counter need it too. The marks are taken back out before drawing. With Hunk headers on, the kept header's decoration comes out as wide as the label made it. |");
     let _ = writeln!(
         d,
         "| {} or {} | The window's theme: Light, Dark, or under System whichever the OS \
@@ -1028,7 +1047,7 @@ pub fn reference() -> String {
     d.push_str("| `--syntax-theme=NAME` | The Syntax theme setting, when one is chosen. |\n");
     d.push_str("| `--default-language=EXT` | The syntax chip of the candidate on screen, or else the baseline's, when either has one. delta infers syntax from the right-hand file name, and panels reach it as `/dev/fd/N` snapshots with no name to infer from, so this is always what decides the syntax. |\n");
     d.push_str("| `--word-diff-regex=.` | The Highlight setting: `--word-diff-regex=.`, `--word-diff-regex=\\w+` or `--max-line-distance=0`. The two flags are independent in delta: `--max-line-distance` decides whether a removed and added pair is refined at all, `--word-diff-regex` what a token is. Each choice states only the one that defines it, so a `max-line-distance` set in your own gitconfig keeps working. |\n");
-    d.push_str("| `--features=` | The ticked feature presets, separated by spaces. Passed even when empty, so that unticking everything genuinely disables them: without it, `delta.features` and `DELTA_FEATURES` would apply. Left out when gitconfig is off and nothing is ticked. |\n");
+    d.push_str("| `--features=` | The ticked feature presets, separated by spaces. Passed even when empty, so that unticking everything genuinely disables them: without it, `delta.features` would apply. Left out when gitconfig is off and nothing is ticked. |\n");
     d.push_str("| `--no-gitconfig` | Use my `[delta]` gitconfig, when off. delta's output also depends on the folder it runs in, which picks up a repository's own `[delta]` section; this flag is the only way to rule both out, because delta ignores `GIT_CONFIG_GLOBAL`. |\n\n");
     d.push_str("`--hunk-header-style=line-number` is stated even though it is delta's default, because a `[delta]` section can set the style to `omit`, and then there would be no row to find.\n\n");
 
@@ -1054,10 +1073,11 @@ pub fn reference() -> String {
     d.push_str("| variable | treatment |\n| --- | --- |\n");
     d.push_str("| `COLORTERM` | **Set to `truecolor`, always.** A GUI process inherits none, and without it delta silently drops from 24-bit to 256 colours — invisible until you compare with your terminal. |\n");
     d.push_str("| `TERM` | Set to `xterm-256color` only when unset. |\n");
+    d.push_str("| `GIT_DIFF_OPTS` | Removed so the selected number of context lines takes effect. |\n");
     d.push_str("| `GIT_EXTERNAL_DIFF` | Removed, always. |\n");
     d.push_str("| `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*`, `GIT_CONFIG_VALUE_*` | Removed, always, so the launching environment cannot inject config into a diff of private content. |\n");
     d.push_str("| `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM` | Set to `/dev/null`, `/dev/null` and `1` only when gitconfig inheritance is off. delta ignores `GIT_CONFIG_GLOBAL`, but the diff step honours it. |\n");
-    d.push_str("| `DELTA_FEATURES` | Read when discovering your configuration — a leading `+` appends to `delta.features`, otherwise it replaces. Removed from both when inheritance is off. |\n\n");
+    d.push_str("| `DELTA_FEATURES` | Read when discovering your configuration — a leading `+` appends to `delta.features`, otherwise it replaces. Removed from child processes after discovery so it cannot override your selection. |\n\n");
     d.push_str("delgui has no environment variable of its own: the `DELGUI_` variables in its source are read only by its tests.\n\n");
 
     d.push_str("### Timings\n\n| what | value | why |\n| --- | --- | --- |\n");
@@ -1146,7 +1166,7 @@ mod tests {
     #[test]
     fn every_flag_is_documented() {
         let doc = reference();
-        for flag in crate::FLAGS {
+        for flag in crate::cli::flags() {
             assert!(
                 describe_flag(flag).is_some(),
                 "{flag} has no description in docs.rs"

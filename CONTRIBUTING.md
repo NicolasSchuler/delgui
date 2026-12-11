@@ -25,7 +25,7 @@ option rather than an aspiration.
 
 ## Build and test
 
-You need Rust 1.95 or newer, `git`, and delta 0.18 or newer on `PATH`. On Linux, also install
+You need Rust 1.95 or newer, Git 2.42 or newer, and delta 0.18 or newer on `PATH`. On Linux, also install
 the GUI build dependencies listed in [docs/install.md](docs/install.md#build-from-source). The
 test commands use [cargo-nextest](https://nexte.st/) 0.9.98 or newer (the minimum
 `.config/nextest.toml` requires): install it with `cargo install cargo-nextest --locked`, or use
@@ -48,6 +48,24 @@ that the parser understands every escape sequence delta emits. A delta upgrade t
 output is *meant* to fail a test rather than mis-render silently. The watch tests run against real
 filesystem events, synchronized with readiness probes and `.config/nextest.toml`'s `fsevents`
 group on macOS.
+
+For a quick check during development, choose the relevant cases. The last two
+commands are opt-in measurements. Run them on an idle machine after the release
+build finishes.
+
+```sh
+cargo test --locked -p delgui-core --lib merge::
+cargo test --locked -p delgui --bin delgui render::tests::
+cargo test --locked -p delgui-core --test fidelity -- parser_understands_every_escape_delta_emits parsing_preserves_visible_text_exactly
+cargo test --release --locked -p delgui --bin delgui many_hunks_frame_cost -- --ignored --nocapture
+cargo test --release --locked -p delgui --bin delgui editor_frame_cost -- --ignored --nocapture
+```
+
+With `cargo-llvm-cov`, `llvm-tools-preview` and nextest installed, run
+`cargo llvm-cov nextest --locked --workspace --all-targets --html` for line
+coverage. Run doctests separately. The raw report includes test helpers.
+See the [coverage and performance plan](docs/coverage-and-performance-plan.md)
+for the production counts, workloads and remaining native checks.
 
 CI builds and tests on macOS and Linux against a real delta, with `-D warnings`, and also runs
 weekly, so that a delta release which changes its output shows up as a failing test rather than

@@ -17,6 +17,68 @@ struct WatchedTarget {
     event_keys: Vec<TargetKey>,
 }
 
+#[derive(Default)]
+struct DirectoryWatch {
+    users: usize,
+    /// None while a logically registered directory needs a new OS watch.
+    identity: Option<DirectoryIdentity>,
+}
+
+impl DirectoryWatch {
+    fn bind(&mut self, backend: &mut RecommendedWatcher, dir: &Path) -> notify::Result<()> {
+        if self.identity.is_none() {
+            // Sample before registration so a concurrent replacement cannot
+            // leave an old watch paired with the new directory's identity.
+            let identity = DirectoryIdentity::read(dir)
+                .map_err(|error| notify::Error::io_watch(error).add_path(dir.to_owned()))?;
+            backend.watch(dir, RecursiveMode::NonRecursive)?;
+            self.identity = Some(identity);
+        }
+        Ok(())
+    }
+
+    fn unbind(&mut self, backend: &mut RecommendedWatcher, dir: &Path, pending: &Mutex<Pending>) {
+        // inotify removes a deleted directory's watch itself. Only other
+        // failures need to reach the caller.
+        if self.identity.take().is_some()
+            && let Err(error) = backend.unwatch(dir)
+            && !matches!(error.kind, notify::ErrorKind::WatchNotFound)
+        {
+            push_error(pending, error);
+        }
+    }
+}
+
+/// A directory can be recreated under the same name between two polls.
+/// Creation time, when available, also distinguishes reused inode numbers.
+#[derive(PartialEq, Eq)]
+struct DirectoryIdentity {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    created: Option<std::time::SystemTime>,
+}
+
+impl DirectoryIdentity {
+    fn read(path: &Path) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = path.metadata()?;
+        if !metadata.is_dir() {
+            return Err(std::io::ErrorKind::NotADirectory.into());
+        }
+        Ok(Self {
+            #[cfg(unix)]
+            device: metadata.dev(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+            created: metadata.created().ok(),
+        })
+    }
+}
+
 /// Only one repaint signal needs to be outstanding. The changed targets live in
 /// [`Pending`], so filling this channel coalesces more events instead of growing
 /// an unbounded queue during a save storm.
@@ -26,8 +88,27 @@ const ERROR_CAPACITY: usize = 8;
 #[derive(Default)]
 struct Pending {
     changed: Vec<TargetKey>,
-    event_keys: Vec<TargetKey>,
+    rebind: HashSet<PathBuf>,
     errors: VecDeque<notify::Error>,
+}
+
+impl Pending {
+    fn mark_changed(&mut self, watched: &[TargetKey]) {
+        for key in watched {
+            if !self.changed.contains(key) {
+                self.changed.push(key.clone());
+            }
+        }
+    }
+
+    fn lost_directory(&mut self, path: &Path, targets: &EventTargets) {
+        for ((dir, _), watched) in targets {
+            if dir == path {
+                self.rebind.insert(dir.clone());
+                self.mark_changed(watched);
+            }
+        }
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -133,71 +214,50 @@ fn signal(tx: &SyncSender<()>, wake: &impl Fn()) {
     }
 }
 
-/// Whether an event of this kind can mean the path it names is no longer
-/// there: it was removed, or renamed away.
-fn takes_the_path_away(kind: &EventKind) -> bool {
-    matches!(kind, EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)))
-}
-
-/// Queue the watched files that the events for `paths` concern, and wake the
-/// UI if that added any.
-///
-/// `gone` says the event may have taken each path away (see
-/// [`takes_the_path_away`]). It matters for one case: a path that is a watched
-/// file's *directory*. Removing or renaming a whole directory is reported
-/// against the directory and nothing else -- measured on `FSEvents`, where
-/// `rm -r out` yields `Remove(Folder)` for `out` and no event at all for
-/// `out/actual.txt` -- so matching events to files by name alone dropped it,
-/// and a UI following that file was never woken to find it gone. Every file
-/// watched in such a directory is therefore reported as changed.
-fn queue_paths(
-    paths: impl IntoIterator<Item = PathBuf>,
-    gone: bool,
+/// Translate backend events into changes to the caller's files. A rescan
+/// means notifications were lost. It can arrive as a pathless `Other` event
+/// and may have hidden the loss of a directory watch as well as file edits.
+fn queue_event(
+    event: notify::Event,
     targets: &Mutex<EventTargets>,
     pending: &Mutex<Pending>,
     tx: &SyncSender<()>,
     wake: &impl Fn(),
 ) {
-    let targets = lock(targets);
-    let mut relevant = Vec::new();
-    for path in paths {
-        if let Some(event_key) = key_for(&path)
-            && let Some(watched) = targets.get(&event_key)
-        {
-            relevant.push((Some(event_key), watched.clone()));
-        }
-        if gone {
-            // Compared as reported: the directory cannot be canonicalised once
-            // it is gone, and the backend names it the way it was registered,
-            // which is canonically.
-            for ((dir, _), watched) in targets.iter() {
-                if *dir == path {
-                    relevant.push((None, watched.clone()));
-                }
-            }
-        }
-    }
-    drop(targets);
-    if relevant.is_empty() {
+    let rescan = event.need_rescan();
+    if !rescan && !matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+    ) {
         return;
     }
-
+    // Canonicalising an event can involve disk I/O. Keep it outside both locks.
+    let keys: Vec<_> = event.paths.iter().filter_map(|path| key_for(path)).collect();
+    let targets = lock(targets);
     let mut pending = lock(pending);
-    let before = (pending.changed.len(), pending.event_keys.len());
-    for (event_key, watched) in relevant {
-        if let Some(event_key) = event_key
-            && !pending.event_keys.contains(&event_key)
-        {
-            pending.event_keys.push(event_key);
+    let before = (pending.changed.len(), pending.rebind.len());
+    if rescan {
+        for ((dir, _), watched) in targets.iter() {
+            pending.mark_changed(watched);
+            pending.rebind.insert(dir.clone());
         }
-        for key in watched {
-            if !pending.changed.contains(&key) {
-                pending.changed.push(key);
+    } else {
+        for key in keys {
+            if let Some(watched) = targets.get(&key) {
+                pending.mark_changed(watched);
+            }
+        }
+        if matches!(event.kind, EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))) {
+            // FSEvents can report only the folder when it goes away. The OS
+            // names it as registered, even when it can no longer be canonicalised.
+            for path in event.paths {
+                pending.lost_directory(&path, &targets);
             }
         }
     }
-    let added = (pending.changed.len(), pending.event_keys.len()) != before;
+    let added = (pending.changed.len(), pending.rebind.len()) != before;
     drop(pending);
+    drop(targets);
     if added {
         signal(tx, wake);
     }
@@ -223,10 +283,8 @@ pub struct FileWatcher {
     rx: Receiver<()>,
     pending: Arc<Mutex<Pending>>,
     event_targets: Arc<Mutex<EventTargets>>,
-    /// Canonical parent directory -> how many watched paths require it.
-    dirs: HashMap<PathBuf, usize>,
-    /// Registered logically, but the backend watch could not be rebound.
-    failed_dirs: HashSet<PathBuf>,
+    /// One OS watch per canonical directory, shared by every dependent file.
+    dirs: HashMap<PathBuf, DirectoryWatch>,
     /// A changed symlink target could not register its new directory yet.
     failed_targets: HashSet<TargetKey>,
     /// (canonical parent, file name) -> the caller path and keys that report it.
@@ -239,10 +297,9 @@ impl FileWatcher {
     /// `wake` is called from the watcher thread whenever an event arrives, so
     /// an event-driven UI can schedule a repaint instead of polling.
     ///
-    /// Only events for watched files and backend errors call it, and calls are
-    /// coalesced: once it has fired it is not called again until
-    /// [`Self::poll`] has drained the signal, so a save storm wakes the UI once
-    /// per poll rather than once per event.
+    /// Only events affecting watched files, rescan requests and errors call
+    /// it. Calls are coalesced until [`Self::poll`] drains the signal, so a
+    /// save storm wakes the UI once per poll.
     ///
     /// # Errors
     ///
@@ -255,28 +312,12 @@ impl FileWatcher {
         let event_targets = Arc::new(Mutex::new(HashMap::new()));
         let callback_pending = Arc::clone(&pending);
         let callback_targets = Arc::clone(&event_targets);
-        let callback_tx = tx.clone();
         let inner =
             notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
-                Ok(event)
-                    if matches!(
-                        event.kind,
-                        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-                    ) =>
-                {
-                    queue_paths(
-                        event.paths,
-                        takes_the_path_away(&event.kind),
-                        &callback_targets,
-                        &callback_pending,
-                        &callback_tx,
-                        &wake,
-                    );
-                }
-                Ok(_) => {}
+                Ok(event) => queue_event(event, &callback_targets, &callback_pending, &tx, &wake),
                 Err(error) => {
                     push_error(&callback_pending, error);
-                    signal(&callback_tx, &wake);
+                    signal(&tx, &wake);
                 }
             })?;
         Ok(Self {
@@ -285,7 +326,6 @@ impl FileWatcher {
             pending,
             event_targets,
             dirs: HashMap::new(),
-            failed_dirs: HashSet::new(),
             failed_targets: HashSet::new(),
             targets: HashMap::new(),
         })
@@ -316,16 +356,33 @@ impl FileWatcher {
             return Ok(());
         };
         if self.failed_targets.contains(&key) {
-            self.refresh_target(&key, &[])?;
+            self.refresh_target(&key)?;
             self.failed_targets.remove(&key);
         }
         if let Some(target) = self.targets.get(&key) {
-            return self.rebind_failed_dirs(&directories_for(&target.event_keys));
+            for dir in directories_for(&target.event_keys) {
+                if let Some(watch) = self.dirs.get_mut(&dir) {
+                    watch.bind(&mut self.inner, &dir)?;
+                }
+            }
+            return Ok(());
         }
         // Register all directories before recording the target. A failed
         // later registration must not leave earlier ones active.
         let event_keys = event_keys_for(path, &key);
         self.register_dirs(&directories_for(&event_keys))?;
+        // A symlinked parent can retarget to another canonical directory while
+        // keeping the caller's path spelling. Release the superseded entry
+        // after acquiring the new watches so shared directories do not flap.
+        let superseded: Vec<TargetKey> = self
+            .targets
+            .iter()
+            .filter(|(_, target)| target.path == path)
+            .map(|(old_key, _)| old_key.clone())
+            .collect();
+        for old_key in superseded {
+            self.remove_target(&old_key);
+        }
         let mut event_targets = lock(&self.event_targets);
         for event_key in &event_keys {
             event_targets
@@ -345,86 +402,39 @@ impl FileWatcher {
     }
 
     fn register_dirs(&mut self, dirs: &[PathBuf]) -> notify::Result<()> {
-        self.rebind_failed_dirs(dirs)?;
-        let mut registered: Vec<PathBuf> = Vec::new();
-        for dir in dirs {
-            if !self.dirs.contains_key(dir) {
-                if let Err(error) = self.inner.watch(dir, RecursiveMode::NonRecursive) {
-                    for registered_dir in registered {
-                        if let Err(rollback_error) = self.inner.unwatch(&registered_dir) {
-                            push_error(&self.pending, rollback_error);
-                        }
-                    }
-                    return Err(error);
+        for (index, dir) in dirs.iter().enumerate() {
+            let watch = self.dirs.entry(dir.clone()).or_default();
+            if let Err(error) = watch.bind(&mut self.inner, dir) {
+                if watch.users == 0 {
+                    self.dirs.remove(dir);
                 }
-                registered.push(dir.clone());
+                self.release_dirs(&dirs[..index]);
+                return Err(error);
             }
-        }
-        for dir in dirs {
-            *self.dirs.entry(dir.clone()).or_insert(0) += 1;
-        }
-        Ok(())
-    }
-
-    fn rebind_failed_dirs(&mut self, dirs: &[PathBuf]) -> notify::Result<()> {
-        for dir in dirs {
-            if self.failed_dirs.contains(dir) {
-                self.inner.watch(dir, RecursiveMode::NonRecursive)?;
-                self.failed_dirs.remove(dir);
-            }
+            watch.users += 1;
         }
         Ok(())
     }
 
     fn release_dirs(&mut self, dirs: &[PathBuf]) {
         for dir in dirs {
-            if let Some(count) = self.dirs.get_mut(dir) {
-                *count -= 1;
-                if *count == 0 {
+            if let Some(watch) = self.dirs.get_mut(dir) {
+                watch.users -= 1;
+                if watch.users == 0 {
+                    watch.unbind(&mut self.inner, dir, &self.pending);
                     self.dirs.remove(dir);
-                    self.failed_dirs.remove(dir);
-                    // inotify removes a deleted directory's watch before we
-                    // release it. The desired state is already reached then;
-                    // other failures still need to reach the caller.
-                    if let Err(error) = self.inner.unwatch(dir)
-                        && !matches!(error.kind, notify::ErrorKind::WatchNotFound)
-                    {
-                        push_error(&self.pending, error);
-                    }
                 }
             }
         }
     }
 
-    fn refresh_target(
-        &mut self,
-        key: &TargetKey,
-        received_events: &[TargetKey],
-    ) -> notify::Result<()> {
+    fn refresh_target(&mut self, key: &TargetKey) -> notify::Result<()> {
         let Some(target) = self.targets.get(key) else {
             return Ok(());
         };
         let old_event_keys = target.event_keys.clone();
         let event_keys = event_keys_for(&target.path, key);
         if event_keys == old_event_keys {
-            for dir in directories_for(&event_keys) {
-                // A directory can be replaced between UI polls. Its keys then
-                // look unchanged, but the OS watch still belongs to the old
-                // inode. Only a matching directory-entry event needs a rebind.
-                if let Some(entry_key) = key_for(&dir)
-                    && event_keys.contains(&entry_key)
-                    && received_events.contains(&entry_key)
-                    && dir.is_dir()
-                {
-                    let _ = self.inner.unwatch(&dir);
-                    if let Err(error) = self.inner.watch(&dir, RecursiveMode::NonRecursive) {
-                        self.failed_dirs.insert(dir);
-                        push_error(&self.pending, error);
-                    } else {
-                        self.failed_dirs.remove(&dir);
-                    }
-                }
-            }
             return Ok(());
         }
         let old_dirs = directories_for(&old_event_keys);
@@ -470,24 +480,30 @@ impl FileWatcher {
     /// Stop reporting changes to `path`, releasing any directory no other
     /// watched path still needs.
     ///
-    /// `path` is matched by canonical parent directory and file name, the way
-    /// it was registered, so any spelling that reaches the same directory entry
-    /// works, and a path that is not watched is ignored. A failure to remove an
+    /// The original spelling still works if a relative or symlinked parent
+    /// has disappeared. Any spelling that reaches the same directory entry
+    /// also works, and a path that is not watched is ignored. A failure to remove an
     /// OS watch is queued for [`Self::poll_errors`] rather than returned --
     /// except when the OS had already dropped it because the directory was
     /// deleted, which is the state being asked for anyway.
     pub fn unwatch(&mut self, path: &Path) {
-        let Some(key) = key_for(path) else {
+        let original = self.targets.iter()
+            .find_map(|(key, target)| (target.path == path).then(|| key.clone()));
+        let Some(key) = original.or_else(|| key_for(path)) else {
             return;
         };
-        let Some(target) = self.targets.remove(&key) else {
+        self.remove_target(&key);
+    }
+
+    fn remove_target(&mut self, key: &TargetKey) {
+        let Some(target) = self.targets.remove(key) else {
             return;
         };
-        self.failed_targets.remove(&key);
+        self.failed_targets.remove(key);
         let mut event_targets = lock(&self.event_targets);
         for event_key in &target.event_keys {
             if let Some(watched) = event_targets.get_mut(event_key) {
-                watched.retain(|watched_key| watched_key != &key);
+                watched.retain(|watched_key| watched_key != key);
                 if watched.is_empty() {
                     event_targets.remove(event_key);
                 }
@@ -497,25 +513,53 @@ impl FileWatcher {
         self.release_dirs(&directories_for(&target.event_keys));
     }
 
+    /// Queue a change for each watched path whose directory disappeared or was replaced.
+    ///
+    /// Call periodically before [`Self::poll`]. Moving a directory above a
+    /// watched folder can leave its old watch silent without delivering any
+    /// event. This checks only directory metadata, without reading files or
+    /// calling the wake callback.
+    pub fn check_directories(&mut self) {
+        for (dir, watch) in &self.dirs {
+            if DirectoryIdentity::read(dir).ok() != watch.identity {
+                let targets = lock(&self.event_targets);
+                lock(&self.pending).lost_directory(dir, &targets);
+            }
+        }
+    }
+
     /// Drain pending events, returning the watched paths that changed.
     ///
     /// Directory-level watching means we hear about siblings too, so events are
     /// filtered back down to the files actually asked for on the callback thread.
+    /// A backend rescan request reports all watched paths. Lost directory watches
+    /// are rebound here, with failures available through [`Self::poll_errors`].
     pub fn poll(&mut self) -> Vec<PathBuf> {
         while self.rx.try_recv().is_ok() {}
-        let (changed, received_events) = {
+        let (changed, rebind) = {
             let mut pending = lock(&self.pending);
             (
                 std::mem::take(&mut pending.changed),
-                std::mem::take(&mut pending.event_keys),
+                std::mem::take(&mut pending.rebind),
             )
         };
         for key in &changed {
-            if let Err(error) = self.refresh_target(key, &received_events) {
+            if let Err(error) = self.refresh_target(key) {
                 self.failed_targets.insert(key.clone());
                 push_error(&self.pending, error);
             } else {
                 self.failed_targets.remove(key);
+            }
+        }
+        // Refresh symlinks first. A dangling link may have stopped needing
+        // the missing directory. Rebind remaining shared watches only once.
+        for dir in rebind {
+            let Some(watch) = self.dirs.get_mut(&dir) else {
+                continue;
+            };
+            watch.unbind(&mut self.inner, &dir, &self.pending);
+            if let Err(error) = watch.bind(&mut self.inner, &dir) {
+                push_error(&self.pending, error);
             }
         }
         changed
@@ -546,9 +590,9 @@ impl FileWatcher {
             .filter(|key| !self.failed_targets.contains(key))
             .and_then(|key| self.targets.get(&key))
             .is_some_and(|target| {
-                directories_for(&target.event_keys)
-                    .iter()
-                    .all(|dir| !self.failed_dirs.contains(dir))
+                target.event_keys.iter().all(|(dir, _)| {
+                    self.dirs.get(dir).is_some_and(|watch| watch.identity.is_some())
+                })
             })
     }
 
@@ -569,8 +613,10 @@ impl FileWatcher {
 #[cfg(test)]
 mod tests {
     use super::{
-        ERROR_CAPACITY, FileWatcher, Pending, event_keys_for, key_for, push_error, queue_paths,
+        ERROR_CAPACITY, FileWatcher, Pending, event_keys_for, key_for, push_error, queue_event,
     };
+    use notify::event::{DataChange, Flag, MetadataKind, ModifyKind, RemoveKind};
+    use notify::{Event, EventKind};
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -831,8 +877,8 @@ mod tests {
 
         let mut w = FileWatcher::new(|| {}).unwrap();
         w.watch(&link).unwrap();
-        assert_eq!(w.dirs.get(&link_dir.canonicalize().unwrap()), Some(&1));
-        assert_eq!(w.dirs.get(&target_dir.canonicalize().unwrap()), Some(&1));
+        assert_eq!(w.dirs[&link_dir.canonicalize().unwrap()].users, 1);
+        assert_eq!(w.dirs[&target_dir.canonicalize().unwrap()].users, 1);
         settle(&mut w);
 
         std::fs::write(&target, "two").unwrap();
@@ -847,9 +893,9 @@ mod tests {
         assert!(wait_for(&mut w, &link, 5), "missed target recreation");
 
         w.watch(&target).unwrap();
-        assert_eq!(w.dirs.get(&target_dir.canonicalize().unwrap()), Some(&2));
+        assert_eq!(w.dirs[&target_dir.canonicalize().unwrap()].users, 2);
         w.unwatch(&link);
-        assert_eq!(w.dirs.get(&target_dir.canonicalize().unwrap()), Some(&1));
+        assert_eq!(w.dirs[&target_dir.canonicalize().unwrap()].users, 1);
         assert!(!w.is_watching(&link));
         w.unwatch(&target);
         assert!(w.dirs.is_empty());
@@ -936,7 +982,7 @@ mod tests {
 
         let mut watcher = FileWatcher::new(|| {}).unwrap();
         watcher.watch(&link).unwrap();
-        assert_eq!(watcher.dirs.get(&root.canonicalize().unwrap()), Some(&1));
+        assert_eq!(watcher.dirs[&root.canonicalize().unwrap()].users, 1);
         settle(&mut watcher);
         std::fs::create_dir(&target_dir).unwrap();
         std::fs::write(&target, "one").unwrap();
@@ -984,7 +1030,7 @@ mod tests {
         std::fs::rename(&new_link, &link).unwrap();
         assert!(wait_for(&mut w, &link, 5), "missed a link replacement");
         assert!(!w.dirs.contains_key(&old_dir.canonicalize().unwrap()));
-        assert_eq!(w.dirs.get(&new_dir.canonicalize().unwrap()), Some(&1));
+        assert_eq!(w.dirs[&new_dir.canonicalize().unwrap()].users, 1);
         settle(&mut w);
 
         std::fs::write(&new_target, "newer").unwrap();
@@ -1029,7 +1075,7 @@ mod tests {
             "missed intermediate link replacement"
         );
         assert!(!watcher.dirs.contains_key(&old_dir.canonicalize().unwrap()));
-        assert_eq!(watcher.dirs.get(&new_dir.canonicalize().unwrap()), Some(&1));
+        assert_eq!(watcher.dirs[&new_dir.canonicalize().unwrap()].users, 1);
         settle(&mut watcher);
 
         std::fs::write(&new_target, "newer").unwrap();
@@ -1060,7 +1106,7 @@ mod tests {
         watcher.watch(&link).unwrap();
         let target_dir = target_dir.canonicalize().unwrap();
         watcher.inner.unwatch(&target_dir).unwrap();
-        watcher.failed_dirs.insert(target_dir.clone());
+        watcher.dirs.get_mut(&target_dir).unwrap().identity = None;
         assert!(!watcher.is_watching(&link));
 
         let moved_dir = root.join("temporarily-moved");
@@ -1113,7 +1159,7 @@ mod tests {
         watcher.watch(&link).unwrap();
         assert!(watcher.is_watching(&link));
         assert!(!watcher.dirs.contains_key(&old_dir.canonicalize().unwrap()));
-        assert_eq!(watcher.dirs.get(&new_dir.canonicalize().unwrap()), Some(&1));
+        assert_eq!(watcher.dirs[&new_dir.canonicalize().unwrap()].users, 1);
         watcher.unwatch(&link);
         assert!(watcher.dirs.is_empty());
         std::fs::remove_dir_all(&root).ok();
@@ -1153,6 +1199,172 @@ mod tests {
     }
 
     #[test]
+    fn a_pathless_rescan_wakes_once_and_reports_all_targets() {
+        let [first, second, alias] = ["first", "second", "alias"]
+            .map(|name| key_for(std::path::Path::new(name)).unwrap());
+        let targets = Mutex::new(HashMap::from([
+            (first.clone(), vec![first.clone()]),
+            (second.clone(), vec![second.clone()]),
+            (alias, vec![first.clone()]),
+        ]));
+        let pending = Mutex::new(Pending::default());
+        let (tx, _rx) = sync_channel(1);
+        let wakes = AtomicUsize::new(0);
+        let wake = || {
+            wakes.fetch_add(1, Ordering::Relaxed);
+        };
+        let event = Event::new(EventKind::Other);
+        queue_event(event.clone(), &targets, &pending, &tx, &wake);
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+
+        for _ in 0..2 {
+            let rescan = event.clone().set_flag(Flag::Rescan);
+            queue_event(rescan, &targets, &pending, &tx, &wake);
+        }
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        let mut changed = pending.lock().unwrap().changed.clone();
+        changed.sort();
+        assert_eq!(changed, [first, second]);
+    }
+
+    #[test]
+    fn replacing_an_ordinary_parent_rebinds_its_watch_before_the_next_save() {
+        use notify::Watcher;
+
+        let _serial = LIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("dpw-plain-rebind-{}", std::process::id()));
+        let dir = root.join("out");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "one").unwrap();
+        let mut w = FileWatcher::new(|| {}).unwrap();
+        w.watch(&file).unwrap();
+        settle(&mut w);
+
+        // Simulate a backend that dropped the old inode's watch and delivered
+        // just the folder's removal. No timing assumption about the OS batch.
+        let registered = dir.canonicalize().unwrap();
+        w.inner.unwatch(&registered).unwrap();
+        std::fs::rename(&dir, root.join("old")).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&file, "two").unwrap();
+        let event = Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(registered);
+        let (tx, _rx) = sync_channel(1);
+        queue_event(event, &w.event_targets, &w.pending, &tx, &|| {});
+        assert_eq!(w.poll(), std::slice::from_ref(&file));
+        assert!(w.is_watching(&file));
+        assert!(w.poll_errors().is_empty());
+
+        settle(&mut w);
+        std::fs::write(&file, "three").unwrap();
+        assert!(wait_for(&mut w, &file, 5), "missed a save in the new directory");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_silent_ancestor_swap_invalidates_only_paths_under_the_changed_directory() {
+        use notify::Watcher;
+
+        let _serial = LIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("dpw-ancestor-{}", std::process::id()));
+        let build = root.join("build");
+        let dir = build.join("out");
+        let other = root.join("other");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let first = dir.join("a.txt");
+        let second = dir.join("b.txt");
+        let mut w = FileWatcher::new(|| {}).unwrap();
+        w.watch(&first).unwrap();
+        w.watch(&second).unwrap();
+        w.watch(&other.join("untouched.txt")).unwrap();
+        settle(&mut w);
+        w.check_directories();
+        assert!(w.poll().is_empty());
+
+        // Even when the backend emits nothing, the periodic check must
+        // invalidate both users of this directory and restore its OS watch.
+        let registered = dir.canonicalize().unwrap();
+        w.inner.unwatch(&registered).unwrap();
+        std::fs::rename(&build, root.join("old")).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        w.check_directories();
+        let mut changed = w.poll();
+        changed.sort();
+        assert_eq!(changed, [first.clone(), second.clone()]);
+        assert_eq!(w.dirs[&registered].users, 2);
+        w.check_directories();
+        assert!(w.poll().is_empty(), "reported the same replacement twice");
+
+        w.unwatch(&first);
+        settle(&mut w);
+        std::fs::write(&second, "later").unwrap();
+        assert!(wait_for(&mut w, &second, 5), "the second file lost its watch");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_lost_watch_on_a_missing_symlinked_parent_can_be_released() {
+        use notify::Watcher;
+        use std::os::unix::fs::symlink;
+
+        let _serial = LIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("dpw-aliased-{}", std::process::id()));
+        let dir = root.join("out");
+        let alias = root.join("current");
+        std::fs::create_dir_all(&dir).unwrap();
+        symlink(&dir, &alias).unwrap();
+        let file = alias.join("file");
+        let mut w = FileWatcher::new(|| {}).unwrap();
+        w.watch(&file).unwrap();
+        w.inner.unwatch(&dir.canonicalize().unwrap()).unwrap();
+        std::fs::rename(&dir, root.join("old")).unwrap();
+
+        w.check_directories();
+        assert_eq!(w.poll(), std::slice::from_ref(&file));
+        assert!(!w.is_watching(&file));
+        assert!(matches!(w.poll_errors()[0].kind, notify::ErrorKind::PathNotFound));
+        w.unwatch(&file);
+        assert!(w.watched().is_empty() && w.dirs.is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn retargeting_a_symlinked_parent_replaces_the_old_watch_entry() {
+        use std::os::unix::fs::symlink;
+
+        let _serial = LIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("dpw-retarget-parent-{}", std::process::id()));
+        let first_dir = root.join("one");
+        let second_dir = root.join("two");
+        let alias = root.join("current");
+        let replacement = root.join("next");
+        std::fs::create_dir_all(&first_dir).unwrap();
+        std::fs::create_dir_all(&second_dir).unwrap();
+        symlink(&first_dir, &alias).unwrap();
+        let file = alias.join("file");
+
+        let mut w = FileWatcher::new(|| {}).unwrap();
+        w.watch(&file).unwrap();
+        assert!(w.is_watching(&file));
+
+        symlink(&second_dir, &replacement).unwrap();
+        std::fs::rename(&replacement, &alias).unwrap();
+        assert!(!w.is_watching(&file));
+        w.watch(&file).unwrap();
+        assert!(w.is_watching(&file));
+        assert_eq!(w.watched(), vec![file.clone()]);
+        assert!(!w.dirs.contains_key(&first_dir.canonicalize().unwrap()));
+        assert_eq!(w.dirs[&second_dir.canonicalize().unwrap()].users, 1);
+
+        w.unwatch(&file);
+        assert!(w.watched().is_empty() && w.dirs.is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
     fn callback_filters_siblings_and_coalesces_targets_behind_one_signal() {
         let dir = std::env::temp_dir().join(format!("dpw-queue-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1174,16 +1386,11 @@ mod tests {
             wakes.fetch_add(1, Ordering::Relaxed);
         };
 
-        queue_paths(
-            [sibling, first.clone(), first],
-            false,
-            &targets,
-            &pending,
-            &tx,
-            &wake,
-        );
+        let write = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)));
+        let batch = write.clone().add_path(sibling).add_path(first.clone()).add_path(first);
+        queue_event(batch, &targets, &pending, &tx, &wake);
         // A second target is retained even though the single wake slot is full.
-        queue_paths([second], false, &targets, &pending, &tx, &wake);
+        queue_event(write.add_path(second), &targets, &pending, &tx, &wake);
 
         assert_eq!(pending.lock().unwrap().changed, vec![first_key, second_key]);
         assert_eq!(wakes.load(Ordering::Relaxed), 1);
@@ -1220,11 +1427,14 @@ mod tests {
         };
         let watched_dir = keys[0].0.clone();
 
-        queue_paths([watched_dir.clone()], false, &targets, &pending, &tx, &wake);
+        let metadata = EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any));
+        let permissions = Event::new(metadata).add_path(watched_dir.clone());
+        queue_event(permissions, &targets, &pending, &tx, &wake);
         assert!(pending.lock().unwrap().changed.is_empty());
         assert_eq!(wakes.load(Ordering::Relaxed), 0);
 
-        queue_paths([watched_dir], true, &targets, &pending, &tx, &wake);
+        let removal = Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(watched_dir);
+        queue_event(removal, &targets, &pending, &tx, &wake);
         let mut changed = pending.lock().unwrap().changed.clone();
         changed.sort();
         let mut expected = keys[..2].to_vec();

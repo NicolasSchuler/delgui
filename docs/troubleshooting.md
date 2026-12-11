@@ -50,14 +50,19 @@ so it needs Git too.
 Git finds the differences that delta draws, so delgui needs it even for pasted text. Install it
 (on macOS, `xcode-select --install` or `brew install git`); the launcher caveat above applies too.
 
-## delta exited with status …, or git diff exited with status …
+## Git could not compare panel buffers
+
+Older Git versions on Linux can compare the names of two pipes instead of the text
+inside them. delgui checks the patch for two known inputs before opening a window. Install
+Git 2.42 or newer, then check `git --version` in the same shell you use to start delgui.
+
+## delta exited with status …, or git exited with status …
 
 These appear in a banner, followed by the program's own complaint, and the previous diff stays on
 screen. delta usually objects to a value in your `[delta]` gitconfig: `minus-style = notacolour`
 gives "Invalid color or style attribute: notacolour". Turning off **Use my [delta] gitconfig**
 (Settings › delta) confirms it. Git usually objects to an invalid regular expression in Settings ›
-Differences › **Ignore lines matching**, and a Git older than 2.30 refuses that setting whatever its
-value. Fix the value, then press **Compare** (<kbd>⌘Enter</kbd>).
+Differences › **Ignore lines matching**. Fix the value, then press **Compare** (<kbd>⌘Enter</kbd>).
 
 ## delta did not finish within … seconds
 

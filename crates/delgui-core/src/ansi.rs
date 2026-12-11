@@ -179,6 +179,26 @@ struct Sink {
     unknown: Vec<String>,
 }
 
+/// A colon form is one group. Only the semicolon form takes parameters from
+/// subsequent groups. anstyle-parse yields zero for the empty colour space.
+fn extended_colour<'a>(sub: &[u16], groups: &mut impl Iterator<Item = &'a [u16]>) -> Option<Color> {
+    let mut next = || match groups.next()? {
+        [value] => Some(*value),
+        _ => None,
+    };
+    let (r, g, b) = match *sub {
+        [2, r, g, b] | [2, 0, r, g, b] => (r, g, b),
+        [5, index] => return Some(Color::Indexed(index.try_into().ok()?)),
+        [] => match next()? {
+            2 => (next()?, next()?, next()?),
+            5 => return Some(Color::Indexed(next()?.try_into().ok()?)),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(Color::Rgb(r.try_into().ok()?, g.try_into().ok()?, b.try_into().ok()?))
+}
+
 impl Sink {
     fn flush_span(&mut self) {
         if self.pending.is_empty() {
@@ -205,16 +225,20 @@ impl Sink {
     }
 
     fn sgr(&mut self, params: &Params) {
-        // Flatten `38;2;r;g;b` (semicolon form, which is what delta emits) and
-        // `38:2::r:g:b` (colon subparameter form) into one stream.
-        let flat: Vec<u16> = params.iter().flat_map(|sub| sub.iter().copied()).collect();
-        if flat.is_empty() {
+        if params.is_empty() {
             self.style = Style::default();
             return;
         }
-        let mut i = 0;
-        while i < flat.len() {
-            match flat[i] {
+        let mut groups = params.iter();
+        while let Some(group) = groups.next() {
+            let Some((&code, sub)) = group.split_first() else { continue };
+            match code {
+                38 | 48 => match extended_colour(sub, &mut groups) {
+                    Some(c) if code == 38 => self.style.fg = Some(c),
+                    Some(c) => self.style.bg = Some(c),
+                    None => self.unknown.push(format!("SGR {params:?}")),
+                },
+                _ if !sub.is_empty() => self.unknown.push(format!("SGR {group:?}")),
                 0 => self.style = Style::default(),
                 1 => self.style.bold = true,
                 2 => self.style.dim = true,
@@ -230,35 +254,14 @@ impl Sink {
                 24 => self.style.underline = false,
                 27 => self.style.reverse = false,
                 29 => self.style.strike = false,
-                30..=37 => self.style.fg = Some(Color::Indexed((flat[i] - 30) as u8)),
-                90..=97 => self.style.fg = Some(Color::Indexed((flat[i] - 90 + 8) as u8)),
+                30..=37 => self.style.fg = Some(Color::Indexed((code - 30) as u8)),
+                90..=97 => self.style.fg = Some(Color::Indexed((code - 90 + 8) as u8)),
                 39 => self.style.fg = None,
-                40..=47 => self.style.bg = Some(Color::Indexed((flat[i] - 40) as u8)),
-                100..=107 => self.style.bg = Some(Color::Indexed((flat[i] - 100 + 8) as u8)),
+                40..=47 => self.style.bg = Some(Color::Indexed((code - 40) as u8)),
+                100..=107 => self.style.bg = Some(Color::Indexed((code - 100 + 8) as u8)),
                 49 => self.style.bg = None,
-                38 | 48 => {
-                    let is_fg = flat[i] == 38;
-                    let (color, consumed) = match flat.get(i + 1) {
-                        Some(2) => (
-                            flat.get(i + 2)
-                                .zip(flat.get(i + 3))
-                                .zip(flat.get(i + 4))
-                                .map(|((r, g), b)| Color::Rgb(*r as u8, *g as u8, *b as u8)),
-                            4,
-                        ),
-                        Some(5) => (flat.get(i + 2).map(|n| Color::Indexed(*n as u8)), 2),
-                        _ => (None, 1),
-                    };
-                    match color {
-                        Some(c) if is_fg => self.style.fg = Some(c),
-                        Some(c) => self.style.bg = Some(c),
-                        None => self.unknown.push(format!("SGR {:?}", flat)),
-                    }
-                    i += consumed;
-                }
                 other => self.unknown.push(format!("SGR {other}")),
             }
-            i += 1;
         }
     }
 }
@@ -331,4 +334,66 @@ pub fn parse_reporting_unknown(bytes: &[u8]) -> (Vec<Line>, Vec<String>) {
     }
     let unknown = std::mem::take(&mut sink.unknown);
     (sink.finish(), unknown)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colour_groups_preserve_components_attributes_and_resets() {
+        for colours in [
+            "38;2;11;22;33;48;2;44;55;66",
+            "38:2:11:22:33;48:2:44:55:66",
+            "38:2::11:22:33;48:2::44:55:66",
+        ] {
+            let input = format!("\x1b[1;{colours};4mA\x1b[K\x1b[39;48:5:123mB\x1b[mC");
+            let (lines, unknown) = parse_reporting_unknown(input.as_bytes());
+            assert!(unknown.is_empty(), "{colours} {unknown:?}");
+            let spans = &lines[0].spans;
+            let style = Style {
+                bold: true, underline: true,
+                fg: Some(Color::Rgb(11, 22, 33)), bg: Some(Color::Rgb(44, 55, 66)),
+                ..Style::default()
+            };
+            assert_eq!(spans[0].style, style, "{colours}");
+            assert_eq!(lines[0].fill_to_eol, style.bg);
+            assert_eq!(spans[1].style, Style { fg: None, bg: Some(Color::Indexed(123)), ..style });
+            assert_eq!(spans[2].style, Style::default());
+        }
+    }
+
+    #[test]
+    fn attribute_resets_keep_the_link_until_its_own_terminator() {
+        let input = b"\x1b]8;;file:///example.rs\x1b\\\x1b[1;2;3;4;7;9;32;45mA\
+                      \x1b[22;23;24;27;29;39;49mB\x1b]8;;\x1b\\\tC\r\n";
+        let (lines, unknown) = parse_reporting_unknown(input);
+        assert!(unknown.is_empty());
+        assert_eq!(lines[0].plain_text(), "AB\tC");
+        let spans = &lines[0].spans;
+        assert_eq!(spans[0].style, Style {
+            fg: Some(Color::Indexed(2)), bg: Some(Color::Indexed(5)),
+            bold: true, dim: true, italic: true, underline: true, reverse: true, strike: true,
+        });
+        assert_eq!(spans[1].style, Style::default());
+        assert_eq!(spans[0].link.as_deref(), Some("file:///example.rs"));
+        assert_eq!(spans[1].link, spans[0].link);
+        assert_eq!(spans[2].link, None);
+    }
+
+    #[test]
+    fn malformed_colours_do_not_wrap_or_leak_attributes() {
+        for malformed in [
+            "38:2:1:2", "38;2;256;1;2", "48:5:256", "48;5", "38:2:8:1:2:3", "38;9", "48;5;1:2",
+        ] {
+            let input = format!("\x1b[91;104m\x1b[{malformed}mX\x1b[38;5;7mY");
+            let (lines, unknown) = parse_reporting_unknown(input.as_bytes());
+            assert_eq!(unknown.len(), 1, "{malformed}");
+            let original = Style {
+                fg: Some(Color::Indexed(9)), bg: Some(Color::Indexed(12)), ..Style::default()
+            };
+            assert_eq!(lines[0].spans[0].style, original, "{malformed}");
+            assert_eq!(lines[0].spans[1].style, Style { fg: Some(Color::Indexed(7)), ..original });
+        }
+    }
 }

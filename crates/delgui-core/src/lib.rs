@@ -3,7 +3,7 @@
 //! Everything here is deliberately free of any GUI dependency so the egui
 //! frontend and a terminal (ratatui) one could share it.
 //!
-//! A render is two subprocesses and a parse: [`Delta::diff`] runs
+//! [`comparison::compare`] runs the complete comparison. [`Delta::diff`] runs
 //! `git diff --no-index` over two [`Input`]s, [`Delta::render_patch`] pipes
 //! that patch through delta under the given [`Options`], and [`ansi::parse`]
 //! turns what delta prints into styled [`Line`]s. [`merge`] reads the same
@@ -12,10 +12,13 @@
 //! a paste, and [`watch`] follows files on disk.
 
 pub mod ansi;
+pub mod comparison;
 pub mod config;
 pub mod delta;
 pub mod language;
+mod markers;
 pub mod merge;
+mod process;
 pub mod watch;
 
 pub use ansi::{Color, Line, Span, Style};

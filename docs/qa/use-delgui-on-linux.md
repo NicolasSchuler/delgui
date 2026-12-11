@@ -2,7 +2,7 @@
 
 **Task.** You moved from a Mac to a Linux workstation. Run the everyday comparison there and check the places where the platforms differ: how shortcuts are written and delivered, clipboard capture from other applications, file dialogs, and where preferences are kept.
 
-**Set up.** Use a Linux desktop with delta, Git and the delgui build under review on `PATH`. Run the scenario once in an X11 session and once in a Wayland session, and note which is which with `echo "$XDG_SESSION_TYPE"`. Work from the repository root. The earlier reviews ran on macOS only, so every step here is a first observation on this platform.
+**Set up.** Use a Linux desktop with delta, Git 2.42 or newer (with named pipe support) and the delgui build under review on `PATH`. Run the scenario once in an X11 session and once in a Wayland session, and note which is which with `echo "$XDG_SESSION_TYPE"`. Work from the repository root. The [December checks](../coverage-and-performance-plan.md#native-validation) used Xvfb with Openbox and headless Weston. Record any differences on a physical desktop.
 
 ## Walkthrough
 

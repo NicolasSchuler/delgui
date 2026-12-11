@@ -1,4 +1,4 @@
-//! Reading a rendered diff back as hunks a panel can be assembled from.
+//! Reading Git hunks and splicing a candidate into a result.
 //!
 //! The structure is deliberately *not* parsed out of delta's rendered output.
 //! delta's two-file mode shells out to `git diff --no-index`, so merge mode runs
@@ -13,21 +13,13 @@
 //! a hunk even is. In a unified diff none of that is possible: every body line
 //! carries a ` `, `+`, `-` or `\` prefix, so only a real header starts with `@@`.
 //!
-//! What still comes from the render is *where* each hunk was drawn, and only as
-//! a count -- [`HUNK_LABEL`] marks one row per hunk, and if the marks do not
-//! number exactly the hunks git reported, no controls are offered at all.
+//! [`crate::comparison`] connects these ranges to rendered rows and verifies
+//! that a merge uses the same buffers as the patch.
 
 use std::ops::Range;
 
-use crate::ansi::Line;
-
-/// Marks the row delta draws at the start of each hunk, via `--hunk-label`.
-///
-/// U+241F is the printable stand-in for the ASCII unit separator: a character
-/// whose entire job is to delimit fields, which is why it does not occur in text
-/// anyone diffs. It only has to survive being compared against the first span of
-/// a row, and [`locate`] refuses to guess if the count is ever wrong anyway.
-pub const HUNK_LABEL: &str = "␟";
+// Preserve the low-level API for callers that already supply a rendering.
+pub use crate::markers::{HUNK_LABEL, locate, prepare_rows};
 
 /// One difference, as the two line ranges it spans.
 ///
@@ -123,134 +115,7 @@ fn side(spec: &str) -> Option<Range<usize>> {
     } else {
         start.checked_sub(1)?
     };
-    Some(start..start + len)
-}
-
-/// The rows of the rendering each hunk covers, its marker row excluded.
-///
-/// `None` when the marks delta drew do not number exactly the hunks git
-/// reported: a mismatch means we cannot say which rows belong to which hunk, and
-/// a control row placed by guesswork would act on lines it does not sit beside.
-///
-/// `rows` must be the same slice that gets drawn -- [`ansi::body`](crate::ansi::body)
-/// trims the blank row delta prints between files, and indices taken before
-/// that trim are off by one.
-pub fn locate(rows: &[Line], hunks: usize) -> Option<Vec<Range<usize>>> {
-    let marks: Vec<usize> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| {
-            row.spans
-                .first()
-                .is_some_and(|s| s.text.starts_with(HUNK_LABEL))
-        })
-        .map(|(i, _)| i)
-        .collect();
-    if marks.len() != hunks {
-        return None;
-    }
-    let blank = |row: &Line| row.spans.is_empty() && row.fill_to_eol.is_none();
-    Some(
-        marks
-            .iter()
-            .enumerate()
-            .map(|(k, &start)| {
-                let start = start + 1;
-                let mut end = marks.get(k + 1).copied().unwrap_or(rows.len());
-                // delta separates hunks with a blank row. Merge mode draws its
-                // own separator -- a rule and the control row -- so that one is
-                // left out. A *changed* empty line is not blank in this sense:
-                // it carries the `ESC[K` fill that paints its background.
-                while end > start && blank(&rows[end - 1]) {
-                    end -= 1;
-                }
-                start..end
-            })
-            .collect(),
-    )
-}
-
-/// The rows to draw, and where each hunk sits among them.
-///
-/// `--hunk-label` is the only way to be told which row a hunk starts on, and the
-/// label is *visible*, so the marked rows are taken back out here. Either they
-/// go entirely -- merge mode draws its own control row in their place, and a
-/// plain render with hunk headers switched off wants nothing there at all -- or,
-/// when the user did ask for headers, the row stays and only the mark comes off
-/// the front of it.
-///
-/// The rows are cleaned whether or not the spans work out, because a `␟` on
-/// screen is never right. The spans are `None` exactly when [`locate`] refuses.
-///
-/// `rows` must already be the body: [`ansi::body`] trims the blank row delta
-/// prints between files, and the trim is applied again afterwards because
-/// dropping a marker can expose a blank line the marker was hiding.
-///
-/// [`ansi::body`]: crate::ansi::body
-pub fn prepare_rows(
-    rows: &[Line],
-    hunks: usize,
-    keep_marked_rows: bool,
-) -> (Vec<Line>, Option<Vec<Range<usize>>>) {
-    let located = locate(rows, hunks);
-    let mut kept: Vec<Line> = Vec::with_capacity(rows.len());
-    for row in rows {
-        match unmark(row) {
-            Some(header) if keep_marked_rows => kept.push(header),
-            Some(_) => {}
-            None => kept.push(row.clone()),
-        }
-    }
-    // A kept marker row *is* the hunk's header, so the hunk now starts one row
-    // earlier; a dropped one shifts everything after it, and each hunk has
-    // exactly one before its own -- its own plus the ones before it.
-    let spans = located.map(|spans| {
-        spans
-            .into_iter()
-            .enumerate()
-            .map(|(k, span)| {
-                if keep_marked_rows {
-                    span.start - 1..span.end
-                } else {
-                    span.start - (k + 1)..span.end - (k + 1)
-                }
-            })
-            .collect::<Vec<_>>()
-    });
-
-    let body = crate::ansi::body_range(&kept);
-    let kept: Vec<Line> = kept[body.clone()].to_vec();
-    let spans = spans.map(|spans| {
-        spans
-            .into_iter()
-            .map(|span| {
-                let start = span.start.saturating_sub(body.start).min(kept.len());
-                let end = span.end.saturating_sub(body.start).clamp(start, kept.len());
-                start..end
-            })
-            .collect()
-    });
-    (kept, spans)
-}
-
-/// A marked row with the mark taken off the front, or `None` if it carries none.
-///
-/// delta writes the label as a span of its own followed by a space, so removing
-/// both leaves the header exactly as it would have been drawn unlabelled -- bar
-/// the decoration rule above it, which delta sized to the longer text.
-fn unmark(row: &Line) -> Option<Line> {
-    let first = row.spans.first()?;
-    let rest = first.text.strip_prefix(HUNK_LABEL)?;
-    let mut row = row.clone();
-    if rest.trim().is_empty() {
-        row.spans.remove(0);
-        if row.spans.first().is_some_and(|s| s.text.trim().is_empty()) {
-            row.spans.remove(0);
-        }
-    } else {
-        row.spans[0].text = rest.to_string();
-    }
-    Some(row)
+    Some(start..start.checked_add(len)?)
 }
 
 /// Lines the way git counts them, keeping their terminators.
@@ -270,15 +135,25 @@ pub fn lines(text: &str) -> Vec<&str> {
 /// something plausible into a buffer the user is about to save is the one
 /// outcome worth refusing.
 pub fn take(base: &str, cand: &str, hunk: &Hunk) -> Option<String> {
-    let (b, c) = (lines(base), lines(cand));
-    if hunk.old.end > b.len() || hunk.new.end > c.len() {
-        return None;
-    }
-    let mut out = String::with_capacity(base.len() + cand.len());
-    append(&mut out, &b[..hunk.old.start]);
-    append(&mut out, &c[hunk.new.clone()]);
-    append(&mut out, &b[hunk.old.end..]);
+    let old = line_bytes(base, &hunk.old)?;
+    let new = line_bytes(cand, &hunk.new)?;
+    let mut out = String::with_capacity(base.len() - old.len() + new.len() + 2);
+    append(&mut out, &base[..old.start]);
+    append(&mut out, &cand[new]);
+    append(&mut out, &base[old.end..]);
     Some(out)
+}
+
+/// Find the two byte boundaries without allocating a slice per line or
+/// scanning past the selected range. A final unterminated line also counts.
+fn line_bytes(text: &str, range: &Range<usize>) -> Option<Range<usize>> {
+    let count = range.end.checked_sub(range.start)?;
+    let mut ends = memchr::memchr_iter(b'\n', text.as_bytes())
+        .map(|i| i + 1)
+        .chain((!text.is_empty() && !text.ends_with('\n')).then_some(text.len()));
+    let start = if range.start == 0 { 0 } else { ends.nth(range.start - 1)? };
+    let end = if count == 0 { start } else { ends.nth(count - 1)? };
+    Some(start..end)
 }
 
 /// Append a run of lines, terminating what came before it first.
@@ -287,16 +162,14 @@ pub fn take(base: &str, cand: &str, hunk: &Hunk) -> Option<String> {
 /// that follows it. The guard on the *incoming* run is what keeps that from
 /// firing at the end: nothing is appended for an empty run, so a file that ended
 /// without a newline still ends without one.
-fn append(out: &mut String, lines: &[&str]) {
-    if lines.is_empty() {
+fn append(out: &mut String, text: &str) {
+    if text.is_empty() {
         return;
     }
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
-    for line in lines {
-        out.push_str(line);
-    }
+    out.push_str(text);
 }
 
 /// Whether this hunk list really describes the difference between these two
@@ -313,7 +186,7 @@ pub fn verify(base: &str, cand: &str, hunks: &[Hunk]) -> bool {
         if h.old.start < bi || h.new.start < ci {
             return false; // overlapping or out of order
         }
-        if h.old.end > b.len() || h.new.end > c.len() {
+        if b.get(h.old.clone()).is_none() || c.get(h.new.clone()).is_none() {
             return false;
         }
         if b[bi..h.old.start] != c[ci..h.new.start] {
@@ -395,9 +268,43 @@ mod tests {
     }
 
     #[test]
+    fn taking_counts_git_lines_and_preserves_every_other_byte() {
+        let cases = [
+            ("", "α\r\n終", 0..0, 0..2, "α\r\n終"),
+            ("a\r\nβ\n終", "x\n\n", 1..2, 1..2, "a\r\n\n終"),
+            ("a\r\nβ\n終", "x\n終", 1..2, 1..2, "a\r\n終\n終"),
+            ("a\r\nβ\n終", "", 0..2, 0..0, "終"),
+            ("a\r\nβ\n終", "x\n", 3..3, 0..1, "a\r\nβ\n終\nx\n"),
+            ("\n\n", "a", 2..2, 1..1, "\n\n"),
+        ];
+        for (base, cand, old, new, expected) in cases {
+            let h = Hunk { old, new, context: String::new() };
+            assert_eq!(take(base, cand, &h).as_deref(), Some(expected), "{h:?}");
+        }
+    }
+
+    #[test]
     fn a_hunk_outside_the_buffers_is_refused_rather_than_clamped() {
         let h = parse_header("@@ -9,2 +9,2 @@").unwrap();
         assert_eq!(take("a\n", "b\n", &h), None);
+    }
+
+    #[test]
+    fn malformed_ranges_are_refused_before_slicing() {
+        let overflow = format!("@@ -{},2 +1 @@", usize::MAX);
+        assert!(parse_header(&overflow).is_none());
+        for (start, end) in [(1, 0), (2, 0), (0, 2), (2, 2), (0, usize::MAX), (usize::MAX, usize::MAX)] {
+            for bad_old in [false, true] {
+                let mut h = parse_header("@@ -1 +1 @@").unwrap();
+                if bad_old {
+                    h.old = start..end;
+                } else {
+                    h.new = start..end;
+                }
+                assert_eq!(take("a\n", "b\n", &h), None);
+                assert!(!verify("a\n", "b\n", &[h]));
+            }
+        }
     }
 
     /// What is being verified is the *result*: that applying these hunks turns

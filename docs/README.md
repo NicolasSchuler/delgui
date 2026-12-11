@@ -34,6 +34,8 @@ the short introduction; everything else is here.
 ## Contribute and maintain
 
 - [Contributing](../CONTRIBUTING.md): building, testing and the house rules
+- [Architecture plan](architecture-plan.md): the review findings, implementation and checks
+- [Test coverage and performance plan](coverage-and-performance-plan.md): regression checks and measured speedups
 - [Design research](research.md): the measurements behind every decision that looks arbitrary
 - [GUI scenarios](qa/README.md): the end-to-end scenarios run against the app before a release
 - [Releasing](../RELEASING.md): how a release is cut

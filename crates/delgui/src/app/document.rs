@@ -1,0 +1,419 @@
+//! One editable document. Panel order is presentation state, never document identity.
+
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use delgui_core::{Input, language};
+
+use super::files::{matches_snapshot, same_entry};
+use super::{ReadFailure, SavedFileStamp, read_panel_text, saved_file_stamp};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) struct DocumentId(u64);
+
+impl DocumentId {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+pub(super) struct Panel {
+    id: DocumentId,
+    pub(super) text: String,
+    pub(super) path: Option<PathBuf>,
+    /// Git supplies the comparison direction, but does not identify a blob as the index or a revision.
+    pub(super) git_diff_label: Option<String>,
+    /// Git's source when there is no editable file binding, including its
+    /// `/dev/null` sentinel for an absent input.
+    pub(super) git_diff_source: Option<PathBuf>,
+    /// The buffer has drifted from the file it came from.
+    pub(super) edited: bool,
+    /// Syntax sniffed from the panel's own content, recomputed only on edit.
+    /// `None` means "this looks like prose", which is a perfectly good answer.
+    pub(super) detected: Option<&'static str>,
+    /// What the user said the syntax is, overriding both of the above.
+    pub(super) language: Option<String>,
+    /// Re-read and re-diff when the bound file changes on disk.
+    pub(super) watch: bool,
+    /// A requested or watched reload could not be read. The previous buffer is
+    /// preserved, but it must not continue supporting a "fresh" or
+    /// "identical" claim until a reload succeeds or the user takes local
+    /// control by editing it.
+    pub(super) disk_stale: bool,
+    /// The file as it was when its text was last read into this panel: how a
+    /// buffer typed back to what was loaded, and a file rewritten under an
+    /// edited panel, are both recognised without keeping a second copy of the
+    /// text.
+    pub(super) loaded: Option<SavedFileStamp>,
+    /// The file was written to after this panel was edited, so following it
+    /// is paused over something newer than the panel was opened from. Without
+    /// this a paused panel still in step with its file and one that is not look
+    /// the same.
+    pub(super) changed_on_disk: bool,
+    /// The name of the file Git handed over for this side of a difftool pair,
+    /// when its bytes are not text -- an image, say. The panel keeps its label
+    /// so the window still names the file, and the pair is never rendered: the
+    /// buffer is empty, and diffing an empty buffer would report a changed
+    /// image as deleted, or as identical to its other half.
+    pub(super) not_text: Option<String>,
+    /// This panel is being assembled out of the others rather than compared with
+    /// them. While it is, it is the baseline, so every diff on screen reads "my
+    /// result against a candidate" and taking a difference writes here.
+    pub(super) result: bool,
+    /// Where this result was last written.
+    ///
+    /// Deliberately not `path`: binding it there would make the result a
+    /// file-backed panel, which switches on *Reload from disk*, *Discard my
+    /// edits* and *Follow changes on disk* in its menu -- three one-click ways to
+    /// throw the merge away, in the menu you open to copy it out.
+    pub(super) saved_to: Option<PathBuf>,
+    /// The exact text written by the last successful save in this process.
+    ///
+    /// A path alone cannot tell whether another editor replaced the file after
+    /// that save. Keeping the snapshot lets the next plain Save refuse to
+    /// overwrite newer work; Save As remains the explicit path for choosing and
+    /// confirming a replacement through the native file dialog.
+    pub(super) saved_snapshot: Option<Arc<str>>,
+    /// Cheap identity of the file created by the last canonical save. This is
+    /// checked on repaint so an external replacement withdraws the saved/Git
+    /// resolution state without re-reading a multi-megabyte result every frame.
+    pub(super) saved_stamp: Option<SavedFileStamp>,
+    /// The result holds work that is not on disk. Distinct from `edited`, which
+    /// means "diverged from the file this panel was opened from" and is false for
+    /// a result that has never been saved anywhere.
+    pub(super) dirty: bool,
+    /// Content generation used by render keys. Changing panel C must not make a
+    /// cached comparison of A and B stale.
+    revision: u64,
+    /// Cached with language detection whenever the text changes. Panel headers
+    /// are painted every frame, so they must not rescan a multi-megabyte buffer.
+    pub(super) line_count: usize,
+}
+
+impl Panel {
+    pub(super) fn empty() -> Self {
+        Self {
+            id: DocumentId::new(),
+            text: String::new(),
+            path: None,
+            git_diff_label: None,
+            git_diff_source: None,
+            edited: false,
+            detected: None,
+            language: None,
+            watch: false,
+            disk_stale: false,
+            loaded: None,
+            changed_on_disk: false,
+            not_text: None,
+            result: false,
+            saved_to: None,
+            saved_snapshot: None,
+            saved_stamp: None,
+            dirty: false,
+            revision: 0,
+            line_count: 0,
+        }
+    }
+
+    pub(super) fn id(&self) -> DocumentId {
+        self.id
+    }
+
+    pub(super) fn version(&self) -> (DocumentId, u64) {
+        (self.id, self.revision)
+    }
+
+    pub(super) fn changed(&mut self) {
+        self.revision += 1;
+    }
+
+    pub(super) fn editor_id(&self) -> egui::Id {
+        egui::Id::new(("document-editor", self.id))
+    }
+
+    pub(super) fn language_id(&self) -> egui::Id {
+        self.editor_id().with("language")
+    }
+
+    /// The worker must compare these bytes even if a bound file changes on disk.
+    pub(super) fn snapshot(&self) -> Input {
+        Input::Buffer(self.text.as_bytes().to_vec())
+    }
+
+    pub(super) fn replace(&mut self, text: String) {
+        self.clear();
+        self.text = text;
+        self.resniff();
+    }
+
+    /// Stage only actual edits. A paste can delete a selection before inserting
+    /// its replacement, so rejecting just the insertion would lose text.
+    pub(super) fn edit(
+        &mut self,
+        ui: &mut egui::Ui,
+        notice: &mut Option<String>,
+        editor: impl for<'a> FnOnce(&'a mut dyn egui::TextBuffer, egui::Id) -> egui::TextEdit<'a>,
+    ) -> (egui::Response, bool) {
+        let id = self.editor_id();
+        let mut text = Cow::Borrowed(self.text.as_str());
+        let response = ui.add(editor(&mut text, id));
+        if response.changed() && let Cow::Owned(text) = text {
+            if text.len() > super::MAX_PANEL_BYTES {
+                *notice = Some(super::panel_limit_notice());
+                super::forget_text_undo(ui.ctx(), id);
+                ui.ctx().request_repaint();
+            } else {
+                self.text = text;
+                return (response, true);
+            }
+        }
+        (response, false)
+    }
+
+    pub(super) fn resniff(&mut self) {
+        self.detected = language::detect(&self.text);
+        self.line_count = if self.text.is_empty() {
+            0
+        } else {
+            self.text.lines().count().max(1)
+        };
+    }
+
+    /// What this panel would tell delta about its own syntax, in order of how
+    /// much we trust it. A path still speaks even once the buffer has been
+    /// edited -- the bytes then travel as a pipe, so `--default-language` is
+    /// what carries the extension across.
+    pub(super) fn language_hint(&self) -> Option<String> {
+        if let Some(explicit) = self
+            .language
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(explicit.to_string());
+        }
+        for path in [self.path.as_ref(), self.saved_to.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(ext) = path.extension() {
+                return Some(ext.to_string_lossy().into_owned());
+            }
+        }
+        self.detected.map(String::from)
+    }
+
+    /// Free to be filled by a paste or a dropped file.
+    ///
+    /// A result panel never is, however empty it looks: `--paste`, the global
+    /// hotkey and drag-and-drop all fill the first empty slot, and the hotkey
+    /// fires from other applications -- so an empty result would be claimed out
+    /// of sight, which is the one thing that must not happen to it.
+    pub(super) fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.path.is_none() && self.git_diff_label.is_none() && !self.result
+    }
+
+    pub(super) fn name(&self) -> String {
+        if self.result {
+            return self
+                .saved_to
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Result".into());
+        }
+        match &self.path {
+            Some(p) => p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            None if let Some(label) = &self.git_diff_label => label.clone(),
+            None if self.text.is_empty() => "Empty".into(),
+            None => "Pasted text".into(),
+        }
+    }
+
+    pub(super) fn header_tooltip(&self, label: &str) -> String {
+        self.path.as_ref().or(self.git_diff_source.as_ref()).map_or_else(
+            || label.to_owned(),
+            |path| path.display().to_string(),
+        )
+    }
+
+    /// The one-line subtitle under the name. Lines, not bytes: a diff is counted
+    /// in lines, and `2097152 bytes` was never a sentence anyone read.
+    pub(super) fn detail(&self) -> Option<String> {
+        if self.text.is_empty() {
+            return None;
+        }
+        let lines = self.line_count.max(1);
+        Some(format!("{lines} line{}", if lines == 1 { "" } else { "s" }))
+    }
+
+    pub(super) fn bind(&mut self, path: PathBuf) -> Result<(), String> {
+        // Reported rather than swallowed: `unwrap_or_default` here produced a
+        // panel that looked empty but still handed delta the real file, so the
+        // panel and the diff disagreed about what was being compared.
+        let text = read_panel_text(&path)?;
+        self.hold(path, text);
+        Ok(())
+    }
+
+    /// Become the file at `path`, whose text has just been read.
+    fn hold(&mut self, path: PathBuf, text: String) {
+        self.id = DocumentId::new();
+        self.text = text;
+        self.loaded = saved_file_stamp(&path);
+        self.changed_on_disk = false;
+        self.path = Some(path);
+        self.git_diff_label = None;
+        self.git_diff_source = None;
+        self.edited = false;
+        self.disk_stale = false;
+        self.not_text = None;
+        self.language = None;
+        self.resniff();
+    }
+
+    pub(super) fn bind_git_diff_input(&mut self, path: PathBuf, side: usize, other: &Path) -> Result<(), String> {
+        if path == Path::new("/dev/null") {
+            // Git uses this sentinel for a file that did not exist. Keep an empty
+            // comparison input without binding a device to Reload or Follow.
+            self.clear();
+            self.git_diff_source = Some(path);
+            let role = if side == 0 { "Absent before" } else { "Absent after" };
+            self.git_diff_label = Some(other.file_name().map_or_else(
+                || role.into(), |name| format!("{role} · {}", name.to_string_lossy()),
+            ));
+        } else {
+            // Even --cached can pass a relative working-tree file if its bytes
+            // match the index. Only the comparison direction is unambiguous.
+            let role = if side == 0 { "Before" } else { "After" };
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            match read_panel_text(&path) {
+                Ok(text) => self.hold(path, text),
+                // Still Git's file and still changed, so it keeps its label. It
+                // used to fall through as an error, which left two panels
+                // reading "Empty" under the first-run text -- an image looked
+                // like a glitch, or like a file with nothing in it.
+                Err(ReadFailure::NotText(_)) => {
+                    self.clear();
+                    self.git_diff_source = Some(path);
+                    self.not_text = Some(name.clone());
+                }
+                Err(other) => return Err(other.into()),
+            }
+            self.git_diff_label = Some(format!("{role} · {name}"));
+        }
+        Ok(())
+    }
+
+    /// Return whether the comparison needs refreshing. An atomic save can
+    /// replace the file without changing the text, so always update the stamp.
+    pub(super) fn reload(&mut self) -> Result<bool, String> {
+        let Some(path) = self.path.clone() else {
+            return Ok(false);
+        };
+        let text = read_panel_text(&path)?;
+        // Compare also reloads unchanged files. Keep focus and the cursor in
+        // that case, but never let undo restore a version we discarded.
+        let replaced = self.edited || self.text != text;
+        if replaced {
+            self.id = DocumentId::new();
+            self.text = text;
+            self.resniff();
+        }
+        let refresh = replaced || self.disk_stale;
+        self.loaded = saved_file_stamp(&path);
+        self.changed_on_disk = false;
+        self.edited = false;
+        self.disk_stale = false;
+        Ok(refresh)
+    }
+
+    /// The buffer was typed into: decide again whether it has left its file.
+    ///
+    /// Sniffing is bounded but not free, so it happens here, on edit, rather
+    /// than every frame.
+    pub(super) fn edited_by_hand(&mut self) {
+        self.resniff();
+        // Editing takes deliberate local control of the snapshot. It may differ
+        // from disk, which `edited` and `follow paused` say; it is no longer
+        // pretending a failed disk reload succeeded. And typed text is text,
+        // whatever Git's file was.
+        self.disk_stale = false;
+        self.not_text = None;
+        // Editing a file-backed panel detaches the buffer from the file.
+        // Anything else means delta renders the file while the panel shows
+        // something else. Undone all the way back, it is attached again: the
+        // panel stayed "edited", and was listed as unsaved work on quitting,
+        // with nothing in it that the file did not hold.
+        let matching_stamp = self.matching_file_stamp();
+        self.edited = self.path.is_some() && matching_stamp.is_none();
+        if !self.edited {
+            self.loaded = matching_stamp;
+            self.changed_on_disk = false;
+        }
+    }
+
+    /// Reattach an edited buffer only if it matches the current file. Check
+    /// its current length before reading and its stamp again after the read.
+    fn matching_file_stamp(&self) -> Option<SavedFileStamp> {
+        let path = self.path.as_deref()?;
+        let stamp = saved_file_stamp(path)?;
+        (self.text.len() as u64 == stamp.len
+            && read_panel_text(path).is_ok_and(|on_disk| on_disk == self.text)
+            && saved_file_stamp(path) == Some(stamp)).then_some(stamp)
+    }
+
+    pub(super) fn record_save(&mut self, path: PathBuf) -> Arc<str> {
+        self.saved_stamp = saved_file_stamp(&path);
+        self.saved_to = Some(path);
+        let snapshot: Arc<str> = Arc::from(self.text.as_str());
+        self.saved_snapshot = Some(snapshot.clone());
+        self.dirty = false;
+        snapshot
+    }
+
+    fn saved_snapshot_at(&self, target: &Path) -> Option<&str> {
+        if self.dirty || !same_entry(self.saved_to.as_deref()?, target) {
+            return None;
+        }
+        self.saved_snapshot.as_deref()
+    }
+
+    pub(super) fn saved_at(&self, target: &Path) -> bool {
+        self.saved_snapshot_at(target).is_some()
+            && self.saved_stamp.is_some_and(|stamp| saved_file_stamp(target) == Some(stamp))
+    }
+
+    pub(super) fn saved_bytes_match(&self, target: &Path) -> bool {
+        self.saved_snapshot_at(target).is_some_and(|snapshot| {
+            matches_snapshot(target, snapshot.as_bytes()).unwrap_or(false)
+        })
+    }
+
+    /// On close the cheap per-frame stamp is insufficient. Verify exact bytes
+    /// and require a stable stamp across that read.
+    pub(super) fn verify_last_save(&mut self) {
+        let Some(target) = self.saved_to.as_deref() else { return };
+        if !self.dirty {
+            self.saved_stamp = saved_file_stamp(target).filter(|stamp| {
+                self.saved_bytes_match(target) && saved_file_stamp(target).as_ref() == Some(stamp)
+            });
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        // Including `watch`: there is no longer a file to follow. Not the result
+        // role, though -- an emptied result is the "start from nothing" case,
+        // not a way out of building one.
+        let result = self.result;
+        *self = Self::empty();
+        self.result = result;
+    }
+}
