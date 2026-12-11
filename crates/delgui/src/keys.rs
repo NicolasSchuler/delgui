@@ -163,7 +163,7 @@ pub fn bindings() -> Vec<Binding> {
         Binding {
             mac: "⌘O",
             other: "Ctrl+O",
-            describe: "open a file in the shown input panel",
+            describe: "open a file in the candidate on screen",
             group: "file",
             action: Action::OpenFile,
             key: Key::O,
@@ -197,7 +197,9 @@ pub fn bindings() -> Vec<Binding> {
         Binding {
             mac: COMPARE_CHORD.0,
             other: COMPARE_CHORD.1,
-            describe: "re-render now",
+            // The toolbar button's name, so the overlay and the reference
+            // call this what the window does.
+            describe: "compare now",
             group: "compare",
             action: Action::Compare,
             key: Key::Enter,
@@ -254,7 +256,7 @@ pub fn bindings() -> Vec<Binding> {
         Binding {
             mac: "⌘R",
             other: "Ctrl+R",
-            describe: "make the shown panel the baseline",
+            describe: "make the candidate on screen the baseline",
             group: "compare",
             action: Action::MakeReference,
             key: Key::R,
@@ -281,7 +283,7 @@ pub fn bindings() -> Vec<Binding> {
         Binding {
             mac: "⌘⇧W",
             other: "Ctrl+Shift+W",
-            describe: "remove the shown panel",
+            describe: "remove the candidate on screen",
             group: "panels",
             action: Action::RemovePanel,
             key: Key::W,
@@ -347,7 +349,9 @@ pub fn bindings() -> Vec<Binding> {
         Binding {
             mac: HELP_CHORD.0,
             other: HELP_CHORD.1,
-            describe: "this list",
+            // Read beside the chord in the overlay and as a heading in the
+            // reference, so it names the thing rather than pointing at it.
+            describe: "keyboard shortcuts",
             group: "view",
             action: Action::ToggleHelp,
             key: Key::Slash,

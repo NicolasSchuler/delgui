@@ -11,6 +11,7 @@ use delgui_core::delta::{
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const LEFT: &str = "fn main() {\n\tlet s = \"héllo wörld\";\n\tprintln!(\"{}\", s);\n}\n";
 const RIGHT: &str =
@@ -28,6 +29,30 @@ fn buffers() -> (Input, Input) {
         Input::Buffer(LEFT.as_bytes().to_vec()),
         Input::Buffer(RIGHT.as_bytes().to_vec()),
     )
+}
+
+/// Runs independent subprocess-heavy cases across a bounded worker pool so a
+/// matrix test does not serialize dozens of `git diff`/`delta` spawns.
+fn par_for_each<T: Sync>(items: &[T], work: impl Fn(&T) + Sync) {
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .clamp(1, 8)
+        .min(items.len());
+    if workers <= 1 {
+        items.iter().for_each(work);
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(i) else { break };
+                work(item);
+            });
+        }
+    });
 }
 
 /// Every rendering mode delta offers, so a parser gap shows up here rather than
@@ -211,11 +236,11 @@ fn patch_path_matches_two_file_mode() {
     let patch = d
         .diff(&Input::Path(pl.clone()), &Input::Path(pr.clone()), &modes[0].1)
         .expect("diff");
-    for (name, opts) in modes {
+    par_for_each(&modes, |&(name, ref opts)| {
         assert_eq!(opts.git_diff_args(), expected_diff_args, "mode {name:?} changed git_diff_args");
         assert_eq!(opts.working_dir, expected_working_dir, "mode {name:?} changed working_dir");
-        let direct = render_delta_two_file(d, &pl, &pr, &opts);
-        let piped = d.render_patch(&patch, &opts).expect("render patch");
+        let direct = render_delta_two_file(d, &pl, &pr, opts);
+        let piped = d.render_patch(&patch, opts).expect("render patch");
         if matches!(name, "color-only" | "raw") {
             assert_eq!(
                 normalize_passthrough_git_headers(&direct),
@@ -229,7 +254,7 @@ fn patch_path_matches_two_file_mode() {
                 "mode {name:?}: owning the diff step changed the rendering",
             );
         }
-    }
+    });
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -357,14 +382,19 @@ fn granularity_narrows_what_is_emphasized() {
     let d = delta();
     let left = Input::Buffer("fn main() {\n    let greeting = \"hi\";\n}\n".into());
     let right = Input::Buffer("fn main() {\n    let greeting = \"hello\";\n}\n".into());
+    let base = Options {
+        inherit_gitconfig: false,
+        default_language: Some("rs".into()),
+        ..Options::default()
+    };
+    // Granularity only changes delta's argv, so diff once and reuse the patch.
+    let patch = d.diff(&left, &right, &base).expect("diff");
     let render = |granularity| {
         let opts = Options {
-            inherit_gitconfig: false,
-            default_language: Some("rs".into()),
             granularity,
-            ..Options::default()
+            ..base.clone()
         };
-        emphasized(&d.render(&left, &right, &opts).expect("render"))
+        emphasized(&d.render_patch(&patch, &opts).expect("render"))
     };
 
     // `hi` becoming `hello` shares an `h`, and only the finest setting says so.
@@ -376,19 +406,37 @@ fn granularity_narrows_what_is_emphasized() {
     );
 }
 
+/// Render every mode in `all_modes()` once per test binary, shared by the
+/// escape-coverage and visible-text tests under `cargo test` without changing
+/// isolation under `cargo-nextest`.
+fn rendered_all_modes() -> &'static [(&'static str, Vec<u8>)] {
+    static RENDERED: OnceLock<Vec<(&'static str, Vec<u8>)>> = OnceLock::new();
+    RENDERED.get_or_init(|| {
+        let d = delta();
+        let modes = all_modes();
+        let (l, r) = buffers();
+        let expected_diff_args = modes[0].1.git_diff_args();
+        let expected_working_dir = modes[0].1.working_dir.clone();
+        let patch = d.diff(&l, &r, &modes[0].1).expect("diff");
+        let slots: Vec<OnceLock<(&'static str, Vec<u8>)>> =
+            (0..modes.len()).map(|_| OnceLock::new()).collect();
+        let indices: Vec<usize> = (0..modes.len()).collect();
+        par_for_each(&indices, |&i| {
+            let (name, ref opts) = modes[i];
+            assert_eq!(opts.git_diff_args(), expected_diff_args, "mode {name:?} changed git_diff_args");
+            assert_eq!(opts.working_dir, expected_working_dir, "mode {name:?} changed working_dir");
+            let out = d.render_patch(&patch, opts).expect("render patch");
+            let _ = slots[i].set((name, out));
+        });
+        slots.into_iter().map(|s| s.into_inner().unwrap()).collect()
+    })
+}
+
 #[test]
 fn parser_understands_every_escape_delta_emits() {
     let d = delta();
-    let modes = all_modes();
-    let (l, r) = buffers();
-    let expected_diff_args = modes[0].1.git_diff_args();
-    let expected_working_dir = modes[0].1.working_dir.clone();
-    let patch = d.diff(&l, &r, &modes[0].1).expect("diff");
-    for (name, opts) in modes {
-        assert_eq!(opts.git_diff_args(), expected_diff_args, "mode {name:?} changed git_diff_args");
-        assert_eq!(opts.working_dir, expected_working_dir, "mode {name:?} changed working_dir");
-        let out = d.render_patch(&patch, &opts).expect("render patch");
-        let (_, unknown) = ansi::parse_reporting_unknown(&out);
+    for (name, out) in rendered_all_modes() {
+        let (_, unknown) = ansi::parse_reporting_unknown(out);
         assert!(
             unknown.is_empty(),
             "mode {name:?} produced escapes the parser does not handle: {unknown:?}\n\
@@ -458,41 +506,46 @@ fn listed_language_extensions_control_real_pasted_text_highlighting() {
         !language.contains('\u{1b}') && *language == language.to_lowercase()
     }));
 
-    let render = |left: &str, right: &str, language: &str| d.render(
-        &Input::Buffer(left.as_bytes().to_vec()),
-        &Input::Buffer(right.as_bytes().to_vec()),
-        &Options {
-            inherit_gitconfig: false,
-            default_language: Some(language.into()),
-            syntax_theme: Some("Monokai Extended".into()),
-            ..Options::default()
-        },
-    ).expect("render with a language override");
-    let rust = |language| render("fn main() { let x = 1; }\n", "fn main() { let x = 2; }\n", language);
-    assert_ne!(rust("rs"), rust("txt"));
-    assert_eq!(rust("Rust"), rust("txt"));
-    let notebook = |language| render("{\"answer\": 41}\n", "{\"answer\": 42}\n", language);
-    assert_ne!(notebook("ipynb"), notebook("txt"));
+    let base = Options {
+        inherit_gitconfig: false,
+        syntax_theme: Some("Monokai Extended".into()),
+        ..Options::default()
+    };
+    let diff = |left: &str, right: &str| {
+        d.diff(
+            &Input::Buffer(left.as_bytes().to_vec()),
+            &Input::Buffer(right.as_bytes().to_vec()),
+            &base,
+        )
+        .expect("diff for language override")
+    };
+    let render = |patch: &[u8], language: &str| {
+        d.render_patch(
+            patch,
+            &Options {
+                default_language: Some(language.into()),
+                ..base.clone()
+            },
+        )
+        .expect("render with a language override")
+    };
+    let rust_patch = diff("fn main() { let x = 1; }\n", "fn main() { let x = 2; }\n");
+    let rust_txt = render(&rust_patch, "txt");
+    assert_ne!(render(&rust_patch, "rs"), rust_txt);
+    assert_eq!(render(&rust_patch, "Rust"), rust_txt);
+    let notebook_patch = diff("{\"answer\": 41}\n", "{\"answer\": 42}\n");
+    assert_ne!(render(&notebook_patch, "ipynb"), render(&notebook_patch, "txt"));
 }
 
 #[test]
 fn parsing_preserves_visible_text_exactly() {
-    let d = delta();
-    let modes = all_modes();
-    let (l, r) = buffers();
-    let expected_diff_args = modes[0].1.git_diff_args();
-    let expected_working_dir = modes[0].1.working_dir.clone();
-    let patch = d.diff(&l, &r, &modes[0].1).expect("diff");
-    for (name, opts) in modes {
-        assert_eq!(opts.git_diff_args(), expected_diff_args, "mode {name:?} changed git_diff_args");
-        assert_eq!(opts.working_dir, expected_working_dir, "mode {name:?} changed working_dir");
-        let out = d.render_patch(&patch, &opts).expect("render patch");
-        let parsed: String = ansi::parse(&out)
+    for (name, out) in rendered_all_modes() {
+        let parsed: String = ansi::parse(out)
             .iter()
             .map(|line| line.plain_text())
             .collect::<Vec<_>>()
             .join("\n");
-        let stripped = strip_ansi(&String::from_utf8_lossy(&out));
+        let stripped = strip_ansi(&String::from_utf8_lossy(out));
         assert_eq!(
             parsed.trim_end(),
             stripped.trim_end(),
@@ -536,14 +589,18 @@ fn twenty_four_bit_colour_survives_an_empty_environment() {
 #[test]
 fn default_language_restores_highlighting_for_pasted_panels() {
     let d = delta();
+    let (l, r) = buffers();
+    let base = Options {
+        inherit_gitconfig: false,
+        ..Options::default()
+    };
+    let patch = d.diff(&l, &r, &base).expect("diff");
     let count_colors = |lang: Option<&str>| {
-        let (l, r) = buffers();
         let opts = Options {
-            inherit_gitconfig: false,
             default_language: lang.map(String::from),
-            ..Options::default()
+            ..base.clone()
         };
-        let out = d.render(&l, &r, &opts).expect("render");
+        let out = d.render_patch(&patch, &opts).expect("render");
         let mut seen = std::collections::HashSet::new();
         for line in ansi::parse(&out) {
             for s in line.spans {
@@ -626,13 +683,13 @@ fn line_numbers_can_be_switched_off_in_side_by_side() {
         default_language: Some("rs".into()),
         ..Options::default()
     };
+    let patch = d.diff(&l, &r, &base).expect("diff");
     // Counted as "a digit sits in the gutter before the code", which ignores the
     // hunk header -- that is a line number too, and it stays either way.
     let numbered = |on: bool| {
         let out = d
-            .render(
-                &l,
-                &r,
+            .render_patch(
+                &patch,
                 &Options {
                     line_numbers: on,
                     ..base.clone()
@@ -668,11 +725,11 @@ fn appearance_picks_delta_s_colour_scheme() {
         default_language: Some("rs".into()),
         ..Options::default()
     };
+    let patch = d.diff(&l, &r, &base).expect("diff");
     let backgrounds = |mode| {
         let out = d
-            .render(
-                &l,
-                &r,
+            .render_patch(
+                &patch,
                 &Options {
                     appearance: Some(mode),
                     ..base.clone()
@@ -855,13 +912,12 @@ fn rendering_repeatedly_does_not_leak_descriptors() {
         d.render(&l, &r, &opts).expect("render");
     };
     // Warm up first: the first calls settle whatever the runtime opens lazily.
-    for _ in 0..5 {
-        render_once();
-    }
+    par_for_each(&[(); 8], |_| render_once());
     let before = open_descriptors();
-    for _ in 0..60 {
-        render_once();
-    }
+    // Run the 60 renders concurrently across workers, then count once every
+    // worker has joined: descriptors belong to the process, so any leaked pipe
+    // stays open in `/dev/fd` after the scope exits.
+    par_for_each(&[(); 60], |_| render_once());
     let after = open_descriptors();
     assert!(
         after <= before + 4,

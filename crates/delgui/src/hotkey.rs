@@ -13,7 +13,14 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 #[cfg(any(target_os = "linux", test))]
 mod linux;
 
-pub const LABEL: &str = if cfg!(target_os = "macos") { "⌘⇧D" } else { "Super+Shift+D" };
+/// The capture shortcut in both spellings, macOS first. Both, for the reason
+/// `keys::Binding` keeps both: the hand-written docs are checked against them
+/// on every platform. Not a `keys::Binding`, because it is not a key the window
+/// sees -- the system delivers it while another app has focus.
+pub const CHORD: (&str, &str) = ("⌘⇧D", "Super+Shift+D");
+
+/// The capture shortcut as this platform writes it.
+pub const LABEL: &str = if cfg!(target_os = "macos") { CHORD.0 } else { CHORD.1 };
 
 pub fn unavailable_message(reason: &str) -> String {
     format!("Global capture unavailable ({reason}). In delgui, use {} to paste into a fresh panel.",

@@ -7,7 +7,7 @@ repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 readme = "../../README.md"
-description = "A paste-first GUI frontend for delta"
+description = "A GUI for delta: paste two versions, see the real delta diff, merge them a click at a time"
 keywords = ["diff", "delta", "gui", "git", "merge"]
 categories = ["development-tools", "gui", "command-line-utilities"]
 
@@ -37,6 +37,19 @@ global-hotkey = "0.10"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSMenu", "NSMenuItem"] }
+
+# Only for the offscreen screenshots in `src/app/showcase.rs`, which
+# `scripts/showcase.sh` runs. `eframe` drives the real `App` and `wgpu` draws it
+# into a texture instead of a window; both are already in the tree under eframe.
+# Not `snapshot`: that is golden-image comparison with `dify`, which these
+# reviewed-by-eye captures never do, plus `open` and `tempfile`, used only by
+# the deprecated `debug_open_snapshot` to show a frame in an image viewer.
+[dev-dependencies]
+egui_kittest = { version = "0.36.2", features = ["eframe", "wgpu"] }
+# kittest returns an `image::RgbaImage` but builds `image` without an encoder.
+# The PNG writer is asked for here rather than borrowed from whichever other
+# crate happens to switch it on; the crate itself is already in the tree.
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [lints]
 workspace = true

@@ -283,6 +283,35 @@ pub fn definitions(
     defs
 }
 
+/// Bundled-only font definitions for UI unit tests: the same family chains
+/// Linux gets from `definitions(None, None, None)`, cached once per process so
+/// tests that check layout or modal behaviour do not repeatedly read and parse
+/// macOS's multi-megabyte `SFNS.ttf` on every `egui::Context`. Chord glyph
+/// coverage in `SFNS.ttf` is pinned directly by
+/// `fonts::tests::every_macos_chord_can_be_drawn_in_the_chord_family`.
+#[cfg(test)]
+pub fn test_definitions() -> FontDefinitions {
+    static DEFS: std::sync::OnceLock<FontDefinitions> = std::sync::OnceLock::new();
+    DEFS.get_or_init(|| {
+        let mut defs = FontDefinitions::default();
+        let bundled_proportional = defs.families[&FontFamily::Proportional].clone();
+        let mut proportional = vec!["Hack".to_owned()];
+        proportional.extend(bundled_proportional);
+        let strong = proportional.clone();
+        let mut chord = defs.families[&FontFamily::Monospace].clone();
+        for name in &proportional {
+            if !chord.contains(name) {
+                chord.push(name.clone());
+            }
+        }
+        defs.families.insert(FontFamily::Name(CHORD_FAMILY.into()), chord);
+        defs.families.insert(FontFamily::Proportional, proportional);
+        defs.families.insert(FontFamily::Name(STRONG_FAMILY.into()), strong);
+        defs
+    })
+    .clone()
+}
+
 /// What a chosen font is actually capable of, measured rather than assumed.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Probe {

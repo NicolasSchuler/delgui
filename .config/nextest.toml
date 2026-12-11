@@ -20,10 +20,19 @@ filter = '(package(delgui-core) and test(/^watch::tests::/)) or binary(watch_rer
 test-group = "fsevents"
 priority = 40
 
+# Schedule the multi-threaded `git diff` / `delta` matrix and resource tests
+# first so they never trail at the end of the suite. Keep `threads-required`
+# modest (2 rather than 4/8) so nextest does not head-of-line-block the pool
+# waiting for wide slots to drain.
+[[profile.default.overrides]]
+filter = 'test(=dropping_the_marked_rows_restores_the_unmarked_rendering) or test(=every_hunk_is_marked_exactly_once_in_the_rendering) or test(=rendering_repeatedly_does_not_leak_descriptors) or test(=patch_path_matches_two_file_mode)'
+threads-required = 2
+priority = 65
+
 # Spawns 8 worker threads running concurrent `git diff` + `delta` pipelines.
 [[profile.default.overrides]]
 filter = 'test(=concurrent_renders_do_not_race_over_dev_fd_numbers)'
-threads-required = 8
+threads-required = 2
 priority = 60
 
 # Schedule the 12k-line cancellation check early so it never trails the suite.
@@ -31,6 +40,12 @@ priority = 60
 filter = 'test(=a_cancelled_render_stops_promptly_and_leaks_nothing)'
 threads-required = 2
 priority = 50
+
+# Schedule the remaining half-second tests early so they overlap with the
+# shorter unit tests instead of extending the tail.
+[[profile.default.overrides]]
+filter = 'test(=a_cancelled_child_is_killed_and_releases_its_pumps_and_descriptors) or test(=loaded_large_inputs_explain_compare_without_starting_an_automatic_render) or test(=opening_settings_starts_catalog_scan_and_completion_requests_repaint)'
+priority = 45
 
 [profile.ci]
 fail-fast = false

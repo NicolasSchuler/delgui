@@ -1,4 +1,5 @@
-//! delgui, a paste-first GUI frontend for the real delta binary.
+//! delgui, a GUI frontend for the real delta binary: paste or open two versions,
+//! see delta's diff, and merge them a difference at a time.
 //!
 //! It opens two editable panels by default and up to six; one is the reference,
 //! and each of the others is diffed against it as its own pair. Every render
@@ -40,15 +41,34 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use delgui_core::delta::{self, Delta, DeltaError};
 
+/// What `git config` needs to make delgui Git's diff and merge tool.
+///
+/// One copy, printed by `--help` and `docs/reference.md`, and checked against
+/// `docs/git.md`: the README's copy once carried a `difftool.prompt false` the
+/// others did not, and that setting changes every difftool, not only this one.
+const GIT_SETUP: &str = "\
+git config --global diff.tool delgui
+git config --global difftool.delgui.cmd 'delgui \"$LOCAL\" \"$REMOTE\"'
+git config --global merge.tool delgui
+git config --global mergetool.delgui.cmd \\
+    'delgui --mergetool \"$BASE\" \"$LOCAL\" \"$REMOTE\" \"$MERGED\"'
+git config --global mergetool.delgui.trustExitCode true
+";
+
 /// A function rather than a `const`, because the two chords in it are written
 /// the way this platform writes them -- the rule `keys::chord` applies in the
 /// app, where a `⌘` on Linux names a key that keyboard does not have.
 fn usage() -> String {
+    let (major, minor) = delta::MINIMUM_VERSION;
     format!(
         "\
-delgui — a paste-first GUI frontend for delta
+delgui — paste two versions, see the real delta diff, merge them a click at a time
 
   delgui [OPTIONS] [FILE]...
+
+  delgui                       two empty panels to paste into
+  delgui old.rs new.rs         compare two files
+  delgui --combine a.rs b.rs   build one version from both, a difference at a time
 
   --paste       load the clipboard into the first panel
   --combine     start a result panel, seeded from the first input panel
@@ -59,23 +79,22 @@ delgui — a paste-first GUI frontend for delta
   --version     print the version and exit
   -h, --help    this message
 
+Needs delta {major}.{minor} or newer and git on PATH. Rendering is done by the
+real delta binary, so your [delta] gitconfig applies.
+
 Drop a file onto a panel to load it there. In the app, {help} or the ? button
 lists every keyboard shortcut.
 
 As git's diff and merge tool:
 
-  git config --global diff.tool delgui
-  git config --global difftool.delgui.cmd 'delgui \"$LOCAL\" \"$REMOTE\"'
-  git config --global merge.tool delgui
-  git config --global mergetool.delgui.cmd \\
-      'delgui --mergetool \"$BASE\" \"$LOCAL\" \"$REMOTE\" \"$MERGED\"'
-  git config --global mergetool.delgui.trustExitCode true
-
-Rendering is done by the real delta binary, so your [delta] gitconfig applies.
+{git}
+Documentation: {docs}
 ",
         hotkey = hotkey::LABEL,
         paste = keys::paste_panel_label(),
         help = keys::help_label(),
+        git = GIT_SETUP.lines().map(|line| format!("  {line}\n")).collect::<String>(),
+        docs = concat!(env!("CARGO_PKG_REPOSITORY"), "/blob/main/docs/README.md"),
     )
 }
 
@@ -215,10 +234,11 @@ fn main() -> eframe::Result<()> {
     );
     // Git stages the file it handed over only on a zero exit, and only with
     // `trustExitCode`. Closing the window without writing the merge is a real
-    // answer -- "not resolved" -- and has to be reported as one.
-    if in_mergetool && !resolved.load(Ordering::Relaxed) {
+    // answer -- "not resolved" -- and has to be reported as one. `App::on_exit`
+    // asks the same function, for the macOS quit that never gets back here.
+    if let Some(status) = app::mergetool_exit_status(in_mergetool.then(|| resolved.load(Ordering::Relaxed))) {
         outcome?;
-        std::process::exit(1);
+        std::process::exit(status);
     }
     outcome
 }
@@ -269,5 +289,17 @@ mod tests {
     fn an_emptied_clipboard_holds_no_text_to_paste() {
         assert_eq!(super::pasteable(String::new()), None);
         assert_eq!(super::pasteable(" \n".into()).as_deref(), Some(" \n"));
+    }
+
+    /// A flag the parser accepts and `--help` never mentions is a flag nobody
+    /// finds. Whole words, because a substring test passes `-h` on the strength
+    /// of `--hotkey`.
+    #[test]
+    fn usage_names_every_flag() {
+        let usage = super::usage();
+        let words: Vec<&str> = usage.split(|c: char| c.is_whitespace() || c == ',').collect();
+        for flag in super::FLAGS {
+            assert!(words.contains(&flag), "--help does not mention {flag}:\n{usage}");
+        }
     }
 }

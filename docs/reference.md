@@ -3,35 +3,212 @@
 
 # delgui reference
 
-Every configuration option, keybinding and limit in delgui, generated from the
-source that defines them. For why the design is the way it is, see
-[`research.md`](research.md); for how to use the app, see the
-[README](../README.md).
+Every setting, shortcut, flag and limit in delgui, generated from the source that defines it. New to delgui? Start with the [guide](guide.md). For why it works the way it does, see [research.md](research.md).
 
-## Requirements
+## Concepts
 
-| | |
+- **Panel**: an editable text buffer. Type or paste into it, or load a file. delgui opens two, and you can add more up to the limit of 6.
+- **Baseline**: the panel every other panel is compared against. Click a panel's letter to choose it.
+- **Candidate**: a panel compared against the baseline. The candidate on screen is the one whose tab is selected.
+- **Comparison**: the baseline against one candidate. With more than two panels, each comparison has its own tab.
+- **Difference**: one block of changes, as Git reports it (Git calls it a *hunk*). The Show setting decides how much unchanged context surrounds it, and so how many changes one block holds.
+- **Result**: a panel you build from the others with **Combine…** and then save. Creating one makes it the baseline.
+- **Take**: copying one difference into the result, with its **Use B's version** button (named for the candidate on screen).
+
+## Keyboard
+
+Every shortcut includes ⌘ or Ctrl, so none of them fires while you type into a panel. Plain paste, undo and redo act on the focused text field. Esc closes the help overlay and the find bar. In the app, `⌘/` (`Ctrl+/` on Linux) or the **?** button lists every shortcut.
+
+### File
+
+| macOS | Linux | action |
+| --- | --- | --- |
+| `⌘O` | `Ctrl+O` | **Open a file in the candidate on screen.** If the result is on screen, choose an input panel's tab first. |
+| `⌘W` | `Ctrl+W` | **Close the window.** Unsaved panel or result text is confirmed first. |
+| `⌘Q` | `Ctrl+Q` | **Quit.** Unsaved panel or result text is confirmed first, as when closing the window. On macOS, Quit in the application menu asks too, where by default that menu item would end the app without asking. |
+
+### Compare
+
+| macOS | Linux | action |
+| --- | --- | --- |
+| `⌘Enter` | `Ctrl+Enter` | **Compare now.** Re-reads any untouched file-backed panels from disk first, like the **Compare** button. This is also how to compare panels over the [automatic comparison](#limits) limit. |
+| `⌘F` | `Ctrl+F` | **Find in the diff.** Searches the rendered rows for literal, case-sensitive text. Pressed again while the bar is open, it selects the query so typing replaces it. The count also names the context it searched. After a miss in Changes only or Some context, when no result is being built, **Search whole file** switches the Show setting to Whole file and repeats the query. Esc closes Find. |
+| `⌘G` | `Ctrl+G` | **Next match.** Wraps at the end. |
+| `⌘⇧G` | `Ctrl+Shift+G` | **Previous match.** Wraps at the start. |
+| `⌘⌥↓` | `Ctrl+Alt+Down` | **Jump to the next difference.** Works in every comparison, not only while building a result. When context joins several changes into one block, the counter also says how many changes the blocks hold; in Whole file view there is a single block. |
+| `⌘⌥↑` | `Ctrl+Alt+Up` | **Jump to the previous difference.** |
+| `⌘R` | `Ctrl+R` | **Make the candidate on screen the baseline.** Every other panel is then compared against it. |
+| `⌘⇧R` | `Ctrl+Shift+R` | **Swap the two sides.** Compares the same two panels the other way round: the baseline and the candidate on screen exchange places, so what was removed is now added. Not available while a result is being built, where the baseline is the result itself. |
+
+### Panels
+
+| macOS | Linux | action |
+| --- | --- | --- |
+| `⌘N` | `Ctrl+N` | **Add a panel.** An empty one, up to the [panel limit](#limits). |
+| `⌘⇧W` | `Ctrl+Shift+W` | **Remove the candidate on screen.** Asks first if it holds unsaved text. |
+| `⌘⇧V` | `Ctrl+Shift+V` | **Paste into a fresh panel.** Into the first empty panel, adding one if all are occupied and there is room. Its comparison is then shown, unless it is the baseline. Works while you are typing in a panel, too: the text goes to the fresh panel, not the focused one. |
+| `⌘1…6` | `Ctrl+1…6` | **Show that panel's diff.** Against the baseline. One shortcut per panel, matching the panel limit. |
+
+### Result
+
+| macOS | Linux | action |
+| --- | --- | --- |
+| `⌘S` | `Ctrl+S` | **Save the result to a file.** The first save asks where, starting in the shared folder of the file-backed inputs when there is one. With `--mergetool` this writes MERGED and answers Git; saving an unchanged starting result there first asks for confirmation. |
+| `⌘⇧S` | `Ctrl+Shift+S` | **Save the result as a new file.** Asks where, starting from the result's current file once it has one. With `--mergetool` it is labelled **Export copy…** and starts beside Git's MERGED file with a copy name such as `notes.copy.txt`: choosing anywhere else exports a copy without changing where later saves go or marking the conflict resolved, and choosing MERGED itself writes it and resolves the conflict. |
+| `⌘⇧Enter` | `Ctrl+Shift+Enter` | **Take the current difference into the result.** While building a result, takes the selected difference from the candidate on screen. |
+| `⌘Z` | `Ctrl+Z` | **Undo the last take.** Ignored while a text field has focus, where it is that field's own undo. |
+| `⌘⇧Z` | `Ctrl+Shift+Z` | **Redo the last take.** |
+
+### View
+
+| macOS | Linux | action |
+| --- | --- | --- |
+| `⌘⌥S` | `Ctrl+Alt+S` | **Side by side.** Toggles old and new in two columns instead of one. |
+| `⌘L` | `Ctrl+L` | **Line numbers.** Toggles line numbers beside each line. |
+| `⌘⇧L` | `Ctrl+Shift+L` | **Wrap long lines.** Toggles wrapping long lines instead of cutting them off at the column edge. |
+| `⌘\` | `Ctrl+\` | **Wrap long lines (alternate).** Same as `⌘⇧L` (`Ctrl+Shift+L` on Linux). |
+| `⌘,` | `Ctrl+,` | **Settings.** Opens or closes the settings drawer. |
+| `⌘/` | `Ctrl+/` | **Keyboard shortcuts.** Opens or closes the overlay listing every shortcut and gesture. |
+
+Extra Shift or Alt modifiers are accepted for `/` and `\`, which some keyboard layouts need to type them. On macOS layouts that need Option for `\`, use `⌘⇧L` for Wrap.
+
+### Mouse
+
+| gesture | what it does |
 | --- | --- |
-| `delta` | 0.18 or newer, on `PATH` |
-| `git` | any version, on `PATH` |
+| drop | load files into the panels you drop them on |
+| click A, B, … | make that panel the baseline the others are compared against |
+| ⋯ | open, reload, follow on disk, clear, remove |
+| `Combine…` | build a result you can take differences into |
+| `Copy diff` | copy the current comparison as a unified diff, including panel names, removed lines (`-`) and added lines (`+`), with the selected context and ignores |
 
-delta is a hard dependency. It is found by plain `PATH` lookup — there is no config key, no environment override and no bundled copy — and `delta --version` is parsed at startup. Git is required because delgui runs its own `git diff --no-index` step before every render rather than letting delta shell out to one.
+### Clipboard capture from other apps
 
-If either is missing, delgui prints to stderr and exits 1. It also shows a dialog when stderr is not a terminal, which is how a double-clicked app gets to say why.
+Start delgui with `--hotkey` to capture the clipboard while another app has focus. While delgui is running, press `⌘⇧D` on macOS or `Super+Shift+D` in a Linux X11 session to bring delgui forward and paste into a fresh panel. The shortcut works only while delgui is running; it cannot start the app.
 
-| condition | what happens |
+If the global shortcut is unavailable, including on Wayland, use `⌘⇧V` on macOS or `Ctrl+Shift+V` on Linux with delgui focused. delgui shows a message if it cannot register the global shortcut.
+
+## Settings
+
+Open the settings drawer with `⌘,` (`Ctrl+,` on Linux) or the **Settings** button. Every setting is remembered across restarts; see [Settings file and privacy](#settings-file-and-privacy).
+
+### Appearance
+
+| setting | choice | what it does |
+| --- | --- | --- |
+| Theme | System, the default | Follow the OS, and keep following it when it changes. |
+| Theme | Light | Stay light whatever the OS is doing. |
+| Theme | Dark | Stay dark whatever the OS is doing. |
+| Interface | any installed font family; System Font on macOS and Hack (bundled) on Linux by default | The font of labels and controls. A font file that cannot be read is refused when you pick it, because loading it would crash the app a moment later. |
+| Interface size | 10–20 pt; 13 pt by default | The text size of labels and controls. |
+| Diff | any installed font family; Hack (bundled) by default | The font of the diff. Measured when you pick it: a family that is not really monospaced is flagged, because delta lays its output out in columns, and so is one without double-width CJK, where lines containing CJK drift. |
+| Diff size | 9–24 pt; 12.5 pt by default | The text size of the diff, which also decides how many columns fit. |
+
+Theme sets delta's colours as well as the window's, so the diff cannot disagree with the window around it.
+
+### Syntax
+
+| setting | choice | what it does |
+| --- | --- | --- |
+| Theme | any theme `delta --list-syntax-themes` lists, each labelled light or dark; by default from your gitconfig, or delta's own default when gitconfig is off | The colours of the code. Picking a theme made for the other appearance offers a one-click switch to match, rather than leaving a light diff on dark chrome. |
+
+### Differences
+
+These decide what counts as a difference. Whatever is left out is printed beside the difference count, and on the "no differences" screen, which would otherwise read as "these files are the same" when it means "the same apart from whitespace".
+
+| setting | choice | what it does |
+| --- | --- | --- |
+| Show | Changes only (0 lines) | Only the changed lines, so each independent change is its own difference. |
+| Show | Some context (3 lines), the default | Unchanged lines around each change, as many as Git shows by default. |
+| Show | Whole file | The entire file, with the changes marked. |
+| Whitespace | Exact, the default | Every space is a difference. Git's default. |
+| Whitespace | Ignore amount | Changed indentation and trailing spaces are not differences, but space added where there was none still is. Git's `-b` (`--ignore-space-change`). |
+| Whitespace | Ignore all | Whitespace is never a difference, indentation included. Git's `-w` (`--ignore-all-space`). |
+| Ignore blank lines | on or off; off by default | A change that only adds or removes blank lines is not a difference. Git's `--ignore-blank-lines`. |
+| Ignore Windows line endings | on or off; off by default | A file saved with Windows line endings no longer differs on every line from the same file saved with Unix ones. Git's `--ignore-cr-at-eol`. |
+| Ignore lines matching | a regular expression; empty by default | A change whose lines all match, such as a timestamp or a build number, is not a difference. Applied when you leave the field. Git's `--ignore-matching-lines`. |
+
+While a result is being built, all of these except Show are off and Show is Changes only: a take copies a difference's lines exactly, so nothing may be left out of one. Your settings are untouched; see [Forced while building a result](#forced-while-building-a-result).
+
+### delta
+
+| setting | choice | what it does |
+| --- | --- | --- |
+| Highlight | Characters, the default | Only the characters that actually differ are picked out, because a one-character change is the one a reader is most likely to miss. delta's `--word-diff-regex=.`. |
+| Highlight | Words | A changed word is marked whole. delta's own default, `--word-diff-regex=\w+`. |
+| Highlight | Whole lines | Nothing is picked out within a line: removed and added lines are coloured as wholes, the way `diff` has always looked. delta's `--max-line-distance=0`. |
+| Hunk headers | on or off; off by default | On: delta's header above each difference, a boxed line number unless your gitconfig styles it otherwise. Off: no header, since the panel headers already say what is being compared. While a result is being built, each header is replaced by the control that takes it. |
+| Use my `[delta]` gitconfig | on or off; on by default | On: your gitconfig's `[delta]` settings and `DELTA_FEATURES` apply, as in your terminal. Off: delta's own defaults, and a diff that does not depend on your gitconfig or on the folder delgui was started in. |
+| Feature presets | one checkbox per `[delta "name"]` section, plus anything named in `delta.features`; seeded from your gitconfig on first run | Which presets apply. Unticking every box turns them all off. Listed only while gitconfig is on. |
+
+Highlight colours part of a changed line and never decides which lines are changed. That is why it is here and not under Differences, and why it stays as you set it while a result is being built.
+
+If your gitconfig turns on side-by-side, or line numbers in the unified view, delta has no flag to turn them off again. So switching one of those off in the toolbar also turns off **Use my `[delta]` gitconfig**, and delgui says so; turning it back on restores the presets you had ticked. Numbers off in side-by-side view, and both positions of Wrap, work either way, because delgui can state them to delta outright.
+
+## Toolbar
+
+| control | default | what it does |
+| --- | --- | --- |
+| Compare | — | Re-reads untouched file-backed panels and compares now. It reads **Rendering…** while a render runs. |
+| Side by side | on | Old and new in two columns, not one. |
+| Numbers | on | Line numbers beside each line. |
+| Wrap | on | Side-by-side view shows up to 8 continuations per line and marks longer lines as truncated. Off truncates at the column edge. Unified view scrolls horizontally. |
+| + Panel | — | Adds an empty panel. |
+| Settings | — | Opens or closes the settings drawer. |
+| ? | — | Opens or closes the list of shortcuts and gestures. |
+
+There is no width control. delta lays its output out to a number of columns, so delgui works out how many columns of the diff font fit the window and renders again once a resize settles.
+
+## Panel and result controls
+
+### Per-panel
+
+| control | where | what it does |
+| --- | --- | --- |
+| Syntax | the chip in each panel's header | The syntax delta highlights with: the file's extension, a guess from the content, or `prose`, which is left unhighlighted. Click it to enter a file extension such as `rs`, or choose **Detect automatically**. Every panel reaches delta as a snapshot without a file name, so a value you type wins over the file's extension. A comparison uses the candidate's chip, or the baseline's when the candidate has none. |
+| Open… | the panel's ⋯ menu | Loads a file into this panel. |
+| Make baseline | the panel's ⋯ menu, on any panel but the baseline | Compares every other panel against this one. |
+| Reload from disk | the panel's ⋯ menu, file-backed panels only | Reads the file again. |
+| Discard my edits | the panel's ⋯ menu, edited file-backed panels only | Throws away your typing and reloads the file. |
+| Follow changes on disk | the panel's ⋯ menu, file-backed panels only | Reloads and compares again whenever the file is saved. What `--watch` turns on. Not remembered across restarts. |
+| Clear panel | the panel's ⋯ menu | Empties the panel. |
+| Remove panel | the panel's ⋯ menu, with more than two panels | Removes the panel. |
+
+Typing into a file-backed panel marks it edited, and from then on your text, not the file, is what gets compared. The panel header shows tags such as these:
+
+| tag | meaning |
 | --- | --- |
-| `delta` is not on PATH | Fatal. delgui names the two install commands and exits; it does not substitute a renderer of its own. |
-| delta is older than the floor | Fatal, naming the version found. |
-| `delta --version` said something unparseable | Fatal. |
-| delta refused the patch | Reported in a banner; the previous diff stays on screen. |
-| `git` is not on PATH | Fatal. Every render owns a `git diff --no-index` step, so Git is part of the pipeline, not an optional extra. |
-| `git diff --no-index` refused | Reported in a banner. Exit 1 *with* a patch means the inputs differ and is not an error. |
-| a child outran its timeout | The process group is killed and the failure is reported, suggesting Changes only or smaller inputs. |
-| a child outran the output cap | Reported rather than buffered. |
-| the panels changed while a render ran | Not reported. The render is abandoned, its process group killed, and a render of the panels as they are now takes its place. |
+| BASELINE | Every other panel is compared against this one. |
+| EDITED | The text here no longer matches the file. What you see is what gets compared. |
+| FOLLOWING | Changes saved to this file on disk are reloaded automatically. |
+| FOLLOW PAUSED | Following is paused while this panel has edits, so a disk change cannot overwrite them. |
+| CHANGED ON DISK | The file was written to after you edited this panel. Your text is what gets compared; Discard my edits loads the newer file. |
+| RELOAD FAILED | The file could not be reloaded. The previous snapshot is still here; Reload from disk retries it. |
+| NOT TEXT | Git handed over a file that is not text, so there is nothing to show on this side. |
 
-If delta or Git cannot be started at all, or its output cannot be read, that is reported the same way: fatally at startup, in the banner during a render.
+Language detection leans towards answering "don't know": prose is a normal thing to paste, delta renders it fine unhighlighted, and prose sprayed with syntax colour is worse than prose left plain.
+
+### Result panel
+
+The result sits in its own band, with **Save** (**Save…** before the first save) and **Copy**. Its ⋯ menu holds:
+
+- **Save as…**, once the result has a file (**Export copy…** under `--mergetool`)
+- the placement, below
+- the panels to start over from, and **Start empty**
+- **Stop building**, which puts the take controls away and keeps the text
+- **Remove the result panel**, when there are more than two panels
+
+### Result placement
+
+Which edge of the window the result panel takes. It is forced to Bottom in a window narrower than 760 px.
+
+| placement | what it does |
+| --- | --- |
+| Bottom, the default | A band under the diff. Costs the diff no width, which is the scarce dimension in a side-by-side view. |
+| Left | A full-height column on the left, under the same half of the diff the result's own text appears in. |
+| Right | A full-height column on the right. About eleven columns of diff at a 1600 px window, for the whole result at once. |
+
+Each placement remembers its own size, since a height dragged at the bottom is not a width at the side.
 
 ## Command line
 
@@ -39,22 +216,24 @@ If delta or Git cannot be started at all, or its output cannot be read, that is 
 delgui [OPTIONS] [FILE]...
 ```
 
-| flag | takes | what it does |
-| --- | --- | --- |
-| `--paste` |  | Load the clipboard into the first panel at startup. If the clipboard holds no text, nothing is loaded and the window says so. |
-| `--combine` |  | Start with a result panel, seeded from the first input panel, ready to take differences into. Non-empty clipboard text loaded with --paste takes that panel before files do. |
-| `--watch` |  | Follow every file given on the command line. The panel header shows when following is active, paused by local edits, or a reload failed. |
-| `--hotkey` |  | Enable clipboard capture from other apps while delgui runs on macOS or Linux X11. If registration fails, delgui shows a message in the window. See [Keyboard](#keyboard) for the shortcuts. |
-| `--mergetool` | `BASE LOCAL REMOTE MERGED` | Resolve a merge conflict for Git. Exactly four paths, bound by position. |
-| `--version` |  | Print `delgui` and its version to stdout and exit 0, without looking for delta or Git. |
-| `--help` |  | Print usage to stdout and exit 0. |
-| `-h` |  | Same as `--help`. |
+| flag | what it does |
+| --- | --- |
+| `--paste` | Load the clipboard into the first panel at startup. If the clipboard holds no text, nothing is loaded and the window says so. |
+| `--combine` | Start with a result panel, seeded from the first input panel, ready to take differences into. With `--paste`, non-empty clipboard text takes that first panel before any file does. |
+| `--watch` | Follow every file given on the command line, so a save on disk reloads its panel and updates the comparison. The panel header shows when following is active, paused by your edits, or a reload failed. |
+| `--hotkey` | Turn on [clipboard capture from other apps](#clipboard-capture-from-other-apps), on macOS or in a Linux X11 session. If the shortcut cannot be registered, the window says so. |
+| `--mergetool BASE LOCAL REMOTE MERGED` | Resolve a merge conflict for Git. Exactly four paths, bound by position; see [Use with Git](#use-with-git). |
+| `--version` | Print `delgui` and its version to stdout and exit 0, without looking for delta or Git. |
+| `--help` | Print usage to stdout and exit 0. |
+| `-h` | Same as `--help`. |
 
-Every flag is a plain boolean: there is no `--flag=value` form and no `--` separator. An unrecognised argument beginning with `-` is an error — usage goes to stderr and the exit status is 2 — rather than being ignored, because a silently dropped `--wach` starts an app that never watches.
+Flags take no values: there is no `--flag=value` form and no `--` separator, and `--mergetool`'s four paths are ordinary file arguments. An unrecognised argument beginning with `-` is an error — usage goes to stderr and the exit status is 2 — rather than being ignored, because a silently dropped `--wach` starts an app that never watches.
 
-Remaining arguments are file paths. They fill panels from the first empty one, adding panels as needed up to the limit of 6; files beyond it are not loaded and the window names them. A file larger than 4 MB is refused, and so is a folder: delgui compares one pair of files at a time, so under Git use `git difftool` without `--dir-diff`.
+Remaining arguments are file paths. They fill panels from the first empty one, adding panels as needed up to the limit of 6; files beyond it are not loaded and the window names them. A file larger than 4 MB is refused, and so is a folder.
 
-### As Git's diff and merge tool
+## Use with Git
+
+These commands make delgui the tool `git difftool` and `git mergetool` open. How each window behaves, and what to do in it, is in [Use delgui with Git](git.md).
 
 ```sh
 git config --global diff.tool delgui
@@ -65,11 +244,11 @@ git config --global mergetool.delgui.cmd \
 git config --global mergetool.delgui.trustExitCode true
 ```
 
-Git difftool labels each filename **Before** or **After**. When Git reports an added or deleted file, the missing version is labelled **Absent before** or **Absent after** beside the filename.
-
 `--mergetool` takes exactly four paths and binds them **by position**, because an empty ancestor is an ordinary both-sides-added conflict and must not be filled in by "the first empty panel". BASE, LOCAL and REMOTE become panels; MERGED is the write target and never a panel.
 
-The result is seeded from the ancestor, not from Git's half-merged file — seeding from that would mean diffing against its conflict markers — so each side arrives as differences to take. Before the first save to MERGED, an unchanged starting result with no take history requires an explicit **Save unchanged result** confirmation. Cancel preserves Git's conflict file. Exporting a copy elsewhere does not resolve Git.
+The result is seeded from the ancestor, not from Git's half-merged file — seeding from that would mean diffing against its conflict markers — so each side arrives as differences to take.
+
+### Exit status
 
 The exit status is the answer Git acts on under `trustExitCode`:
 
@@ -80,272 +259,146 @@ The exit status is the answer Git acts on under `trustExitCode`:
 
 When MERGED holds the saved result, the status says to close the window to return to Git. Editing the result or changing the saved file on disk updates that status.
 
-## Settings
+## Settings file and privacy
 
-Opened with the settings chord. Everything here is remembered across restarts.
+delgui remembers your preferences and nothing you compare.
 
-### Appearance
-
-| option | values | default | effect |
-| --- | --- | --- | --- |
-| Theme | System · Light · Dark | System | Sets the window's appearance **and** delta's, so the diff cannot disagree with the chrome around it. |
-| Interface font | any installed family | the system UI font on macOS, egui's bundled stack elsewhere | Chosen fonts are parsed before use, because epaint panics on unparseable font data one frame later. |
-| Interface size | 10–20 pt | 13 pt | |
-| Diff font | any installed family | delta's own monospace stack | Measured after selection: a family that is not really monospaced is flagged, since delta lays its output out in columns. |
-| Diff size | 9–24 pt | 12.5 pt | |
-
-Sizes are clamped on load as well as in the UI, so a hand-edited settings file cannot produce a window with 2 pt text and no way back to the control that fixes it.
-
-Each theme choice in full:
-
-| choice | delta is told | meaning |
-| --- | --- | --- |
-| System | whichever the OS currently is | Follow the OS, and keep following it when it changes. |
-| Light | `--light` | Stay light whatever the OS is doing. |
-| Dark | `--dark` | Stay dark whatever the OS is doing. |
-
-delta picks its plus and minus backgrounds by querying the terminal, which a GUI does not have, so the app states the answer. This is a separate axis from the syntax theme, and getting it wrong is how you end up with a light diff on dark chrome.
-
-### Syntax
-
-| option | values | default | maps to |
-| --- | --- | --- | --- |
-| Theme | whatever `delta --list-syntax-themes` reports, each labelled light or dark | from your gitconfig, or delta's own default when inheritance is off | `--syntax-theme=NAME` |
-
-A syntax theme's darkness is a separate axis from the window's. Picking one that disagrees offers a one-click switch rather than silently producing a light diff on dark chrome.
-
-### Differences
-
-These reach the `git diff` step and never delta's argv.
-
-| option | values | default | maps to |
-| --- | --- | --- | --- |
-| Show | Changes only (0 lines) · Some context (3 lines) · Whole file (the file) | Some context | `--unified=N` |
-| Whitespace | Exact · Ignore amount · Ignore all | Exact | nothing · `--ignore-space-change` · `--ignore-all-space` |
-| Ignore blank lines | on · off | off | `--ignore-blank-lines` |
-| Ignore Windows line endings | on · off | off | `--ignore-cr-at-eol` |
-| Ignore lines matching | a regular expression | empty | `--ignore-matching-lines=PATTERN`, as one argument so a leading dash stays part of the pattern |
-
-Context widths in full:
-
-| choice | context | meaning |
-| --- | --- | --- |
-| Changes only | 0 lines | Only the changed lines, so each independent change is its own difference. |
-| Some context | 3 lines | Git's own default. |
-| Whole file | the file | The entire file with the changes marked. Large enough to cover any file the panel size limit admits. |
-
-Whitespace settings in full:
-
-| choice | meaning |
+| platform | file |
 | --- | --- |
-| Exact | Every space is a difference. Git's default. |
-| Ignore amount | `-b`. A line that gained indentation is still reported. |
-| Ignore all | `-w`. Whitespace anywhere, indentation included. |
+| macOS | `~/Library/Application Support/delgui/app.ron` |
+| Linux | `~/.local/share/delgui/app.ron`, or `$XDG_DATA_HOME/delgui/app.ron` when that is set |
 
-An ignore is never invisible: what is being left out is printed beside the difference count, and on the "no differences" screen — which would otherwise read as "these files are the same" when it means "the same apart from whitespace".
+It is a plain-text RON file, written when you quit and every 30 seconds while delgui runs. Window size and position are kept beside it in `window.ron`.
 
-All four are forced off while a result is being built. A take copies a difference's lines exactly, and the check that makes a take correct requires the regions between differences to be identical on both sides — which is precisely what an ignore makes false. They are forced for that render only; the saved setting is untouched.
+**To reset every preference**, quit delgui, then delete `app.ron`; delete `window.ron` too to forget the window's size and position. The next start uses the defaults.
 
-### delta
-
-| option | values | default | maps to |
-| --- | --- | --- | --- |
-| Highlight | Characters · Words · Whole lines | Characters | `--word-diff-regex=.` · `--word-diff-regex=\w+` · `--max-line-distance=0` |
-| Hunk headers | on · off | off | off is `--hunk-header-style=omit` |
-| Use my `[delta]` gitconfig | on · off | on | off is `--no-gitconfig`, plus environment scrubbing |
-| Feature presets | one checkbox per `[delta "name"]` section, plus anything named in `delta.features` | seeded from your gitconfig on first run | `--features="a b c"`, emitted even when empty so that unticking everything genuinely disables them |
-
-Highlight granularity in full:
-
-| choice | meaning |
+| field | holds |
 | --- | --- |
-| Characters | `--word-diff-regex=.`. One character is one token, so only the characters that actually differ are picked out. The default: a one-character change is the one a reader is most likely to miss. |
-| Words | `--word-diff-regex=\w+`, delta's own default. A changed word is marked whole. |
-| Whole lines | `--max-line-distance=0`. No within-line diff at all; removed and added lines are coloured as wholes, the way `diff` has always looked. |
+| `theme` | Appearance › Theme |
+| `ui_font` | Appearance › Interface |
+| `ui_font_strong` | the heavier cut of the interface font, when its family has one |
+| `mono_font` | Appearance › Diff |
+| `ui_pt` | Appearance › Interface size |
+| `mono_pt` | Appearance › Diff size |
+| `side_by_side` | Toolbar › Side by side |
+| `line_numbers` | Toolbar › Numbers |
+| `wrap` | Toolbar › Wrap |
+| `hunk_headers` | delta › Hunk headers |
+| `context` | Differences › Show |
+| `whitespace` | Differences › Whitespace |
+| `granularity` | delta › Highlight |
+| `ignore_blank_lines` | Differences › Ignore blank lines |
+| `ignore_cr_at_eol` | Differences › Ignore Windows line endings |
+| `ignore_matching` | Differences › Ignore lines matching |
+| `syntax_theme` | Syntax › Theme |
+| `inherit_gitconfig` | delta › Use my `[delta]` gitconfig |
+| `features` | delta › Feature presets |
+| `settings_open` | whether the settings drawer was open; it starts closed |
+| `result_placement` | the result's placement |
 
-It is a delta flag and it colours part of a changed line, rather than deciding which lines are changed — which is why it is here and not under *differences*, and why it is left exactly as set while a result is being built. The two flags behind it are independent in delta: `--max-line-distance` decides whether a removed/added pair is refined at all, `--word-diff-regex` what a token is. Each choice states only the one that defines it, so a `max-line-distance` set in your own gitconfig keeps working.
+**Not saved: panel contents, panel paths, which panel is the baseline, which comparison is shown, per-panel follow flags, the find query, the result, or the undo history.** This is the point rather than an omission — delgui exists partly so that text you would not paste into a web diff can still be diffed, and writing that text to a settings directory every 30 seconds would quietly undo it. Only an explicit Save writes a result to disk.
 
-Turning off gitconfig inheritance is the only way to get output that does not depend on your gitconfig or working directory: delta ignores `GIT_CONFIG_GLOBAL`. The toolbar preserves inheritance unless switching off a mode requires negating an inherited setting that delta cannot override: side-by-side, or line numbers in unified view. It announces that exception. Numbers off in side-by-side has an explicit override. Wrap sets its own wrapping limit in both positions.
+Unknown and missing fields are tolerated, so an older file keeps working. An unreadable file is backed up as `app.unreadable.ron` (or a numbered copy if that name is taken) before delgui replaces it; the window reports the damage and uses defaults. Text sizes outside the supported range are corrected with a notice, so a hand-edited file cannot produce a window with 2 pt text and no way back to the control that fixes it. Two more repairs happen on load, each announced: a saved syntax theme the installed delta no longer lists is dropped, and a saved feature preset your gitconfig no longer defines is disabled. A font that is missing or no longer readable falls back rather than crashing.
 
-## Toolbar
+Each save locks, rereads and atomically replaces the file, keeping preferences this window left alone, so two windows do not undo each other's changes.
 
-| control | default | maps to |
-| --- | --- | --- |
-| Side by side | on | `--side-by-side` |
-| Numbers | on | `--line-numbers`. Off in side-by-side empties `--line-numbers-left-format` and `--line-numbers-right-format` instead, because delta has no `--no-line-numbers` and `--line-numbers=false` exits 2 |
-| Wrap | on | Side-by-side view shows up to 8 continuations per line and marks longer lines as truncated. Off truncates at the column edge. Unified view scrolls horizontally. |
-| Columns | 120 at startup | `--width=N`, recomputed from the window's pixel width and the glyph width, debounced by 120 ms |
+## Requirements and errors
 
-Width is a column count, not a pixel measurement: delta lays its whole output out against it, so a resize is a re-render.
-
-## Options outside the drawer
-
-### Result placement
-
-In the result band's ⋯ menu. Forced to Bottom below a 760 px window.
-
-| choice | meaning |
+| tool | version |
 | --- | --- |
-| Bottom | A band under the diff. Costs the diff no width, which is the scarce dimension in a side-by-side render. |
-| Left | A full-height column on the left, under the same half of the diff the result's own text appears in. |
-| Right | A full-height column on the right. About eleven columns of diff at a 1600 px window, for the whole result at once. |
+| `delta` | 0.18 or newer, on `PATH` |
+| `git` | on `PATH`; **Ignore lines matching** needs 2.30 or newer |
 
-The default is Bottom. Each placement has its own panel identity, since a height dragged at the bottom is not a width at the side.
+delgui looks both up on `PATH` when it starts. There is no setting or environment variable for another location and no bundled copy, and delgui never substitutes a renderer of its own. Git is needed because delgui runs `git diff` itself before every render. See [install.md](install.md#install-delta) to install delta, and [why a copy started from Finder may not find it](install.md#start-delgui-from-a-terminal-on-macos).
 
-### Per-panel
+If either is missing, delgui prints why to stderr and exits 1. Started without a terminal, it shows the same message in a dialog.
 
-| control | where | notes |
+| condition | what happens |
+| --- | --- |
+| `delta` is not on `PATH` | delgui names two ways to install it, `brew install git-delta` and `cargo install git-delta`, and exits. |
+| delta is older than the version above | delgui names the version it found and exits. |
+| `delta --version` prints something delgui cannot read | delgui exits. |
+| delta refuses the patch | Reported in a banner; the previous diff stays on screen. |
+| `git` is not on `PATH` | delgui says so and exits. Every comparison runs `git diff` first, so Git is required, not optional. |
+| `git diff` fails | Reported in a banner. |
+| delta or Git takes longer than its [timeout](#limits) | The render is stopped and reported, suggesting Changes only or smaller inputs. |
+| delta or Git produces more output than its [cap](#limits) | Reported, rather than read into memory. |
+| the panels change while a render runs | Nothing is reported: that render is abandoned, and a render of the panels as they are now takes its place. |
+| delta or Git cannot be started, or its output cannot be read | Fatal at startup; reported in a banner during a render. |
+
+## Limits
+
+| limit | value | why |
 | --- | --- | --- |
-| Syntax | the chip under each panel | The file's extension, a sniff of the content, or `prose`. Click to enter a file extension such as `rs`; becomes `--default-language=rs`. delta uses it as a fallback when it cannot infer syntax from the right-hand path. |
-| Follow changes on disk | the panel's ⋯ menu | File-backed panels only, and what `--watch` presets. Not remembered across restarts. |
+| Panels | 6 | delta compares two things at a time; more panels means more comparisons against one baseline, and past a handful the columns are too narrow to read. |
+| Panel size | 4 MB | Beyond this delta is the bottleneck: about 0.8 s at 2 MB, producing roughly seven times its input in terminal colour codes. A larger file is refused rather than left to hang. |
+| Automatic comparison | up to 1 MB of combined input | Above this, loading and editing wait for **Compare**, so typing is not held up by renders. |
+| Undo history | 100 takes or 64 MB | Snapshots of a result that may be megabytes, so it is bounded twice. |
+| Timeout for Git and delta | 15 s, plus 8 s per MB of input | A render that would otherwise hang is stopped. The input is the two panels for Git and the patch for delta, which is what grows when the two panels differ a lot. |
+| Output from Git and delta | 128 MiB on stdout, 1 MiB on stderr | More is reported as a failure rather than read into memory. |
 
-Language detection is deliberately biased towards answering "don't know": prose is a normal thing to paste, delta renders it fine unhighlighted, and prose sprayed with syntax colour is worse than prose left plain.
+## Appendix: how delgui runs delta
 
-## What is always passed
+You do not need this to use delgui. It records what delgui passes to Git and delta and why, for comparing its output with your terminal's. The settings drawer's *render pipeline* section shows the same command for the comparison on screen, with **Copy pipeline shape**.
 
-With everything at its default, the pipeline is:
+### The pipeline
+
+With every setting at its default, in a dark window, delgui runs:
 
 ```
-git --no-pager diff --no-index --no-color --no-ext-diff --no-textconv --unified=3 A B | delta --paging=never --width=120 --file-style=omit --line-numbers --wrap-max-lines=8 --word-diff-regex=. --features=
+git --no-pager diff --no-index --no-color --no-ext-diff --no-textconv --unified=3 A B \
+  | delta --paging=never --width=120 --file-style=omit --side-by-side --line-numbers \
+          --wrap-max-lines=8 --hunk-header-style=line-number \
+          --hunk-header-decoration-style=none --hunk-label=␟ --dark --word-diff-regex=. \
+          --features=
 ```
+
+A and B are the two panels. Each reaches Git as an in-memory pipe (`/dev/fd/N`), never as a temporary file. delgui runs the diff step itself and pipes Git's patch into delta, rather than letting delta's two-file mode run `git diff`, so it knows exactly which differences it is showing. The rendering matches what delta's two-file mode draws, as [research.md](research.md) §7 and §16 record. Git exits 1 when the inputs differ, which is not an error when a patch came back.
 
 | argument | why |
 | --- | --- |
 | `--no-pager diff --no-index` | Two paths that are not in a repository. |
 | `--no-color` | Colour would arrive inside the text about to be parsed. Git suppresses it off a terminal, but `color.diff = always` overrides that. |
 | `--no-ext-diff` `--no-textconv` | Never run a configured helper against private panel content. |
+| `--unified=3` | The Show setting: 0 for Changes only, 3 for Some context, and 1000000 for Whole file, which covers any file the panel size limit admits. |
+| `--ignore-space-change`, `--ignore-all-space`, `--ignore-blank-lines`, `--ignore-cr-at-eol`, `--ignore-matching-lines=PATTERN` | The Differences settings, each only when on. They reach Git's diff step and never delta. The pattern is one argument, so a leading dash stays part of it. |
 | `--paging=never` | There is no pager. |
+| `--width=120` | The number of columns of the diff font that fit the window, worked out from its pixel width and the glyph width, starting from 120. delta lays its whole output out against it, so a resize is a re-render, debounced by 120 ms. |
 | `--file-style=omit` | There is one "file" in a two-buffer comparison and the app draws its own headers. |
-| `--hunk-label=…` | One marked row per hunk, so the app can say where each difference was drawn. Set on every render, not only while merging, because Previous/Next change and the "n of m" counter need it too. The marks are taken back out before drawing. |
-| `--width=120` | Replaced by the live column count. |
-| `--unified=3` | Replaced by the Show setting. |
+| `--side-by-side` | The Side by side toggle. |
+| `--line-numbers` | The Numbers toggle. Off in side-by-side view passes `--line-numbers-left-format=` and `--line-numbers-right-format=` instead: delta forces numbers on in that layout, has no `--no-line-numbers`, and `--line-numbers=false` exits 2. |
+| `--wrap-max-lines=8` | The Wrap toggle: 8 when on, 0 when off. Both positions are stated, so wrapping never depends on your gitconfig. |
+| `--hunk-header-style=line-number` | Passed while Hunk headers is off. delgui needs one row to find per difference, so delta draws the smallest header it can and delgui removes it before drawing; the result matches `--hunk-header-style=omit` exactly. With Hunk headers on, no style is passed and delta draws its own header, or your gitconfig's. |
+| `--hunk-header-decoration-style=none` | Passed with the style above, so the header row being removed carries no box or rule. |
+| `--hunk-label=␟` | One marked row per difference, so the app can say where each one was drawn. Set on every render, not only while building a result, because Previous change, Next change and the "n of m" counter need it too. The marks are taken back out before drawing. With Hunk headers on, the kept header's decoration comes out as wide as the label made it. |
+| `--dark` or `--light` | The window's theme: Light, Dark, or under System whichever the OS currently is. delta picks its plus and minus backgrounds by querying the terminal, which a GUI does not have, so delgui states the answer. This is a separate axis from the syntax theme, and getting it wrong is how you end up with a light diff on dark chrome. |
+| `--syntax-theme=NAME` | The Syntax theme setting, when one is chosen. |
+| `--default-language=EXT` | The syntax chip of the candidate on screen, or else the baseline's, when either has one. delta infers syntax from the right-hand file name, and panels reach it as `/dev/fd/N` snapshots with no name to infer from, so this is always what decides the syntax. |
+| `--word-diff-regex=.` | The Highlight setting: `--word-diff-regex=.`, `--word-diff-regex=\w+` or `--max-line-distance=0`. The two flags are independent in delta: `--max-line-distance` decides whether a removed and added pair is refined at all, `--word-diff-regex` what a token is. Each choice states only the one that defines it, so a `max-line-distance` set in your own gitconfig keeps working. |
+| `--features=` | The ticked feature presets, separated by spaces. Passed even when empty, so that unticking everything genuinely disables them: without it, `delta.features` and `DELTA_FEATURES` would apply. Left out when gitconfig is off and nothing is ticked. |
+| `--no-gitconfig` | Use my `[delta]` gitconfig, when off. delta's output also depends on the folder it runs in, which picks up a repository's own `[delta]` section; this flag is the only way to rule both out, because delta ignores `GIT_CONFIG_GLOBAL`. |
+
+`--hunk-header-style=line-number` is stated even though it is delta's default, because a `[delta]` section can set the style to `omit`, and then there would be no row to find.
 
 ### Forced while building a result
 
 Set for that render only, never written to the saved settings.
 
-| forced | to | why |
+| setting | forced to | why |
 | --- | --- | --- |
-| Context | 0 lines | At Git's default of three, a thirteen-line file with four independent changes comes back as a *single* hunk — one button for the whole file. |
-| All four ignores | off | A take splices a difference's lines wholesale, and the correctness check requires the regions between differences to be identical on both sides. |
-| Hunk headers | off | Merge mode draws its own control row where the header was. |
-| Diff shape | `--diff-algorithm=myers --no-indent-heuristic` | A take is a pair of line ranges, so merge mode owns the structure it splices from. A plain render must *not* pin this: `diff.indentHeuristic` is on by default, it decides whether an added function arrives whole or split mid-comment, and delta's own two-file mode honours it. |
+| Show | Changes only (0 lines) | At Git's default of three, a thirteen-line file with four independent changes comes back as a *single* hunk — one button for the whole file. |
+| Whitespace | Exact | A take splices a difference's lines wholesale, and the check that makes every take correct requires the regions between differences to be identical on both sides — which is precisely what an ignore makes false. |
+| Ignore blank lines | off | The same reason as Whitespace. |
+| Ignore Windows line endings | off | The same reason as Whitespace. |
+| Ignore lines matching | empty | The same reason as Whitespace. |
+| Hunk headers | off | The result draws its own control row where the header was. |
+| Diff shape | `--diff-algorithm=myers --no-indent-heuristic` | A take is a pair of line ranges, so building a result owns the structure it splices from. A plain render must *not* pin this: `diff.indentHeuristic` is on by default, it decides whether an added function arrives whole or split mid-comment, and delta's own two-file mode honours it. |
 
-## What survives a restart
+Highlight is left exactly as set: it is a delta flag, it colours part of a changed line, and it cannot change which lines a take copies.
 
-| platform | file |
-| --- | --- |
-| macOS | `~/Library/Application Support/delgui/app.ron` |
-| Linux | `~/.local/share/delgui/app.ron` |
+### Environment
 
-RON, written on exit and on a 30-second timer. Unknown and missing fields are tolerated, so an older file keeps working.
-
-An unreadable profile is backed up as `app.unreadable.ron` (or a numbered copy if that name is taken) before delgui replaces it. The window reports the damage and uses defaults. Text sizes outside the supported range are corrected with a notice, and missing fonts are replaced with fallbacks. Each save locks, rereads and atomically replaces the profile, preserving preferences this window left alone. eframe stores window state separately in `window.ron`.
-
-Saved:
-
-- `theme`
-- `ui_font`
-- `ui_font_strong`
-- `mono_font`
-- `ui_pt`
-- `mono_pt`
-- `side_by_side`
-- `line_numbers`
-- `wrap`
-- `hunk_headers`
-- `context`
-- `whitespace`
-- `granularity`
-- `ignore_blank_lines`
-- `ignore_cr_at_eol`
-- `ignore_matching`
-- `syntax_theme`
-- `inherit_gitconfig`
-- `features`
-- `settings_open`
-- `result_placement`
-
-The settings drawer being open is itself remembered: it starts closed.
-
-**Not saved: panel contents, panel paths, which panel is the baseline, which pair is shown, per-panel follow flags, the find query, the result, or the undo history.** This is the point rather than an omission — the app exists partly so that text you would not paste into a web diff can still be diffed, and writing that text to a settings directory on a 30-second autosave timer would quietly undo it. Window geometry is remembered by the windowing layer.
-
-Two repairs happen on load, each announced: a saved syntax theme the installed delta no longer lists is dropped, and a saved feature preset your gitconfig no longer defines is disabled. A font that no longer parses falls back rather than crashing.
-
-## Keyboard
-
-Chords are written the way each platform writes them. Extra Shift or Alt modifiers are accepted for `/` and `\`. On macOS layouts requiring Option for `\`, use the primary Wrap shortcut, `⌘⇧L`.
-
-### file
-
-| macOS | elsewhere | | |
-| --- | --- | --- | --- |
-| `⌘O` | `Ctrl+O` | open a file in the shown input panel | Open a file in the selected input panel. Loading a candidate selects its comparison. If the result is selected, choose an input panel first. |
-| `⌘W` | `Ctrl+W` | close the window | Close the window. Unsaved panel or result text is confirmed first. |
-| `⌘Q` | `Ctrl+Q` | quit | Quit, confirming unsaved panel or result text first — the same guarded path as closing the window. On macOS the application menu's Quit item claims this chord; delgui repoints that item from `terminate:`, which tears the process down without asking any window to close, at the window itself, so that both routes reach the confirmation. |
-
-### compare
-
-| macOS | elsewhere | | |
-| --- | --- | --- | --- |
-| `⌘Enter` | `Ctrl+Enter` | re-render now | Re-read any file-backed panels from disk and render now. This is also how a pair too large to render automatically gets rendered. |
-| `⌘F` | `Ctrl+F` | find in the diff | Search the rendered rows for literal, case-sensitive text. Pressed again while the bar is open, it selects the query so typing replaces it. The count shows the current context. After a miss outside merge mode, Search whole file switches the Show setting to Whole file and repeats the query when the displayed context is limited. Esc closes Find. |
-| `⌘G` | `Ctrl+G` | next match | Move to the next find match, wrapping at the end. |
-| `⌘⇧G` | `Ctrl+Shift+G` | previous match | Move to the previous find match, wrapping at the start. |
-| `⌘⌥↓` | `Ctrl+Alt+Down` | jump to the next difference | Scroll to the next difference. Works in every comparison, not only while building a result. A difference is a block as Git reports it; when context joins several changes into one block, the counter also says how many changes the blocks hold, and in Whole file view there is a single block. |
-| `⌘⌥↑` | `Ctrl+Alt+Up` | jump to the previous difference | Scroll to the previous difference. |
-| `⌘R` | `Ctrl+R` | make the shown panel the baseline | Make the panel on screen the baseline every other panel is diffed against. |
-| `⌘⇧R` | `Ctrl+Shift+R` | swap the two sides | Compare the same two panels the other way round: the baseline and the panel on screen exchange places, so what was removed is now added. Not available while a result is being built, where the baseline is the result itself. |
-
-### panels
-
-| macOS | elsewhere | | |
-| --- | --- | --- | --- |
-| `⌘N` | `Ctrl+N` | add a panel | Add an empty panel, up to the panel limit. |
-| `⌘⇧W` | `Ctrl+Shift+W` | remove the shown panel | Remove the panel whose diff is on screen, confirming if it holds unsaved text. |
-| `⌘⇧V` | `Ctrl+Shift+V` | paste into a fresh panel | Paste into the first empty panel, adding one if all are occupied and space allows. Pasting a candidate selects its comparison. |
-| `⌘1…6` | `Ctrl+1…6` | show that panel's diff | Show that panel's diff against the baseline. One chord per panel, matching the panel limit. |
-
-### result
-
-| macOS | elsewhere | | |
-| --- | --- | --- | --- |
-| `⌘S` | `Ctrl+S` | save the result to a file | Write the result to its file. The first Save dialog starts in the shared folder of the file-backed inputs, when there is one. With `--mergetool` this writes MERGED and answers Git. Saving an unchanged starting result first asks for confirmation. |
-| `⌘⇧S` | `Ctrl+Shift+S` | save the result as a new file | Write the result to a file chosen in a dialog, which starts from the result's current file once it has one. In mergetool mode the dialog starts beside Git's MERGED target with a copy name such as `notes.copy.txt`; choosing a destination other than MERGED exports a copy without retargeting later saves or marking the conflict resolved, and explicitly choosing MERGED writes and resolves it. |
-| `⌘⇧Enter` | `Ctrl+Shift+Enter` | take the current difference into the result | While building a result, take the currently selected difference from the shown candidate into the result. |
-| `⌘Z` | `Ctrl+Z` | undo the last take | Undo the last take. Ignored while a text field has focus, where it is that field's own undo. |
-| `⌘⇧Z` | `Ctrl+Shift+Z` | redo the last take | Redo the last undone take. |
-
-### view
-
-| macOS | elsewhere | | |
-| --- | --- | --- | --- |
-| `⌘⌥S` | `Ctrl+Alt+S` | side by side | Toggle delta's two-column layout. |
-| `⌘L` | `Ctrl+L` | line numbers | Toggle line numbers. |
-| `⌘⇧L` | `Ctrl+Shift+L` | wrap long lines | Toggle wrapping of long lines. |
-| `⌘\` | `Ctrl+\` | wrap long lines (alternate) | Toggle wrapping of long lines. |
-| `⌘,` | `Ctrl+,` | settings | Open or close the settings drawer. |
-| `⌘/` | `Ctrl+/` | this list | Open or close the keyboard overlay. |
-
-### Mouse
-
-| | |
-| --- | --- |
-| drop | load files into the panels you drop them on |
-| click A, B, … | make that panel the baseline the others are compared against |
-| ⋯ | open, reload, follow on disk, clear, remove |
-| `Combine…` | build a result you can take differences into |
-| `Copy diff` | copy the current comparison as a unified diff, including panel names, removed lines (`-`) and added lines (`+`), with the selected context and ignores |
-
-Esc closes the help overlay and the find bar. Every app shortcut carries a modifier. Plain paste, undo and redo act on the focused text field. The fresh-panel paste shortcut works even when text is selected in an editor.
-
-Start delgui with `--hotkey` to capture the clipboard while another app has focus. While delgui is running, press `⌘⇧D` on macOS or `Super+Shift+D` in a Linux X11 session to bring delgui forward and paste into a fresh panel.
-
-If the global shortcut is unavailable, including on Wayland, use `⌘⇧V` on macOS or `Ctrl+Shift+V` on Linux with delgui focused. delgui shows a message if it cannot register the global shortcut.
-
-## Environment
-
-Applied to both children of every render.
+Applied to both Git and delta on every render.
 
 | variable | treatment |
 | --- | --- |
@@ -354,28 +407,23 @@ Applied to both children of every render.
 | `GIT_EXTERNAL_DIFF` | Removed, always. |
 | `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*`, `GIT_CONFIG_VALUE_*` | Removed, always, so the launching environment cannot inject config into a diff of private content. |
 | `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM` | Set to `/dev/null`, `/dev/null` and `1` only when gitconfig inheritance is off. delta ignores `GIT_CONFIG_GLOBAL`, but the diff step honours it. |
-| `DELTA_FEATURES` | Read when discovering your configuration — a leading `+` appends to `delta.features`, otherwise it replaces. Removed from the children when inheritance is off. |
+| `DELTA_FEATURES` | Read when discovering your configuration — a leading `+` appends to `delta.features`, otherwise it replaces. Removed from both when inheritance is off. |
 
-`DELGUI_BLESS` is read only by the test suite, to rewrite this file.
+delgui has no environment variable of its own: the `DELGUI_` variables in its source are read only by its tests.
 
-## Limits and timings
+### Timings
 
-| | | |
+| what | value | why |
 | --- | --- | --- |
-| Panels | 6 | delta is two-way; more panels means more pairs against one baseline, and past a handful the columns are too narrow to read. |
-| Panel size | 4 MB | Beyond this delta is the bottleneck: about 0.8 s at 2 MB, and it produces roughly seven times its input in ANSI. Refused rather than hung. |
-| Auto-render ceiling | 1 MB | Above this combined input size, initial comparison and edits wait for Compare. |
-| Typing debounce | 300 ms, or 150 ms below 50 KB combined | Long enough for a pause between words; a small pair renders in tens of milliseconds, so it waits less. |
-| Resize debounce | 120 ms | |
+| Typing debounce | 300 ms, or 150 ms below 50 KB combined | Long enough for a pause between words; a small comparison renders in tens of milliseconds, so it waits less. |
+| Resize debounce | 120 ms | Every width change re-runs delta, so a resize has to settle first. |
 | Watch debounce | 180 ms | A save is rarely one filesystem event, and a file mid-write reads as truncated. |
 | Followed-folder check | 2 s | Removing or renaming a folder above a followed file's own is not reported by the filesystem watcher, so while a file is followed its folder is checked for still existing. |
-| Undo history | 100 takes or 64 MB | Snapshots of a buffer that may be megabytes, so it is bounded twice. |
 | Superseded render | abandoned after 250 ms | A render whose panels change while it runs is killed when a render of the current panels is due, provided it has run this long, and that render starts in its place. The floor stops a held key restarting delta at key-repeat rate. |
-| Subprocess timeout | 15 s, plus 8 s per MB of input | The child is killed as a process group. Its input is the two panels for the diff step and the patch for delta, which is what grows when much of a pair differs. |
-| Subprocess stdout | 128 MiB | |
-| Subprocess stderr | 1 MiB | |
 
-Rendering is single-flight: one render runs at a time, and one whose inputs change while it runs is abandoned as soon as a render of the current inputs is due to start. A result that arrives for inputs that have since changed is dropped without being drawn, unless the pair is over the auto-render ceiling and nothing will replace it until Compare. Only the rows on screen and about a screen above and below them are laid out for drawing, and while a result is being built only the take controls near the screen are drawn, so a long diff costs a frame and memory about what a short one does. Find and screen readers use the parsed rows. Copy diff uses the cached Git patch for the current pair. Comparison inputs reach delta as `/dev/fd/N` pipes, without temporary files. Only an explicit Save writes result contents to disk; preferences and window geometry are persisted separately as described above.
+A child that outruns its [timeout](#limits), or a superseded render, is killed together with its whole process group.
+
+Rendering is single-flight: one render runs at a time, and one whose inputs change while it runs is abandoned as soon as a render of the current inputs is due to start. A result that arrives for inputs that have since changed is dropped without being drawn, unless the panels are over the automatic comparison limit and nothing will replace it until Compare. Only the rows on screen and about a screen above and below them are laid out for drawing, and while a result is being built only the take controls near the screen are drawn, so a long diff costs a frame and memory about what a short one does. Find and screen readers use the parsed rows. Copy diff uses the cached Git patch for the comparison on screen.
 
 ---
 

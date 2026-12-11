@@ -6,13 +6,12 @@ members = ["cargo:."]
 [dist]
 cargo-dist-version = "0.32.0"
 ci = "github"
-# Empty while the repository is private, and that is a constraint rather than a
-# preference. Both the shell installer and a Homebrew formula fetch
-# `releases/download/...` anonymously, which a private repo refuses; brew has no
-# way to authenticate for it at all (axodotdev/cargo-dist#2267 is open and
-# unimplemented). They would build fine and then fail for every user, so they
-# are off until the repo is public. RELEASING.md records how to switch them on.
-installers = []
+# The shell installer downloads release assets anonymously, which works now
+# that the repository is public. Homebrew stays off for a different reason: a
+# formula is published to a tap, which is a repository of its own, and the
+# release workflow needs a token with write access to it. Neither exists yet.
+# RELEASING.md records how to create them and switch Homebrew on.
+installers = ["shell"]
 # No x86_64-pc-windows-msvc, which `dist init` offers by default: panel buffers
 # reach delta as /dev/fd/N pipes and the subprocess teardown kills a process
 # group, both of which are #[cfg(unix)]. Windows would not build, and a target
@@ -23,4 +22,10 @@ targets = [
     "x86_64-unknown-linux-gnu",
 ]
 install-path = "CARGO_HOME"
+# The whole docs/ folder goes into every archive beside README.md, whose links
+# and screenshots are relative paths into it. Without it an unpacked archive
+# holds a README that points at nothing; with it, the archive carries the user
+# docs for exactly the version it ships. dist copies the folder under its own
+# name, so docs/guide.md resolves from the README as it does on GitHub.
+include = ["docs"]
 install-updater = false

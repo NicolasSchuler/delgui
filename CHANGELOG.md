@@ -6,12 +6,30 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-11
+
+### Added
+
+- Releases include a shell installer (`delgui-installer.sh`).
+- Release archives include the `docs/` folder, so the README's links to the user docs and
+  its screenshots work in an unpacked archive, against the docs of the version it ships.
+- `delgui --help` names the requirements and links to the documentation.
+- Find shows which context it searched. After a miss in a limited-context comparison,
+  **Search whole file** expands the context and keeps the query.
+- File panel headers say **following** while disk changes are followed, beside the paused
+  and reload-failed marks they already showed.
+- Git difftool shows the filename with **Before** or **After**. Added and deleted files
+  show **Absent before** or **Absent after** on the missing side.
+
 ### Changed
 
 - Updated dependencies: egui and eframe 0.36.2, notify 8.2.2, arboard 3.7, rfd 0.18 and
   global-hotkey 0.10. On macOS, global-hotkey 0.10 refuses a capture shortcut that another
   application already holds, so `--hotkey` reports it as unavailable instead of registering
   a shortcut that never fires.
+- The README is now a short introduction; the user guide, install, Git and troubleshooting
+  pages live in `docs/`.
+- `docs/reference.md` is ordered by task, with how delgui runs delta in a closing appendix.
 
 ### Fixed
 
@@ -24,12 +42,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   narrow comparisons. Longer lines are marked as truncated to keep rendering bounded.
 - **Copy diff** includes the baseline and candidate labels and marks removed and added lines
   with `-` and `+`, including when copied from a side-by-side view.
-- Find shows which context it searched. After a miss in a limited-context comparison,
-  **Search whole file** expands the context and keeps the query.
-- File panel headers show when following disk changes is active, paused or failed.
 - The first result Save dialog opens in the source folder when all file-backed inputs share it.
-- Git difftool shows the filename with **Before** or **After**. Added and deleted files
-  show **Absent before** or **Absent after** on the missing side.
 - After saving a merge, the status tells you when to close the window and return to Git.
   Editing the result or changing the saved target on disk updates that status.
 - Following files on Linux no longer reports a watcher failure when a deleted
@@ -59,6 +72,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Git still receives the failure status.
 - A close request that arrives in the same frame as **Keep working** keeps the prompt open
   instead of being dropped.
+- Closing a minimised or fully covered window through the window itself (its close button,
+  the window manager, or ⌘Q while covered) no longer discards unsaved text without asking. The
+  unsaved-content prompt is shown, and may wait until the window is next on screen. In a Git
+  merge, the exit status reflects Git's file at the moment of closing.
+- With `--hotkey`, the capture shortcut brings the window forward even when an open dialog,
+  such as the unsaved-content prompt, holds the capture back.
+- On macOS, quitting from the Dock, logging out or an AppleScript `quit` during a Git merge
+  exits with status 1 when the merge is not saved, so Git leaves the file conflicted instead
+  of staging it. These quits still skip the unsaved-content prompt.
 - **Remove the result panel** restores the baseline that was in effect before the result
   was started.
 - **Combine…** is disabled while all six panels are in use, with the same reason as
@@ -209,6 +231,7 @@ repository at the commit linked below.
 - Rust 1.87 to build (`std::io::pipe`).
 - macOS and Linux. Windows is not supported.
 
-[Unreleased]: https://github.com/NicolasSchuler/delgui/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/NicolasSchuler/delgui/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/NicolasSchuler/delgui/releases/tag/v0.3.0
 [0.2.0]: https://github.com/NicolasSchuler/delgui/releases/tag/v0.2.0
 [0.1.0]: https://github.com/NicolasSchuler/delgui/tree/d88516d6c9c3afa01e724f5761afff7296131e49

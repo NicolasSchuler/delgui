@@ -8,6 +8,7 @@
 //! the user is about to write to disk.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use delgui_core::ansi::{self, Line};
 use delgui_core::delta::{Delta, Input, Options};
@@ -36,6 +37,17 @@ fn options() -> Options {
     }
 }
 
+/// The diff step alone, for tests that check hunk arithmetic without reading
+/// delta's rendered output.
+fn hunks(base: &str, cand: &str, opts: &Options) -> Vec<Hunk> {
+    let (left, right) = (
+        Input::Buffer(base.as_bytes().to_vec()),
+        Input::Buffer(cand.as_bytes().to_vec()),
+    );
+    let patch = delta().diff(&left, &right, opts).expect("git diff");
+    merge::parse(&patch)
+}
+
 /// The two steps merge mode runs: our own diff, then delta over it.
 fn pipeline(base: &str, cand: &str, opts: &Options) -> (Vec<Hunk>, Vec<Line>) {
     let delta = delta();
@@ -46,6 +58,39 @@ fn pipeline(base: &str, cand: &str, opts: &Options) -> (Vec<Hunk>, Vec<Line>) {
     let patch = delta.diff(&left, &right, opts).expect("git diff");
     let rendered = delta.render_patch(&patch, opts).expect("delta");
     (merge::parse(&patch), ansi::parse(&rendered))
+}
+
+/// Runs independent subprocess-heavy cases across a bounded worker pool so a
+/// matrix test does not serialize dozens of `git diff`/`delta` spawns.
+fn par_for_each<T: Sync>(items: &[T], work: impl Fn(&T) + Sync) {
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .clamp(1, 8)
+        .min(items.len());
+    if workers <= 1 {
+        items.iter().for_each(work);
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(i) else { break };
+                work(item);
+            });
+        }
+    });
+}
+
+fn par_map<T: Sync, R: Send + Sync>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let slots: Vec<OnceLock<R>> = (0..items.len()).map(|_| OnceLock::new()).collect();
+    let indices: Vec<usize> = (0..items.len()).collect();
+    par_for_each(&indices, |&i| {
+        let _ = slots[i].set(work(&items[i]));
+    });
+    slots.into_iter().map(|s| s.into_inner().unwrap()).collect()
 }
 
 fn rows(lines: &[Line]) -> &[Line] {
@@ -91,8 +136,8 @@ const CASES: &[(&str, &str, &str)] = &[
 #[test]
 fn taking_every_hunk_reproduces_the_candidate() {
     let opts = options();
-    for (name, base, cand) in CASES {
-        let (hunks, _) = pipeline(base, cand, &opts);
+    par_for_each(CASES, |&(name, base, cand)| {
+        let hunks = hunks(base, cand, &opts);
         assert!(
             !hunks.is_empty(),
             "{name}: no hunks for two different buffers"
@@ -106,7 +151,7 @@ fn taking_every_hunk_reproduces_the_candidate() {
             got = merge::take(&got, cand, h).unwrap_or_else(|| panic!("{name}: take refused"));
         }
         assert_eq!(&got, cand, "{name}");
-    }
+    });
 }
 
 /// The same in the other order, which is what a user clicking down the list
@@ -115,24 +160,25 @@ fn taking_every_hunk_reproduces_the_candidate() {
 #[test]
 fn taking_the_first_hunk_repeatedly_converges_on_the_candidate() {
     let opts = options();
-    for (name, base, cand) in CASES {
+    par_for_each(CASES, |&(name, base, cand)| {
         let mut got = base.to_string();
-        let mut left = pipeline(&got, cand, &opts).0.len();
+        let mut current = hunks(&got, cand, &opts);
+        let mut left = current.len();
         let mut guard = left + 2;
         while left > 0 {
-            let (hunks, _) = pipeline(&got, cand, &opts);
-            assert_eq!(
-                hunks.len(),
-                left,
-                "{name}: a take changed more than one hunk"
-            );
-            got = merge::take(&got, cand, &hunks[0]).expect("take");
+            got = merge::take(&got, cand, &current[0]).expect("take");
             left -= 1;
             guard -= 1;
             assert!(guard > 0, "{name}: not converging");
+            current = hunks(&got, cand, &opts);
+            assert_eq!(
+                current.len(),
+                left,
+                "{name}: a take changed more than one hunk"
+            );
         }
         assert_eq!(&got, cand, "{name}");
-    }
+    });
 }
 
 /// Every render is marked now, not only the ones a result is being built from,
@@ -145,48 +191,55 @@ fn taking_the_first_hunk_repeatedly_converges_on_the_candidate() {
 #[test]
 fn dropping_the_marked_rows_restores_the_unmarked_rendering() {
     let delta = delta();
-    for context in [0u32, 3] {
+    let patch_jobs: Vec<_> = [0u32, 3]
+        .into_iter()
+        .flat_map(|context| CASES.iter().map(move |&case| (context, case)))
+        .collect();
+    let patches = par_map(&patch_jobs, |&(context, (name, base, cand))| {
         let diff_opts = Options {
             context,
             ..options()
         };
-        for (name, base, cand) in CASES {
-            // Neither `side_by_side` nor `marked_hunks` reaches `git diff`, so
-            // compute the patch once per `(context, case)` instead of four times.
-            let (left, right) = (
-                Input::Buffer(base.as_bytes().to_vec()),
-                Input::Buffer(cand.as_bytes().to_vec()),
-            );
-            let patch = delta.diff(&left, &right, &diff_opts).expect("git diff");
-            let hunks = merge::parse(&patch);
-            for side_by_side in [false, true] {
-                let marked = Options {
-                    hunk_headers: false,
-                    side_by_side,
-                    context,
-                    ..options()
-                };
-                let unmarked = Options {
-                    marked_hunks: false,
-                    ..marked.clone()
-                };
-                let lines = ansi::parse(&delta.render_patch(&patch, &marked).expect("delta"));
-                let (drawn, spans) = merge::prepare_rows(rows(&lines), hunks.len(), false);
-                assert!(
-                    spans.is_some() || hunks.is_empty(),
-                    "{name}: could not locate {} hunks at context {context}",
-                    hunks.len(),
-                );
-                let plain = ansi::parse(&delta.render_patch(&patch, &unmarked).expect("delta"));
-                assert_eq!(
-                    drawn,
-                    ansi::body(&plain),
-                    "{name}: side_by_side={side_by_side} context={context} -- \
-                     asking delta to mark the hunks changed what is drawn",
-                );
-            }
-        }
-    }
+        // Neither `side_by_side` nor `marked_hunks` reaches `git diff`, so
+        // compute the patch once per `(context, case)` instead of four times.
+        let (left, right) = (
+            Input::Buffer(base.as_bytes().to_vec()),
+            Input::Buffer(cand.as_bytes().to_vec()),
+        );
+        let patch = delta.diff(&left, &right, &diff_opts).expect("git diff");
+        let hunks = merge::parse(&patch);
+        (context, name, patch, hunks)
+    });
+    let render_jobs: Vec<_> = (0..patches.len())
+        .flat_map(|p| [false, true].into_iter().map(move |side_by_side| (p, side_by_side)))
+        .collect();
+    par_for_each(&render_jobs, |&(p, side_by_side)| {
+        let (context, name, patch, hunks) = &patches[p];
+        let marked = Options {
+            hunk_headers: false,
+            side_by_side,
+            context: *context,
+            ..options()
+        };
+        let unmarked = Options {
+            marked_hunks: false,
+            ..marked.clone()
+        };
+        let lines = ansi::parse(&delta.render_patch(patch, &marked).expect("delta"));
+        let (drawn, spans) = merge::prepare_rows(rows(&lines), hunks.len(), false);
+        assert!(
+            spans.is_some() || hunks.is_empty(),
+            "{name}: could not locate {} hunks at context {context}",
+            hunks.len(),
+        );
+        let plain = ansi::parse(&delta.render_patch(patch, &unmarked).expect("delta"));
+        assert_eq!(
+            drawn,
+            ansi::body(&plain),
+            "{name}: side_by_side={side_by_side} context={context} -- \
+             asking delta to mark the hunks changed what is drawn",
+        );
+    });
 }
 
 /// The other half: with hunk headers on, the marked row stays and becomes the
@@ -242,18 +295,16 @@ fn a_kept_marked_row_is_the_header_without_its_mark() {
 fn every_hunk_is_marked_exactly_once_in_the_rendering() {
     let delta = delta();
     let diff_opts = options();
-    let patches: Vec<_> = CASES
-        .iter()
-        .map(|&(name, base, cand)| {
-            let (left, right) = (
-                Input::Buffer(base.as_bytes().to_vec()),
-                Input::Buffer(cand.as_bytes().to_vec()),
-            );
-            let patch = delta.diff(&left, &right, &diff_opts).expect("git diff");
-            let hunks = merge::parse(&patch);
-            (name, patch, hunks)
-        })
-        .collect();
+    assert!(!diff_opts.hunk_headers, "unified mode covers hunk_headers=false");
+    let patches = par_map(CASES, |&(name, base, cand)| {
+        let (left, right) = (
+            Input::Buffer(base.as_bytes().to_vec()),
+            Input::Buffer(cand.as_bytes().to_vec()),
+        );
+        let patch = delta.diff(&left, &right, &diff_opts).expect("git diff");
+        let hunks = merge::parse(&patch);
+        (name, patch, hunks)
+    });
     let modes = [
         ("unified", Options { ..options() }),
         (
@@ -293,52 +344,48 @@ fn every_hunk_is_marked_exactly_once_in_the_rendering() {
                 ..options()
             },
         ),
-        (
-            "hunk headers switched off by the user",
-            Options {
-                hunk_headers: false,
-                ..options()
-            },
-        ),
     ];
-    for (mode, opts) in modes {
-        for (name, patch, hunks) in &patches {
-            let lines = ansi::parse(&delta.render_patch(patch, &opts).expect("delta"));
-            let located = merge::locate(rows(&lines), hunks.len());
-            let located = located.unwrap_or_else(|| {
-                panic!("{mode}/{name}: marks do not match {} hunks", hunks.len())
-            });
-            assert_eq!(located.len(), hunks.len(), "{mode}/{name}");
-            // The spans are ordered and disjoint, and everything between them
-            // is a marker row or one of delta's blank separators -- never a row
-            // of the diff that belongs to no hunk.
-            let drawn = rows(&lines);
-            let mut previous = 0;
-            for span in &located {
-                assert!(span.start >= previous, "{mode}/{name}: spans overlap");
-                for row in &drawn[previous..span.start.saturating_sub(1)] {
-                    assert!(
-                        row.spans.is_empty() && row.fill_to_eol.is_none(),
-                        "{mode}/{name}: a row of the diff belongs to no hunk"
-                    );
-                }
-                previous = span.end;
-            }
-            for row in &drawn[previous..] {
+    let jobs: Vec<_> = (0..modes.len())
+        .flat_map(|m| (0..patches.len()).map(move |p| (m, p)))
+        .collect();
+    par_for_each(&jobs, |&(m, p)| {
+        let (mode, opts) = &modes[m];
+        let (name, patch, hunks) = &patches[p];
+        let lines = ansi::parse(&delta.render_patch(patch, opts).expect("delta"));
+        let located = merge::locate(rows(&lines), hunks.len());
+        let located = located.unwrap_or_else(|| {
+            panic!("{mode}/{name}: marks do not match {} hunks", hunks.len())
+        });
+        assert_eq!(located.len(), hunks.len(), "{mode}/{name}");
+        // The spans are ordered and disjoint, and everything between them
+        // is a marker row or one of delta's blank separators -- never a row
+        // of the diff that belongs to no hunk.
+        let drawn = rows(&lines);
+        let mut previous = 0;
+        for span in &located {
+            assert!(span.start >= previous, "{mode}/{name}: spans overlap");
+            for row in &drawn[previous..span.start.saturating_sub(1)] {
                 assert!(
                     row.spans.is_empty() && row.fill_to_eol.is_none(),
-                    "{mode}/{name}: rows left over after the last hunk"
+                    "{mode}/{name}: a row of the diff belongs to no hunk"
                 );
             }
+            previous = span.end;
         }
-    }
+        for row in &drawn[previous..] {
+            assert!(
+                row.spans.is_empty() && row.fill_to_eol.is_none(),
+                "{mode}/{name}: rows left over after the last hunk"
+            );
+        }
+    });
 }
 
 /// The take unit must not depend on how the diff is drawn.
 #[test]
 fn side_by_side_and_unified_agree_on_the_hunks() {
-    let (unified, _) = pipeline(CASES[16].1, CASES[16].2, &options());
-    let (side, _) = pipeline(
+    let unified = hunks(CASES[16].1, CASES[16].2, &options());
+    let side = hunks(
         CASES[16].1,
         CASES[16].2,
         &Options {
@@ -383,16 +430,15 @@ fn zero_context_is_what_makes_the_changes_separately_takeable() {
         include_str!("../../../examples/config_before.rs"),
         include_str!("../../../examples/config_after.rs"),
     );
-    let coarse = pipeline(
+    let coarse = hunks(
         base,
         cand,
         &Options {
             context: 3,
             ..options()
         },
-    )
-    .0;
-    let fine = pipeline(base, cand, &options()).0;
+    );
+    let fine = hunks(base, cand, &options());
     assert_eq!(coarse.len(), 1, "git's default context merges the lot");
     assert!(
         fine.len() >= 4,

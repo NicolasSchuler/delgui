@@ -1,6 +1,8 @@
-# Milestone 0 — spike findings
+# Design research: what was measured, and the decisions it drove
 
-Measured against **delta 0.19.2**, git 2.55.0, macOS 26.5, on 2026-08-19.
+The first measurements were taken against **delta 0.19.2**, git 2.55.0, macOS
+26.5, on 2026-08-19. Later sections note their own measurements, and CI
+re-checks the output-grammar claims weekly against the latest delta.
 Every claim here came from running the binary, not from reading its docs.
 The `delgui-core` test suite encodes the load-bearing ones as regressions.
 
@@ -600,6 +602,11 @@ measured here.
   change — which is fine until two edits land on the same line. The result panel is a text field,
   so the answer for now is to take the difference and then type; a finer unit would mean deciding
   what a hunk is, which is the line this app does not cross.
+- **Stepping inside a Whole file block.** The counter says how many changes one block holds
+  ("3 changes in 1 block"), but Previous/Next move by Git's hunks, and **Whole file** view has
+  one. Stepping between the changes inside it would mean knowing where each was drawn: in the
+  two-column layout delta decides which rows a change occupies, and the app reads nothing back
+  out of the rendering beyond the one marked row per hunk (§17).
 - **cwd policy.** When a panel is bound to a file inside a repo with its own
   `[delta]` config, should delta run there? Currently `working_dir` is unset. `--mergetool` makes
   this sharper rather than answering it: Git launches the tool at the repo root, so the process

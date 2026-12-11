@@ -1,0 +1,183 @@
+# Troubleshooting
+
+This page covers the messages delgui shows when something is wrong and the surprises people meet
+most often. Each heading is the message or symptom as you see it, followed by its cause and fix.
+
+Shortcuts are written for macOS. On Linux, use Ctrl for ⌘ and Alt for ⌥; the
+[reference](reference.md#keyboard) lists both.
+
+## `delta` was not found on PATH
+
+delgui prints this and exits before opening a window:
+
+```text
+delgui: `delta` was not found on PATH.
+delgui renders diffs with the real delta binary and does not
+substitute its own renderer.
+
+  brew install git-delta
+  cargo install git-delta
+```
+
+Started from Finder, the Dock or a launcher, it shows the same text in a dialog titled "delgui
+can’t start". Run `command -v delta` in a terminal. If it prints nothing,
+[install delta](install.md#install-delta). If it prints a path, start delgui from that terminal:
+on macOS a launcher gives programs a shorter `PATH`, as
+[Start delgui from a terminal on macOS](install.md#start-delgui-from-a-terminal-on-macos) explains.
+
+## found delta …, but delgui needs at least 0.18
+
+The delta on your `PATH` is older than 0.18, and the message names the version it found. Upgrade
+with `brew upgrade git-delta`, `cargo install git-delta` or a download from
+[delta's releases](https://github.com/dandavison/delta/releases); distribution packages often lag
+behind. If you already installed a newer delta, an older copy comes first on your `PATH`:
+`which -a delta` lists every copy in the order they are found.
+
+## could not parse `delta --version` output
+
+The program called `delta` on your `PATH` answered `--version` without a version number, and the
+message quotes what it printed. It is probably another program, or a script, with the same name.
+Run `which -a delta` and `delta --version`: the right one prints `delta` and a version number.
+
+## `git` was not found on PATH
+
+```text
+delgui: `git` was not found on PATH.
+delgui runs `git diff --no-index` before every delta render,
+so it needs Git too.
+```
+
+Git finds the differences that delta draws, so delgui needs it even for pasted text. Install it
+(on macOS, `xcode-select --install` or `brew install git`); the launcher caveat above applies too.
+
+## delta exited with status …, or git diff exited with status …
+
+These appear in a banner, followed by the program's own complaint, and the previous diff stays on
+screen. delta usually objects to a value in your `[delta]` gitconfig: `minus-style = notacolour`
+gives "Invalid color or style attribute: notacolour". Turning off **Use my [delta] gitconfig**
+(Settings › delta) confirms it. Git usually objects to an invalid regular expression in Settings ›
+Differences › **Ignore lines matching**, and a Git older than 2.30 refuses that setting whatever its
+value. Fix the value, then press **Compare** (<kbd>⌘Enter</kbd>).
+
+## delta did not finish within … seconds
+
+The banner goes on: "delta's time grows with how much it has to draw: choose Changes only in
+Settings to leave out the unchanged lines, or compare smaller inputs." Larger input gets more time
+([Limits](reference.md#limits)), but a big pair that differs a lot, shown with context or whole,
+can still run out. Set Settings › Differences › **Show** to **Changes only**, or compare smaller
+pieces, then press **Compare** (<kbd>⌘Enter</kbd>).
+
+## Pasted text is not highlighted
+
+delta picks a syntax from a file name, and pasted text has none, so delgui guesses from the
+content and answers `prose` when it is unsure. Click the chip in the panel's header, beside its
+**⋯** menu, and type an extension such as `rs`, or load the text from a file with the right
+extension. [The language chip](guide.md#the-language-chip) has the details.
+
+## I pasted into both panels and nothing happened
+
+The diff area says **Ready to compare** and "Choose Compare to see the differences between these
+panels." A fresh window waits to be asked once, so half a paste is never compared: press
+**Compare** (<kbd>⌘Enter</kbd>). From then on the diff follows your typing a moment after you
+pause. Pasting with <kbd>⌘⇧V</kbd>, opening a file or dropping one compares straight away.
+
+## A large pair does not compare by itself
+
+The diff area says **Ready to compare** and "Automatic comparison is paused for large inputs."
+Above 1 MB of text in the two panels together, delgui stops comparing on its own: delta can take
+seconds over input that size, and re-running it on every keystroke would get in your way. Press
+**Compare** (<kbd>⌘Enter</kbd>). After an edit, the diff is marked "Out of date" until you press it
+again.
+
+A panel over 4 MB is refused, with a message such as "Could not read export.csv: it is 5.2 MB.
+delgui stops at 4 MB so the GUI stays responsive." Compare smaller pieces instead.
+[Limits](reference.md#limits) has the exact numbers.
+
+## The capture shortcut does nothing
+
+<kbd>⌘⇧D</kbd> on macOS, or <kbd>Super+Shift+D</kbd> in a Linux X11 session, brings delgui
+forward and pastes the clipboard into a fresh panel while another app has focus. It is off unless
+you start `delgui --hotkey`, and it works only while delgui is running: it cannot start delgui.
+
+If you did, the keyboard overlay (<kbd>⌘/</kbd>) ends with "⌘⇧D pastes into delgui from anywhere
+while it runs" once the shortcut is registered. Otherwise it repeats the startup notice "Global
+capture unavailable (…)", which names the reason: "⌘⇧D is already in use, possibly by another
+delgui window" (close that window or app), or on Linux "Wayland session detected, X11 desktop
+required". Either way, <kbd>⌘⇧V</kbd> (<kbd>Ctrl+Shift+V</kbd> on Linux) with delgui focused
+pastes the clipboard into a fresh panel. See
+[Capturing from other apps](guide.md#capturing-from-other-apps).
+
+## Characters show as boxes, or the columns do not line up
+
+Both come from the diff font, which the panels use too. Choose another in Settings › Appearance ›
+**Diff**.
+
+- **Boxes** are characters the font lacks. The default fonts have no Chinese, Japanese or Korean
+  characters, so pick an installed font that has them.
+- **Drifting columns**: delta lays its output out in columns, so the font must be monospaced.
+  delgui measures the font you pick and warns "That font is not monospaced."
+- **Drifting CJK lines**: delta counts each CJK character as two columns, and delgui notes "No
+  double-width CJK in this font" when the font draws them narrower. No font that ships with macOS
+  is double-width; fonts built for it, such as Maple Mono NF CN or an Iosevka CJK build, line up.
+
+## My [delta] settings do not apply
+
+delgui runs delta with your gitconfig, so your `[delta]` section normally applies. When it does
+not, open Settings › delta:
+
+- **Use my [delta] gitconfig** is unticked. Tick it.
+- **A toolbar switch unticked it.** delta cannot say no to an inherited `side-by-side`, or to
+  `line-numbers` in the unified view, so switching one off in the toolbar says "The view controls
+  now override your gitconfig; config inheritance was turned off." Tick the box to undo that.
+- **A feature preset is unticked.** delgui ticks the presets `delta.features` names on first run,
+  then remembers your choice, so a preset added to your gitconfig later starts unticked.
+- **delgui states it itself** on every render: the width, wrapping, the file header, light or dark
+  (Settings › Appearance › **Theme**) and within-line highlighting (**Highlight**). A syntax theme
+  picked in Settings › Syntax replaces yours, and `hunk-header-style` applies only while **Hunk
+  headers** is on.
+- **It is in one repository's config.** delta reads that only inside the repository, so start
+  delgui from there.
+
+Settings › render pipeline shows the arguments delgui passes for the comparison on screen; the
+[reference](reference.md#the-pipeline) explains every one.
+
+## The saved preferences could not be read
+
+The notice goes on "so delgui started with its defaults. The unreadable file was kept as" and a
+path ending in `app.unreadable.ron` (or `app.unreadable.2.ron` and so on). Something damaged the
+file, such as a hand edit that broke its syntax. delgui has started over and left the old file
+untouched beside the new one ([where](reference.md#settings-file-and-privacy)): recover what you
+need from it, then delete it. Notices about text sizes, a syntax theme or a feature preset mean
+delgui repaired that one setting and kept the rest.
+
+## Frequently asked questions
+
+### Is my text written anywhere?
+
+No. Panel text reaches Git and delta through pipes, never temporary files, and Git is told not to
+run any external diff or text-conversion helper on it. delgui writes panel text to a file only when
+you save a result. Preferences never contain panel text, panel file paths or your search;
+[What delgui writes to disk](guide.md#what-delgui-writes-to-disk) has the details.
+
+### Why is there no Windows version or macOS .app?
+
+Handing text to delta without temporary files, and stopping a render that runs too long, both rely
+on Unix features Windows lacks, so delgui does not build there
+([Requirements](install.md#requirements)). An app started from Finder or the Dock does not get your
+terminal's `PATH`, so it would not find a Homebrew delta; delgui is a command you start from a
+terminal instead, and [the install guide](install.md#start-delgui-from-a-terminal-on-macos) has a
+wrapper for launchers.
+
+### Why does delgui highlight single characters, not words?
+
+A one-character change, such as a `<` that became `<=`, is the easiest to miss, so by default
+delgui picks out exactly the characters that differ; delta's own default marks whole words. To
+change it, open Settings (<kbd>⌘,</kbd>) › delta › **Highlight** and choose **Characters**,
+**Words** or **Whole lines**.
+
+## Still stuck?
+
+Open an issue at <https://github.com/NicolasSchuler/delgui/issues> with the message you saw, the
+output of `delgui --version` and `delta --version`, and what **Copy pipeline shape** (Settings ›
+render pipeline) puts on the clipboard: the Git and delta arguments for the comparison on screen,
+never panel text.

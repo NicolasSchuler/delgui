@@ -1773,7 +1773,7 @@ mod tests {
             let cancel = Cancel::default();
             let raise = cancel.clone();
             let canceller = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(25));
                 raise.cancel();
             });
             let mut command = Command::new("sh");

@@ -137,6 +137,18 @@ pub struct MergeTool {
     pub resolved: Arc<AtomicBool>,
 }
 
+/// The exit status a session has to end with for Git, or `None` where the
+/// process may end the way it was going to.
+///
+/// `resolved` is whether Git's file holds the merge, and `None` outside a
+/// `--mergetool` session. Both ways out ask this one function -- `main` once
+/// `eframe::run_native` returns, and [`App`]'s `on_exit` for a macOS quit after
+/// which it never does -- so the two cannot tell Git different things.
+pub fn mergetool_exit_status(resolved: Option<bool>) -> Option<i32> {
+    // Git stages the file only on a zero exit, and only with `trustExitCode`.
+    (resolved == Some(false)).then_some(1)
+}
+
 /// The bytes Git's output path held when this merge window opened. A first Save
 /// must not replace a newer edit made by another program while the merge was
 /// being assembled.
@@ -1011,6 +1023,92 @@ fn describe_render_failure(error: &DeltaError) -> String {
     }
 }
 
+/// The options a set of saved preferences asks for, before anything a single
+/// render decides.
+///
+/// `App::new` seeds the toolbar's live state from this, and `docs::reference`
+/// prints the pipeline it leads to. The reference used to start from
+/// `Options::default()` instead -- core's default, with side-by-side off and
+/// hunk headers on -- and so documented a pipeline the app never ran.
+pub(crate) fn preferred_options(settings: &Settings) -> Options {
+    Options {
+        side_by_side: settings.side_by_side,
+        line_numbers: settings.line_numbers,
+        wrap: settings.wrap,
+        hunk_headers: settings.hunk_headers,
+        whitespace: settings.whitespace,
+        granularity: settings.granularity,
+        ignore_blank_lines: settings.ignore_blank_lines,
+        ignore_cr_at_eol: settings.ignore_cr_at_eol,
+        syntax_theme: settings.syntax_theme.clone(),
+        inherit_gitconfig: settings.inherit_gitconfig,
+        ..Options::default()
+    }
+}
+
+/// The context width a render uses: the Show setting, or none while merging.
+///
+/// Zero while merging, because at git's default of three a thirteen-line file
+/// with four independent changes is one hunk -- a single take for the whole
+/// file, which is no way to pick anything.
+fn render_context(chosen: Context, merging: bool) -> Context {
+    if merging { Context::Tight } else { chosen }
+}
+
+/// What one render passes: `opts` as the toolbar has it, plus the settings that
+/// live outside it and everything building a result forces.
+///
+/// Forced here rather than on `opts`, which `App::save` persists verbatim:
+/// building a result once would otherwise rewrite the user's own toolbar
+/// defaults for good. What only a running window knows -- the column count,
+/// the language hint, the ticked presets -- is the caller's to fill in.
+pub(crate) fn render_options(opts: &Options, settings: &Settings, merging: bool) -> Options {
+    Options {
+        // Always: the app locates every difference it draws, merging or
+        // not, and `--hunk-label` is what makes that possible.
+        marked_hunks: true,
+        // Merge mode draws its own control row where the header was, and
+        // delta's header decoration would land inside the hunk.
+        hunk_headers: !merging && opts.hunk_headers,
+        // Only merge mode: a take is a pair of line ranges, so it owns the
+        // structure it splices from. A plain render leaves git's own
+        // heuristics alone, because delta's two-file mode would have.
+        pin_hunk_structure: merging,
+        context: render_context(settings.context, merging).lines(),
+        // Ignoring differences is a way of reading a diff, and merge mode is
+        // not reading: a take splices a hunk's lines wholesale, and
+        // `merge::verify` requires everything between the hunks to be
+        // identical on both sides -- which is exactly what an ignore makes
+        // false.
+        whitespace: if merging { Whitespace::Exact } else { opts.whitespace },
+        ignore_blank_lines: !merging && opts.ignore_blank_lines,
+        ignore_cr_at_eol: !merging && opts.ignore_cr_at_eol,
+        ignore_matching: (!merging)
+            .then(|| settings.ignore_matching.trim())
+            .filter(|pattern| !pattern.is_empty())
+            .map(str::to_owned),
+        ..opts.clone()
+    }
+}
+
+/// Exits with a stashed status when `App` is dropped on the macOS `terminate:`
+/// path that never returns from `eframe::run_native`.
+///
+/// Kept as a dedicated field rather than `impl Drop for App` so `App` stays
+/// partially movable while still running its drop after `WgpuWinitRunning`
+/// drops `integration` (`FileStorage::drop`, which joins the background
+/// `window.ron` save thread) and after `painter.destroy()`.
+#[derive(Default)]
+struct ExitOnDrop(Option<i32>);
+
+impl Drop for ExitOnDrop {
+    fn drop(&mut self) {
+        if let Some(status) = self.0 {
+            std::process::exit(status);
+        }
+    }
+}
+
 pub struct App {
     delta: Delta,
     panels: Vec<Panel>,
@@ -1160,6 +1258,17 @@ pub struct App {
     /// winit builds may not exist on the first one. See [`crate::menu`].
     quit_menu_guarded: bool,
     closing: bool,
+    /// `App::logic` already held this frame's close request, so `quit_guard`
+    /// need not re-read Git's file or emit a second `CancelClose`.
+    close_held_in_logic: bool,
+    /// A `close_requested` was allowed through to close the window, so
+    /// `eframe::run_native` will return to `main` after teardown rather than
+    /// `AppKit` ending the process directly via `terminate:`.
+    close_allowed: bool,
+    /// Exit status for `Drop` to report to Git on the macOS `terminate:` path
+    /// that never returns from `run_native`; set only by `App::on_exit` so
+    /// dropping an `App` in tests never exits the process.
+    exit_on_drop: ExitOnDrop,
     destructive: Option<DestructiveAction>,
     focus_panel: Option<usize>,
     /// One-shot requests that keep a keyboard-selected source card and
@@ -1379,19 +1488,7 @@ impl App {
             reference: 0,
             shown: 1,
             focused: 0,
-            opts: Options {
-                side_by_side: settings.side_by_side,
-                line_numbers: settings.line_numbers,
-                wrap: settings.wrap,
-                hunk_headers: settings.hunk_headers,
-                whitespace: settings.whitespace,
-                granularity: settings.granularity,
-                ignore_blank_lines: settings.ignore_blank_lines,
-                ignore_cr_at_eol: settings.ignore_cr_at_eol,
-                syntax_theme: settings.syntax_theme.clone(),
-                inherit_gitconfig: settings.inherit_gitconfig,
-                ..Options::default()
-            },
+            opts: preferred_options(&settings),
             installed,
             catalog: Vec::new(),
             catalog_rx: None,
@@ -1456,6 +1553,9 @@ impl App {
             quit_target_changed: false,
             quit_menu_guarded: false,
             closing: false,
+            close_held_in_logic: false,
+            close_allowed: false,
+            exit_on_drop: ExitOnDrop::default(),
             destructive: None,
             focus_panel,
             reveal_panel: None,
@@ -1583,50 +1683,15 @@ impl App {
     }
 
     fn effective_context(&self) -> Context {
-        if self.merging() { Context::Tight } else { self.settings.context }
+        render_context(self.settings.context, self.merging())
     }
 
     fn effective_options(&self) -> Options {
-        let merging = self.merging();
         Options {
             width: self.columns as u16,
             default_language: self.resolve_language(),
             features: self.features.iter().cloned().collect(),
-            // Forced here rather than on `self.opts`, which `save` persists
-            // verbatim: building a result once would otherwise rewrite the
-            // user's own toolbar defaults for good.
-            // Always: the app locates every difference it draws, merging or
-            // not, and `--hunk-label` is what makes that possible.
-            marked_hunks: true,
-            // Merge mode draws its own control row where the header was, and
-            // delta's header decoration would land inside the hunk.
-            hunk_headers: !merging && self.opts.hunk_headers,
-            // Only merge mode: a take is a pair of line ranges, so it owns the
-            // structure it splices from. A plain render leaves git's own
-            // heuristics alone, because delta's two-file mode would have.
-            pin_hunk_structure: merging,
-            // Zero while merging, because at git's default of three a
-            // thirteen-line file with four independent changes is one hunk -- a
-            // single take for the whole file, which is no way to pick anything.
-            context: self.effective_context().lines(),
-            // Ignoring differences is a way of reading a diff, and merge mode is
-            // not reading: a take splices a hunk's lines wholesale, and
-            // `merge::verify` requires everything between the hunks to be
-            // identical on both sides -- which is exactly what an ignore makes
-            // false. Forced here rather than on `self.opts`, so that building a
-            // result does not rewrite the setting.
-            whitespace: if merging {
-                Whitespace::Exact
-            } else {
-                self.opts.whitespace
-            },
-            ignore_blank_lines: !merging && self.opts.ignore_blank_lines,
-            ignore_cr_at_eol: !merging && self.opts.ignore_cr_at_eol,
-            ignore_matching: (!merging)
-                .then(|| self.settings.ignore_matching.trim())
-                .filter(|pattern| !pattern.is_empty())
-                .map(str::to_owned),
-            ..self.opts.clone()
+            ..render_options(&self.opts, &self.settings, self.merging())
         }
     }
 
@@ -3377,6 +3442,36 @@ impl App {
         })
     }
 
+    /// Decide from Git's file, read once more, whether the merge is still
+    /// unresolved, and store the answer where the exit status is read from.
+    ///
+    /// Asked on the way out -- by a close request, and by `on_exit` for a quit
+    /// that makes none -- because what the last drawn frame published is stale
+    /// once another program rewrites the file, and a hidden window draws none.
+    fn settle_merge_resolution(&mut self) -> bool {
+        self.refresh_saved_result_from_disk();
+        let unresolved = self.merge_unresolved();
+        if let Some(tool) = &self.mergetool {
+            tool.resolved.store(!unresolved, Ordering::Relaxed);
+        }
+        unresolved
+    }
+
+    /// The exit status Git has to be given if the process ended now; see
+    /// [`mergetool_exit_status`].
+    fn exit_status_for_git(&mut self) -> Option<i32> {
+        let resolved = self.mergetool.is_some().then(|| !self.settle_merge_resolution());
+        mergetool_exit_status(resolved)
+    }
+
+    /// Settle Git's file for `main`, and return the exit status `Drop` must
+    /// emit if `eframe::run_native` will not return to `main` (macOS's
+    /// `terminate:`).
+    fn drop_exit_status_for_git(&mut self, returns_to_main: bool) -> Option<i32> {
+        let status = self.exit_status_for_git();
+        (!returns_to_main).then_some(status).flatten()
+    }
+
     #[cfg(test)]
     fn merge_unresolved_on_disk(&self) -> bool {
         self.mergetool.as_ref().is_some_and(|tool| {
@@ -3401,15 +3496,29 @@ impl App {
     }
 
     fn apply_global_captures(&mut self, ctx: &egui::Context, captures: Vec<Option<String>>) {
-        if captures.is_empty() || self.modal_active() {
+        if captures.is_empty() {
             return;
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        // Brought forward even when a modal holds the capture back: the
+        // shortcut is pressed from another application, and the modal may be
+        // the quit prompt a close held while the window was out of sight
+        // (`hold_close_request`). Dropped unseen, the shortcut looked broken
+        // and the prompt went on waiting where nobody could answer it.
+        Self::show_window(ctx);
+        if self.modal_active() {
+            return;
+        }
         for text in captures {
             self.paste_into_new_panel(text);
         }
+    }
+
+    /// Bring the window back from minimized or behind other windows, for
+    /// something that needs the user while it may be out of sight.
+    fn show_window(ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
     // ---- appearance ------------------------------------------------------
@@ -6149,36 +6258,61 @@ impl App {
         }
     }
 
-    /// Hold a close request while any panel contains work that exists only in
-    /// this process. Result contents can be saved; other panels still require an
-    /// explicit discard decision.
-    fn quit_guard(&mut self, ctx: &egui::Context) {
-        let close_requested = ctx.input(|i| i.viewport().close_requested());
-        if close_requested {
-            self.refresh_saved_result_from_disk();
+    /// Decide a close request without drawing anything, and say whether it was
+    /// held: it is while any panel holds work that exists only in this process,
+    /// or Git's merge is not saved. `quit_guard` draws the prompt.
+    ///
+    /// Separate from drawing because eframe skips `ui` for a minimized or
+    /// covered window and decides the request on what `logic` sent alone
+    /// (`update_logic_only`), then drops it: the frame that draws the window
+    /// again never sees it.
+    fn hold_close_request(&mut self, ctx: &egui::Context) -> bool {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            self.close_allowed = false;
+            return false;
         }
-        let unsaved = self.unsaved_panels();
-        let unresolved = self.merge_unresolved();
-        if close_requested && let Some(tool) = &self.mergetool {
-            tool.resolved.store(!unresolved, Ordering::Relaxed);
+        // `seed_save_modal` takes the quit prompt's place, and cancels for
+        // itself only in a frame where it is drawn.
+        if self.seed_save.is_some() {
+            self.close_allowed = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return true;
         }
+        let unresolved = self.settle_merge_resolution();
         // A window whose Git inputs never loaded has no result and cannot make
         // one, so "Git merge is not saved" is a question with one answer. Git
         // is still told the conflict stands -- that was stored just above, and
         // is what the exit status is read from.
         let merge_unresolved = unresolved && !self.mergetool_load_failed;
-        if close_requested
-            && (!unsaved.is_empty() || merge_unresolved)
-            && !self.closing
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.show_help = false;
-            self.destructive = None;
-            self.quit_guard = true;
-            // Asked as the prompt opens rather than on every frame it is up:
-            // answering reads Git's file.
-            self.quit_target_changed = merge_unresolved && self.merge_target_changed_outside();
+        if self.closing || (self.unsaved_panels().is_empty() && !merge_unresolved) {
+            self.close_allowed = true;
+            return false;
         }
+        self.close_allowed = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        self.show_help = false;
+        self.destructive = None;
+        self.quit_guard = true;
+        // Asked as the prompt opens rather than on every frame it is up:
+        // answering reads Git's file.
+        self.quit_target_changed = merge_unresolved && self.merge_target_changed_outside();
+        true
+    }
+
+    /// The prompt for a close request `hold_close_request` held. Result
+    /// contents can be saved; other panels still require an explicit discard
+    /// decision.
+    fn quit_guard(&mut self, ctx: &egui::Context) {
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        // Re-check when `logic` did not already hold this frame's close, so an
+        // edit drawn in this frame still holds it without duplicating the disk
+        // check or `CancelClose`.
+        if !std::mem::take(&mut self.close_held_in_logic) {
+            self.hold_close_request(ctx);
+        }
+        let unsaved = self.unsaved_panels();
+        // As `hold_close_request` decides it.
+        let merge_unresolved = self.merge_unresolved() && !self.mergetool_load_failed;
         if !self.quit_guard {
             self.restore_pending_modal_focus(ctx);
             return;
@@ -6744,10 +6878,26 @@ fn result_panel_sizes(available: f32, placement: ResultPlacement) -> (f32, f32, 
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.close_held_in_logic = false;
         // eframe runs logic without drawing when the window is covered or minimized.
         if let Some(Ok(hotkey)) = &self.hotkey {
             let captures = hotkey.captures.try_iter().collect();
             self.apply_global_captures(ctx, captures);
+        }
+        // Every frame, and after the captures so text that just arrived counts:
+        // for a hidden window eframe decides a close request on this alone
+        // (`update_logic_only`) and never replays it to `ui`, so a guard only
+        // there let the window manager, an accessibility tool or a menu Quit
+        // aimed at a covered window close it with unsaved text and no prompt.
+        // Not gated on visibility -- eframe 0.37's `LogicOnly` passes skip `ui`
+        // for a Wayland window that never reports being hidden -- but only a
+        // window known to be out of sight is raised, so the prompt does not
+        // wait unseen and a visible window's close never takes focus.
+        if self.hold_close_request(ctx) {
+            self.close_held_in_logic = true;
+            if ctx.input(|i| i.viewport().visible()) == Some(false) {
+                Self::show_window(ctx);
+            }
         }
     }
 
@@ -6770,6 +6920,24 @@ impl eframe::App for App {
             eframe::set_value(storage, eframe::APP_KEY, &ours);
         }
         self.last_saved = ours;
+    }
+
+    fn on_exit(&mut self) {
+        // Always settle from Git's file so `main` reads the current state on
+        // disk after a normal window close. macOS's `terminate:` -- the Dock's
+        // Quit, logout, an AppleScript `quit` -- makes no close request
+        // (`!close_allowed`), and after `LoopExiting` AppKit ends the process
+        // itself without returning from `run_native`. Exiting right inside
+        // `on_exit` would cut off `eframe`'s `save_and_destroy` before
+        // `painter.destroy()` and before `FileStorage::drop` joins the
+        // background `eframe_persist` thread writing `window.ron`. Stashing the
+        // status for `Drop` exits after both, because `WgpuWinitRunning` drops
+        // `integration` (which owns `FileStorage`) before `app` -- while normal
+        // closes on macOS and every exit on Linux complete teardown and exit
+        // from `main`. The unsaved text is still lost unasked on `terminate:`;
+        // that needs an `applicationShouldTerminate:`, which this is not.
+        let returns_to_main = !cfg!(target_os = "macos") || self.close_allowed;
+        self.exit_on_drop.0 = self.drop_exit_status_for_git(returns_to_main);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -7023,26 +7191,41 @@ fn forget_text_undo(ctx: &egui::Context, id: egui::Id) {
     }
 }
 
+#[cfg(test)] mod showcase;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn test_delta() -> Delta {
+        Delta {
+            path: PathBuf::from("delgui-test-delta-does-not-exist"),
+            version: (0, 19, 0),
+            version_string: "delta test".into(),
+        }
+    }
+
+    fn test_app_with_launch(delta: Delta, settings: Settings, launch: Launch) -> App {
+        App::new_with_environment(delta, settings, launch, Vec::new(), DeltaConfig::default())
+    }
+
     fn test_app_with_settings(settings: Settings) -> App {
-        App::new_with_environment(
-            Delta {
-                path: PathBuf::from("delgui-test-delta-does-not-exist"),
-                version: (0, 19, 0),
-                version_string: "delta test".into(),
-            },
-            settings,
-            Launch::default(),
-            Vec::new(),
-            DeltaConfig::default(),
-        )
+        test_app_with_launch(test_delta(), settings, Launch::default())
     }
 
     fn test_app() -> App {
         test_app_with_settings(Settings::default())
+    }
+
+    /// `docs::reference` prints the pipeline `render_options` builds from the
+    /// default settings, so a fresh window has to render with exactly that. The
+    /// reference once printed core's `Options::default()` instead, a pipeline
+    /// with side-by-side off that the app never ran.
+    #[test]
+    fn a_fresh_window_renders_with_the_documented_options() {
+        let settings = Settings::default();
+        let documented = render_options(&preferred_options(&settings), &settings, false);
+        assert_eq!(test_app().effective_options().fingerprint(), documented.fingerprint());
     }
 
     #[test]
@@ -7063,18 +7246,377 @@ mod tests {
         assert_eq!(app.panels.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), ["original", "first", "second"]);
         assert_eq!((app.reference, app.shown, app.focused), (0, 2, 2));
 
+        // A modal holds the capture back, and the window still comes forward to
+        // show what is in the way.
         app.show_help = true;
         let output = ctx.run_logic(&input, |ctx| {
             app.apply_global_captures(ctx, vec![Some("while help is open".into())]);
         });
-        assert!(output.viewport_commands.is_empty());
+        assert_eq!(output.viewport_commands[&egui::ViewportId::ROOT], [Visible(true), Minimized(false), Focus]);
         assert_eq!(app.panels.len(), 3);
+        let output = ctx.run_logic(&input, |ctx| app.apply_global_captures(ctx, Vec::new()));
+        assert!(output.viewport_commands.is_empty(), "no capture, no raise");
+    }
+
+    /// What each platform reports for a window eframe does not draw: macOS
+    /// tracks only occlusion after startup, so minimized and covered look
+    /// alike; X11 reports a minimized window as one.
+    const HIDDEN_WINDOWS: [(Option<bool>, Option<bool>); 2] =
+        [(Some(false), Some(true)), (Some(true), None)];
+
+    /// A close request in the frame eframe runs instead of drawing a hidden
+    /// window (`update_logic_only`): `logic` alone, and the root viewport's
+    /// commands from it, which are all eframe consults to decide the request.
+    fn logic_only_close(
+        app: &mut App,
+        ctx: &egui::Context,
+        (minimized, occluded): (Option<bool>, Option<bool>),
+    ) -> Vec<egui::ViewportCommand> {
+        let mut input = egui::RawInput { focused: false, ..Default::default() };
+        let window = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        (window.minimized, window.occluded) = (minimized, occluded);
+        window.events.push(egui::ViewportEvent::Close);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut output = ctx.run_logic(&input, |ctx| eframe::App::logic(app, ctx, &mut frame));
+        output.viewport_commands.remove(&egui::ViewportId::ROOT).unwrap_or_default()
+    }
+
+    /// A drawn frame as eframe runs one (`EpiIntegration::update`): `logic`,
+    /// then `ui`, in the same pass.
+    fn drawn_frame(app: &mut App, ctx: &egui::Context, input: egui::RawInput) -> egui::FullOutput {
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut output = ctx.run_ui(input, |ui| {
+            eframe::App::logic(app, ui.ctx(), &mut frame);
+            eframe::App::ui(app, ui, &mut frame);
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    /// eframe skips `ui` for a minimized or covered window and decides a close
+    /// request on what `logic` sent. The guard lived only in `ui`, so a close
+    /// from the window manager, an accessibility tool, or ⌘Q aimed at a
+    /// covered key window took the pasted note with it, unasked.
+    #[test]
+    fn a_close_request_while_the_window_is_hidden_is_held_and_brings_it_back() {
+        use egui::ViewportCommand::{CancelClose, Close, Focus, Minimized, Visible};
+        for window in HIDDEN_WINDOWS {
+            let mut app = test_app();
+            app.panels[0].text = "pasted note\n".into();
+            app.quit_menu_guarded = true;
+            let (ctx, screen) = modal_test_context();
+            let commands = logic_only_close(&mut app, &ctx, window);
+            for command in [CancelClose, Visible(true), Minimized(false), Focus] {
+                assert!(commands.contains(&command), "{window:?}: no {command:?} in {commands:?}");
+            }
+            assert!(app.quit_guard && !app.closing, "{window:?}");
+            assert_eq!(app.panels[0].text, "pasted note\n");
+
+            // eframe does not replay the request once the window is drawn
+            // again, so the prompt has to stand without it -- and must not
+            // close or cancel anything on its own.
+            let drawn = drawn_frame(&mut app, &ctx, screen_input(screen));
+            let commands = &drawn.viewport_output[&egui::ViewportId::ROOT].commands;
+            assert!(!commands.contains(&CancelClose) && !commands.contains(&Close), "{window:?}: {commands:?}");
+            let texts = node_texts(&drawn.platform_output.accesskit_update.unwrap());
+            for label in ["Keep working", "Discard and quit"] {
+                assert!(texts.iter().any(|text| text == label), "{window:?}: no {label} in {texts:?}");
+            }
+            assert!(app.quit_guard && !app.closing, "{window:?}");
+        }
+    }
+
+    /// The control: a hidden window with nothing to lose closes as asked, and
+    /// is not brought forward on its way out.
+    #[test]
+    fn a_hidden_close_with_nothing_unsaved_still_quits() {
+        use egui::ViewportCommand::{CancelClose, Focus, Minimized};
+        for window in HIDDEN_WINDOWS {
+            let mut app = test_app();
+            assert!(app.unsaved_panels().is_empty());
+            let commands = logic_only_close(&mut app, &egui::Context::default(), window);
+            assert!(
+                !commands.iter().any(|command| matches!(command, CancelClose | Focus | Minimized(false))),
+                "{window:?}: {commands:?}",
+            );
+            assert!(!app.quit_guard);
+        }
+    }
+
+    /// Held from `logic` whatever the window reports, since eframe 0.37 can
+    /// skip `ui` for a window that never says it is hidden -- but a window not
+    /// known to be out of sight is not raised: only a prompt that would
+    /// otherwise wait unseen is worth taking focus for.
+    #[test]
+    fn a_visible_close_is_held_without_taking_focus() {
+        use egui::ViewportCommand::{CancelClose, Focus};
+        for window in [(None, None), (Some(false), Some(false))] {
+            let mut app = test_app();
+            app.panels[0].text = "pasted note\n".into();
+            let commands = logic_only_close(&mut app, &egui::Context::default(), window);
+            assert!(commands.contains(&CancelClose) && !commands.contains(&Focus), "{window:?}: {commands:?}");
+        }
+
+        // A drawn close frame holds the request once in `logic` and does not
+        // re-check or emit a second `CancelClose` in `ui`.
+        let mut app = test_app();
+        app.panels[0].text = "pasted note\n".into();
+        app.quit_menu_guarded = true;
+        let (ctx, screen) = modal_test_context();
+        let drawn = drawn_frame(&mut app, &ctx, close_request(screen));
+        let commands = &drawn.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert_eq!(commands.iter().filter(|c| **c == CancelClose).count(), 1, "{commands:?}");
+        assert!(!commands.contains(&Focus), "{commands:?}");
+        let texts = node_texts(&drawn.platform_output.accesskit_update.unwrap());
+        assert_eq!(texts.iter().filter(|text| *text == "Keep working").count(), 1, "{texts:?}");
+        assert!(app.quit_guard && !app.closing && !app.close_allowed);
+        assert_eq!(app.panels[0].text, "pasted note\n");
+    }
+
+    /// Git acts on the exit status, which is stored as the window closes. A
+    /// hidden close kept the value the last drawn frame published -- "resolved",
+    /// even after Git's file changed underneath -- and closed without asking.
+    #[test]
+    fn a_hidden_close_of_a_git_merge_asks_and_reports_the_current_resolution() {
+        use egui::ViewportCommand::{CancelClose, Focus};
+        for window in HIDDEN_WINDOWS {
+            let dir = temp_path("mergetool-hidden-close");
+            std::fs::create_dir_all(&dir).unwrap();
+            let (base, local, remote) = (dir.join("b"), dir.join("l"), dir.join("r"));
+            std::fs::write(&base, "").unwrap();
+            std::fs::write(&local, "ours\n").unwrap();
+            std::fs::write(&remote, "theirs\n").unwrap();
+            let merged = dir.join("MERGED");
+            let (mut app, resolved) = test_mergetool_app(&[base, local, remote], merged.clone());
+            let ctx = egui::Context::default();
+
+            let commands = logic_only_close(&mut app, &ctx, window);
+            assert!(commands.contains(&CancelClose) && commands.contains(&Focus), "{window:?}: {commands:?}");
+            assert!(app.quit_guard && !resolved.load(Ordering::Relaxed), "{window:?}");
+
+            app.quit_guard = false;
+            let result = app.result_panel().unwrap();
+            app.panels[result].text = "resolved text\n".into();
+            app.panels[result].dirty = true;
+            assert!(app.save_result(false));
+            assert!(resolved.load(Ordering::Relaxed));
+            std::fs::write(&merged, "edited outside\n").unwrap();
+            let commands = logic_only_close(&mut app, &ctx, window);
+            assert!(commands.contains(&CancelClose), "{window:?}: {commands:?}");
+            assert!(app.quit_guard && !resolved.load(Ordering::Relaxed), "{window:?}");
+
+            // Git's file holds the merge again: nothing to ask, and Git is told.
+            app.quit_guard = false;
+            std::fs::write(&merged, "resolved text\n").unwrap();
+            let commands = logic_only_close(&mut app, &ctx, window);
+            assert!(!commands.contains(&CancelClose) && !commands.contains(&Focus), "{window:?}: {commands:?}");
+            assert!(!app.quit_guard && resolved.load(Ordering::Relaxed), "{window:?}");
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    /// "Save unchanged result?" takes the quit prompt's place, and cancelled a
+    /// close for itself only in a frame where it was drawn.
+    #[test]
+    fn a_hidden_close_during_seed_confirmation_is_held() {
+        use egui::ViewportCommand::{CancelClose, Focus, Minimized, Visible};
+        for window in HIDDEN_WINDOWS {
+            let mut app = test_app();
+            app.seed_save = Some((temp_path("seed-confirmation-hidden-close"), false));
+            let commands = logic_only_close(&mut app, &egui::Context::default(), window);
+            for command in [CancelClose, Visible(true), Minimized(false), Focus] {
+                assert!(commands.contains(&command), "{window:?}: no {command:?} in {commands:?}");
+            }
+            assert!(!app.closing && app.seed_save.is_some(), "{window:?}");
+        }
+    }
+
+    /// The prompt a hidden close leaves waiting is answered in a later, drawn
+    /// frame, and eframe does not replay the request it held -- so the answer's
+    /// own `Close` is the only way out, and nothing after it may cancel that:
+    /// not the next pass run without drawing, not a second close request.
+    /// Every quitting answer, including the two that save without a dialog: a
+    /// result already bound to a file, and Git's target.
+    #[test]
+    fn answering_a_held_hidden_close_closes_the_window() {
+        use egui::ViewportCommand::{CancelClose, Close};
+        let (ctx, screen) = modal_test_context();
+        // Apply `set_fonts` once so the built font atlas survives per-case
+        // `Memory` resets instead of rebuilding `Fonts` six times.
+        ctx.run_ui(screen_input(screen), |_| {}).textures_delta.clear();
+        for window in HIDDEN_WINDOWS {
+            for answer in ["Discard and quit", "Save and quit", "Save to Git target and quit"] {
+                ctx.memory_mut(|m| *m = Default::default());
+                crate::theme::install(&ctx, 20.0, 24.0);
+                let dir = temp_path("hidden-close-answered");
+                std::fs::create_dir_all(&dir).unwrap();
+                let saved = dir.join("result.txt");
+                let merged = dir.join("MERGED");
+                let (mut app, resolved) = match answer {
+                    "Discard and quit" => {
+                        let mut app = test_app();
+                        app.panels[0].text = "pasted note\n".into();
+                        (app, None)
+                    }
+                    "Save and quit" => {
+                        let mut app = test_app();
+                        app.start_result(None);
+                        let result = app.result_panel().unwrap();
+                        assert!(app.save_result_to(result, saved.clone(), true));
+                        app.panels[result].text = "edited after saving\n".into();
+                        app.panels[result].dirty = true;
+                        (app, None)
+                    }
+                    _ => {
+                        let (base, local, remote) = (dir.join("b"), dir.join("l"), dir.join("r"));
+                        std::fs::write(&base, "base\n").unwrap();
+                        std::fs::write(&local, "ours\n").unwrap();
+                        std::fs::write(&remote, "theirs\n").unwrap();
+                        let (mut app, resolved) = test_mergetool_app(&[base, local, remote], merged.clone());
+                        let result = app.result_panel().unwrap();
+                        app.panels[result].text = "merged\n".into();
+                        app.panels[result].dirty = true;
+                        (app, Some(resolved))
+                    }
+                };
+                app.quit_menu_guarded = true;
+                assert!(logic_only_close(&mut app, &ctx, window).contains(&CancelClose), "{window:?} {answer}");
+                assert!(app.quit_guard, "{window:?} {answer}");
+
+                let drawn = drawn_frame(&mut app, &ctx, screen_input(screen));
+                let update = drawn.platform_output.accesskit_update.unwrap();
+                let button = update.nodes.iter()
+                    .find(|(_, node)| node.label().is_some_and(|label| {
+                        label == answer || label.starts_with(&format!("{answer} "))
+                    }))
+                    .unwrap_or_else(|| panic!("{window:?}: no {answer} in {:?}", node_texts(&update)))
+                    .0;
+                let mut click = screen_input(screen);
+                click.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click, target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: button, data: None,
+                }));
+                let answered = drawn_frame(&mut app, &ctx, click);
+                let commands = &answered.viewport_output[&egui::ViewportId::ROOT].commands;
+                assert!(commands.contains(&Close) && !commands.contains(&CancelClose), "{window:?} {answer}: {commands:?}");
+                assert!(app.closing && !app.quit_guard, "{window:?} {answer}");
+
+                // The `Close` comes back as a close request, possibly in a pass
+                // that does not draw the window, possibly twice.
+                let commands = logic_only_close(&mut app, &ctx, window);
+                assert!(!commands.contains(&CancelClose), "{window:?} {answer}: {commands:?}");
+                let again = drawn_frame(&mut app, &ctx, close_request(screen));
+                let commands = &again.viewport_output[&egui::ViewportId::ROOT].commands;
+                assert!(!commands.contains(&CancelClose), "{window:?} {answer}: {commands:?}");
+
+                match answer {
+                    "Save and quit" => assert_eq!(std::fs::read_to_string(&saved).unwrap(), "edited after saving\n"),
+                    "Save to Git target and quit" => {
+                        assert_eq!(std::fs::read_to_string(&merged).unwrap(), "merged\n");
+                        assert!(resolved.unwrap().load(Ordering::Relaxed), "{window:?}: Git is told it is resolved");
+                    }
+                    _ => {}
+                }
+                std::fs::remove_dir_all(dir).ok();
+            }
+        }
+    }
+
+    /// The capture shortcut is pressed from another application, so the window
+    /// it reaches may be a hidden one with a held close's prompt waiting in it.
+    /// Nothing lands under that prompt, but it has to come into view: dropped
+    /// unseen, the shortcut looked broken and the question stayed out of sight.
+    #[test]
+    fn a_capture_under_a_waiting_quit_prompt_brings_the_prompt_into_view() {
+        use egui::ViewportCommand::{Focus, Minimized, Visible};
+        for window in HIDDEN_WINDOWS {
+            let mut app = test_app();
+            app.panels[0].text = "pasted note\n".into();
+            let ctx = egui::Context::default();
+            logic_only_close(&mut app, &ctx, window);
+            assert!(app.quit_guard, "{window:?}");
+
+            let mut input = egui::RawInput { focused: false, ..Default::default() };
+            let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+            (viewport.minimized, viewport.occluded) = window;
+            let output = ctx.run_logic(&input, |ctx| {
+                app.apply_global_captures(ctx, vec![Some("captured".into())]);
+            });
+            let commands = output.viewport_commands.get(&egui::ViewportId::ROOT).cloned().unwrap_or_default();
+            assert_eq!(commands, [Visible(true), Minimized(false), Focus], "{window:?}");
+            assert_eq!(app.panels.len(), 2, "{window:?}: nothing lands under the prompt");
+            assert!(app.quit_guard, "{window:?}");
+        }
+    }
+
+    /// Git reads the exit status, and both ways out of a merge session give it
+    /// through this one function -- `main` once `run_native` returns, `on_exit`
+    /// for a macOS quit after which it never does -- so they cannot disagree.
+    #[test]
+    fn git_hears_failure_exactly_when_the_merge_is_unresolved() {
+        assert_eq!(mergetool_exit_status(Some(false)), Some(1));
+        assert_eq!(mergetool_exit_status(Some(true)), None);
+        assert_eq!(mergetool_exit_status(None), None, "not a merge session");
+    }
+
+    /// The Dock's Quit and logout make no close request, so the answer `on_exit`
+    /// gives Git is settled from Git's file right there, as a close would settle
+    /// it -- not taken from what the last drawn frame happened to publish.
+    /// Returning paths (`returns_to_main = true`, i.e. normal window closes and
+    /// Linux) still refresh `resolved` for `main` without arming `Drop` to exit
+    /// early.
+    #[test]
+    fn exiting_without_a_close_request_tells_git_what_its_file_holds() {
+        assert_eq!(test_app().drop_exit_status_for_git(false), None, "not a merge session");
+
+        let dir = temp_path("mergetool-exit-status");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (base, local, remote) = (dir.join("b"), dir.join("l"), dir.join("r"));
+        std::fs::write(&base, "base\n").unwrap();
+        std::fs::write(&local, "ours\n").unwrap();
+        std::fs::write(&remote, "theirs\n").unwrap();
+        let merged = dir.join("MERGED");
+        let (mut app, resolved) = test_mergetool_app(&[base, local, remote], merged.clone());
+        assert!(!app.close_allowed);
+        assert_eq!(app.drop_exit_status_for_git(false), Some(1), "nothing saved yet");
+        assert!(!resolved.load(Ordering::Relaxed));
+        assert_eq!(app.drop_exit_status_for_git(true), None, "normal close exits from main");
+        assert!(!resolved.load(Ordering::Relaxed));
+
+        let result = app.result_panel().unwrap();
+        app.panels[result].text = "merged\n".into();
+        app.panels[result].dirty = true;
+        assert!(app.save_result(false));
+        assert_eq!(app.drop_exit_status_for_git(false), None);
+        assert!(resolved.load(Ordering::Relaxed));
+
+        // Rewritten by another program after the save, with no frame since.
+        std::fs::write(&merged, "edited outside\n").unwrap();
+        assert!(resolved.load(Ordering::Relaxed), "what the last frame published");
+        assert_eq!(app.drop_exit_status_for_git(true), None, "returning path leaves exit to main");
+        assert!(!resolved.load(Ordering::Relaxed), "and still refreshes the flag `main` reads");
+        assert_eq!(app.drop_exit_status_for_git(false), Some(1));
+
+        // Edited again in the window after a save that still stands.
+        std::fs::write(&merged, "merged\n").unwrap();
+        app.refresh_saved_result_from_disk();
+        app.panels[result].text.push_str("more\n");
+        app.panels[result].dirty = true;
+        assert_eq!(app.drop_exit_status_for_git(false), Some(1));
+
+        // Once a close request is allowed through, `close_allowed` is set so
+        // `on_exit` lets `run_native` return to `main`.
+        app.closing = true;
+        assert!(!logic_only_close(&mut app, &egui::Context::default(), HIDDEN_WINDOWS[0])
+            .contains(&egui::ViewportCommand::CancelClose));
+        assert!(app.close_allowed);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn unavailable_global_capture_keeps_the_fallback_in_help_after_dismissal() {
         let message = crate::hotkey::unavailable_message("shortcut already in use");
-        let mut app = App::new(test_app().delta, Settings::default(), Launch {
+        let mut app = test_app_with_launch(test_delta(), Settings::default(), Launch {
             hotkey: Some(Err(message.clone())), ..Default::default()
         });
         assert!(message.contains(keys::paste_panel_label()));
@@ -7094,7 +7636,7 @@ mod tests {
 
     fn modal_test_context() -> (egui::Context, egui::Rect) {
         let ctx = egui::Context::default();
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, 20.0, 24.0);
         ctx.enable_accesskit();
         let screen =
@@ -7124,7 +7666,7 @@ mod tests {
         for ui_pt in [13.0, 20.0] {
             let mut app = test_app();
             let ctx = egui::Context::default();
-            ctx.set_fonts(crate::fonts::definitions(None, None, None));
+            ctx.set_fonts(crate::fonts::test_definitions());
             crate::theme::install(&ctx, ui_pt, 12.5);
             ctx.enable_accesskit();
             let mut drawer_rect = egui::Rect::NOTHING;
@@ -7202,7 +7744,7 @@ mod tests {
         let mut app = test_app();
         app.show_help = true;
         let ctx = egui::Context::default();
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, 20.0, 24.0);
         ctx.enable_accesskit();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(720.0, 480.0));
@@ -7527,7 +8069,7 @@ mod tests {
     fn the_settings_drawer_aligns_its_fields_at_its_default_width() {
         let mut app = test_app();
         let ctx = egui::Context::default();
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, crate::settings::DEFAULT_UI_PT, 12.5);
         ctx.enable_accesskit();
         let mut output = ctx.run_ui(Default::default(), |ui| {
@@ -7672,7 +8214,7 @@ mod tests {
         let missing = dir.join("missing.txt");
         let second = dir.join("second.txt");
         std::fs::write(&second, "second\n").unwrap();
-        let app = App::new(test_app().delta, Settings::default(), Launch {
+        let app = test_app_with_launch(test_delta(), Settings::default(), Launch {
             files: vec![missing, second.clone()], watch: true, ..Launch::default()
         });
         assert!(app.panels[0].path.is_none());
@@ -8536,7 +9078,7 @@ mod tests {
         app.find_query = "a".into();
         app.focus_find = true;
         let ctx = egui::Context::default();
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, crate::settings::DEFAULT_UI_PT, app.settings.mono_pt);
         for _ in 0..3 {
             find_test_pass(&mut app, &ctx, Vec::new());
@@ -8583,7 +9125,7 @@ mod tests {
             columns: app.columns, hunks: Vec::new(), problem: None, warnings: Vec::new(), changes: 0,
         });
         let ctx = egui::Context::default();
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, crate::settings::DEFAULT_UI_PT, app.settings.mono_pt);
         find_test_pass(&mut app, &ctx, Vec::new());
         let first = app.find_matches.as_ref().unwrap().1.as_ptr();
@@ -8609,7 +9151,7 @@ mod tests {
             columns: app.columns, hunks: Vec::new(), problem: None, warnings: Vec::new(), changes: 0,
         });
         let ctx = egui::Context::default();
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, crate::settings::DEFAULT_UI_PT, app.settings.mono_pt);
         ctx.enable_accesskit();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 480.0));
@@ -8643,7 +9185,7 @@ mod tests {
             app.cache.get_mut(&1).unwrap().lines = ansi::parse(text.as_bytes()).into();
             app.show_find = true;
             let ctx = egui::Context::default();
-            ctx.set_fonts(crate::fonts::definitions(None, None, None));
+            ctx.set_fonts(crate::fonts::test_definitions());
             crate::theme::install(&ctx, ui_pt, mono_pt);
             for _ in 0..3 {
                 find_test_pass(&mut app, &ctx, Vec::new());
@@ -8680,7 +9222,7 @@ mod tests {
 
     fn diff_test_context(app: &App) -> egui::Context {
         let ctx = egui::Context::default();
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, crate::settings::DEFAULT_UI_PT, app.settings.mono_pt);
         ctx
     }
@@ -8990,7 +9532,7 @@ mod tests {
         for (a, b) in [("", "added\n"), ("deleted\n", ""), ("", "")] {
             std::fs::write(&left, a).unwrap();
             std::fs::write(&right, b).unwrap();
-            let mut app = App::new(
+            let mut app = test_app_with_launch(
                 delta.clone(),
                 Settings { inherit_gitconfig: false, ..Settings::default() },
                 Launch { files: vec![left.clone(), right.clone()], ..Launch::default() },
@@ -9025,7 +9567,7 @@ mod tests {
             assert!(!compare.1.is_disabled(), "empty files must remain retryable");
         }
 
-        let startup = |files, preload| App::new(
+        let startup = |files, preload| test_app_with_launch(
             delta.clone(), Settings::default(),
             Launch { files, preload, ..Launch::default() },
         );
@@ -9050,7 +9592,7 @@ mod tests {
                         app.in_flight = Some(app.current_key());
                     }
                     let ctx = egui::Context::default();
-                    ctx.set_fonts(crate::fonts::definitions(None, None, None));
+                    ctx.set_fonts(crate::fonts::test_definitions());
                     crate::theme::install(&ctx, ui_pt, 12.5);
                     ctx.enable_accesskit();
                     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 480.0));
@@ -9091,7 +9633,7 @@ mod tests {
         app.panels[0].text = "left".into();
         app.panels[1].text = "right".into();
         let ctx = egui::Context::default();
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, 20.0, 12.5);
         ctx.enable_accesskit();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 480.0));
@@ -9120,7 +9662,7 @@ mod tests {
                 let mut app = merging_app("a\n", "b\n", vec![(hunk(0..1, 0..1), 0..2)]);
                 app.cache.get_mut(&1).unwrap().lines = ansi::parse(b"-a\n+b\n").into();
                 let ctx = egui::Context::default();
-                ctx.set_fonts(crate::fonts::definitions(None, None, None));
+                ctx.set_fonts(crate::fonts::test_definitions());
                 crate::theme::install(&ctx, crate::settings::DEFAULT_UI_PT, app.settings.mono_pt);
                 ctx.enable_accesskit();
                 // Let real panel sizing establish columns before making this
@@ -9194,7 +9736,7 @@ mod tests {
         let mut app = merging_app("a\n", "b\n", vec![(hunk(0..1, 0..1), 0..2)]);
         app.cache.get_mut(&1).unwrap().lines = ansi::parse(b"-a\n+b\n").into();
         let ctx = egui::Context::default();
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, crate::settings::DEFAULT_UI_PT, app.settings.mono_pt);
         ctx.enable_accesskit();
         app.in_flight = Some(app.current_key());
@@ -9225,15 +9767,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let left = dir.join("left.txt");
         let right = dir.join("right.txt");
-        let line = "a line of text to compare\n";
+        let line = format!("{}\n", "a line of text to compare; ".repeat(10));
         let content = line.repeat(AUTO_RENDER_BYTES / (2 * line.len()) + 1);
         std::fs::write(&left, &content).unwrap();
         std::fs::write(&right, &content).unwrap();
-        let large = App::new(
-            Delta {
-                path: PathBuf::from("delgui-test-delta-does-not-exist"),
-                version: (0, 19, 0), version_string: "delta test".into(),
-            },
+        let large = test_app_with_launch(
+            test_delta(),
             Settings::default(),
             Launch { files: vec![left, right], ..Launch::default() },
         );
@@ -9245,16 +9784,18 @@ mod tests {
         let mut rendering = test_app();
         rendering.panels[0].text = "left\n".into();
         rendering.in_flight = Some(rendering.current_key());
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::fonts::test_definitions());
+        ctx.enable_accesskit();
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
         for (mut app, title, explanation, pending) in [
             (test_app(), "Nothing to compare yet", "Put text in two panels", false),
             (paste, "Ready to compare", "Choose Compare", false),
             (large, "Ready to compare", "Automatic comparison is paused for large inputs", false),
             (rendering, "Comparing…", "Preparing the differences", true),
         ] {
-            let ctx = egui::Context::default();
-            ctx.set_fonts(crate::fonts::definitions(None, None, None));
+            ctx.memory_mut(|m| *m = Default::default());
             crate::theme::install(&ctx, crate::settings::DEFAULT_UI_PT, app.settings.mono_pt);
-            ctx.enable_accesskit();
             for _ in 0..2 {
                 let tree = app_ui_test_pass(&mut app, &ctx, Vec::new());
                 let contains = |expected: &str| tree.nodes.iter().any(|(_, node)| {
@@ -9280,7 +9821,7 @@ mod tests {
     fn the_empty_screen_opens_the_shortcuts_overlay_and_explains_the_baseline() {
         let mut app = test_app();
         let ctx = egui::Context::default();
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, crate::settings::DEFAULT_UI_PT, app.settings.mono_pt);
         ctx.enable_accesskit();
         let tree = app_ui_test_pass(&mut app, &ctx, Vec::new());
@@ -9379,7 +9920,7 @@ mod tests {
         assert!(app.save_result_to(result, saved.clone(), true));
         app.in_flight = Some(app.current_key());
         let ctx = egui::Context::default();
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, crate::settings::DEFAULT_UI_PT, app.settings.mono_pt);
         ctx.enable_accesskit();
         for _ in 0..3 {
@@ -9453,7 +9994,7 @@ mod tests {
         }
         app.in_flight = Some(app.current_key());
         let ctx = egui::Context::default();
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, crate::settings::DEFAULT_UI_PT, app.settings.mono_pt);
         ctx.enable_accesskit();
         for frame in 0..12 {
@@ -9472,7 +10013,7 @@ mod tests {
         for height in [20.0, 50.0, 120.0] {
             let app = test_app();
             let ctx = egui::Context::default();
-            ctx.set_fonts(crate::fonts::definitions(None, None, None));
+            ctx.set_fonts(crate::fonts::test_definitions());
             crate::theme::install(&ctx, 20.0, 24.0);
             ctx.enable_accesskit();
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, height));
@@ -10032,7 +10573,7 @@ mod tests {
         app.cache.get_mut(&1).unwrap().lines = ansi::parse(b"-a\n+b\n").into();
 
         let ctx = egui::Context::default();
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, crate::settings::DEFAULT_UI_PT, 12.5);
         ctx.enable_accesskit();
         let mut output = ctx.run_ui(
@@ -10516,7 +11057,7 @@ mod tests {
     fn a_take_over_a_real_render_lands_on_the_candidates_lines() {
         let delta = Delta::discover().expect("this test requires `delta` on PATH");
         let ctx = egui::Context::default();
-        let mut app = App::new(delta, Settings::default(), Launch::default());
+        let mut app = test_app_with_launch(delta, Settings::default(), Launch::default());
         app.opts.inherit_gitconfig = false;
         app.panels[0].text = "fn one() {}\nfn two() {}\nfn three() {}\n".into();
         app.panels[1].text = "fn one() {}\nfn TWO() {}\nfn three() {}\n".into();
@@ -10580,7 +11121,7 @@ mod tests {
             for scale in [1.0, 1.5, 2.0] {
                 let ctx = egui::Context::default();
                 ctx.set_pixels_per_point(scale);
-                ctx.set_fonts(crate::fonts::definitions(None, None, None));
+                ctx.set_fonts(crate::fonts::test_definitions());
                 crate::theme::install(&ctx, 13.0, size);
                 let mut text = "a row\n".repeat(40);
                 let mut output = ctx.run_ui(Default::default(), |ui| {
@@ -10608,7 +11149,7 @@ mod tests {
                 panel.resniff();
             }
             let ctx = egui::Context::default();
-            ctx.set_fonts(crate::fonts::definitions(None, None, None));
+            ctx.set_fonts(crate::fonts::test_definitions());
             crate::theme::install(&ctx, ui_pt, mono_pt);
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(720.0, 480.0));
             let mut bounds = egui::Rect::NOTHING;
@@ -10643,7 +11184,7 @@ mod tests {
         assert_eq!(app.reveal_panel, Some(added));
 
         let ctx = egui::Context::default();
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, 20.0, 24.0);
         ctx.enable_accesskit();
         let screen =
@@ -10694,7 +11235,7 @@ mod tests {
         panel.resniff();
 
         let ctx = egui::Context::default();
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, crate::settings::DEFAULT_UI_PT, 12.5);
         ctx.enable_accesskit();
         let input = egui::RawInput {
@@ -10800,7 +11341,7 @@ mod tests {
         assert_eq!(app.result_seed_indices().collect::<Vec<_>>(), vec![2]);
 
         let ctx = egui::Context::default();
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, crate::settings::DEFAULT_UI_PT, 12.5);
         ctx.enable_accesskit();
         let mut output = ctx.run_ui(Default::default(), |ui| app.pair_strip(ui, &ctx));
@@ -10893,7 +11434,7 @@ mod tests {
         app.shown = 1;
 
         let ctx = egui::Context::default();
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, 20.0, 24.0);
         ctx.enable_accesskit();
         let screen =
@@ -10958,7 +11499,7 @@ mod tests {
         let mut app = test_app();
         app.reveal_pair = Some(app.shown);
         let ctx = egui::Context::default();
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, crate::settings::DEFAULT_UI_PT, 12.5);
         let mut output = ctx.run_ui(Default::default(), |ui| app.pair_strip(ui, &ctx));
         output.textures_delta.clear();
@@ -11000,7 +11541,7 @@ mod tests {
         app.start_result(Some(0));
 
         let ctx = egui::Context::default();
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, 20.0, 24.0);
         ctx.enable_accesskit();
         // A 128-point outer bottom panel leaves 104 points after its symmetric
@@ -11634,7 +12175,7 @@ mod tests {
         app.find_query = "ap-south".into();
         app.open_find();
         let ctx = egui::Context::default();
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, crate::settings::DEFAULT_UI_PT, app.settings.mono_pt);
         for _ in 0..3 {
             find_test_pass(&mut app, &ctx, Vec::new());
@@ -11811,12 +12352,12 @@ mod tests {
             (crate::settings::DEFAULT_UI_PT, egui::vec2(1_240.0, 860.0)),
             (20.0, egui::vec2(720.0, 480.0)),
         ] {
-            let mut app = App::new(test_app().delta, Settings::default(), Launch {
+            let mut app = test_app_with_launch(test_delta(), Settings::default(), Launch {
                 hotkey: Some(Err(message.clone())), ..Default::default()
             });
             app.show_help = true;
             let ctx = egui::Context::default();
-            ctx.set_fonts(crate::fonts::definitions(None, None, None));
+            ctx.set_fonts(crate::fonts::test_definitions());
             crate::theme::install(&ctx, ui_pt, 12.5);
             ctx.enable_accesskit();
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
@@ -12064,7 +12605,7 @@ mod tests {
         let (left, right) = (dir.join("left"), dir.join("right"));
         std::fs::create_dir_all(&left).unwrap();
         std::fs::create_dir_all(&right).unwrap();
-        let app = App::new(test_app().delta, Settings::default(), Launch {
+        let app = test_app_with_launch(test_delta(), Settings::default(), Launch {
             files: vec![left.clone(), right], ..Launch::default()
         });
         let error = app.startup_error.as_deref().expect("a startup error");
@@ -12075,7 +12616,7 @@ mod tests {
         // One folder beside a file is named alone, and git is not blamed.
         let file = dir.join("v1.txt");
         std::fs::write(&file, "version 1\n").unwrap();
-        let app = App::new(test_app().delta, Settings::default(), Launch {
+        let app = test_app_with_launch(test_delta(), Settings::default(), Launch {
             files: vec![file, left.clone()], ..Launch::default()
         });
         assert_eq!(
@@ -12093,7 +12634,7 @@ mod tests {
         for file in &files {
             std::fs::write(file, "quote\n").unwrap();
         }
-        let app = App::new(test_app().delta, Settings::default(), Launch {
+        let app = test_app_with_launch(test_delta(), Settings::default(), Launch {
             files: files.clone(), ..Launch::default()
         });
         assert_eq!(app.panels.len(), MAX_PANELS);
@@ -12124,7 +12665,7 @@ mod tests {
         assert_eq!(app.combine_unavailable_reason(), Some(PANELS_FULL));
 
         let ctx = egui::Context::default();
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, crate::settings::DEFAULT_UI_PT, 12.5);
         ctx.enable_accesskit();
         let mut output = ctx.run_ui(Default::default(), |ui| app.pair_strip(ui, &ctx));
@@ -12194,7 +12735,7 @@ mod tests {
         let dir = temp_path("two-windows");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("app.ron");
-        let mut app = App::new(test_app().delta, Settings::default(), Launch {
+        let mut app = test_app_with_launch(test_delta(), Settings::default(), Launch {
             settings_file: Some(file.clone()), ..Launch::default()
         });
         let other_window = Settings { theme: ThemeChoice::Light, ..Settings::default() };
@@ -12242,7 +12783,7 @@ mod tests {
         let loaded = Settings::load(Some(&file));
         let fallback = loaded.settings.ui_font.clone();
         assert_ne!(fallback, original.ui_font);
-        let mut app = App::new(test_app().delta, loaded.settings, Launch {
+        let mut app = test_app_with_launch(test_delta(), loaded.settings, Launch {
             settings_file: Some(file.clone()),
             settings_before_repairs: Some(loaded.original),
             ..Launch::default()
@@ -12257,7 +12798,7 @@ mod tests {
 
     #[test]
     fn a_skipped_paste_is_said_in_the_window() {
-        let app = App::new(test_app().delta, Settings::default(), Launch {
+        let app = test_app_with_launch(test_delta(), Settings::default(), Launch {
             paste_skipped: true, ..Launch::default()
         });
         assert_eq!(app.notice.as_deref(), Some("The clipboard held no text, so --paste was skipped."));
@@ -12311,7 +12852,7 @@ mod tests {
             .unwrap_or(1000);
         let merging = std::env::var_os("DELGUI_MEASURE_MERGE").is_some();
         let delta = Delta::discover().expect("this measurement requires `delta` on PATH");
-        let mut app = App::new(delta, Settings::default(), Launch::default());
+        let mut app = test_app_with_launch(delta, Settings::default(), Launch::default());
         app.opts.inherit_gitconfig = false;
         let (left, right) = repeated_example_pair(kilobytes * 1000);
         app.panels[0].text = left;
@@ -12334,7 +12875,7 @@ mod tests {
         let (rows, hunks) = (cached.lines.len(), cached.hunks.len());
         assert_eq!(cached.problem, None);
         let ctx = egui::Context::default();
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, crate::settings::DEFAULT_UI_PT, app.settings.mono_pt);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
         let frame = |app: &mut App| {

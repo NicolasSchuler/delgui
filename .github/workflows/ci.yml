@@ -129,3 +129,13 @@ jobs:
       # Type-checking all targets (including tests and examples) verifies the
       # promised compiler floor at a fraction of `cargo build`'s time and cache.
       - run: cargo check --locked --workspace --all-targets
+
+  links:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Offline keeps it deterministic; fragments catch renamed headings in the generated reference.
+      - uses: lycheeverse/lychee-action@v2
+        with:
+          args: --offline --include-fragments --no-progress './**/*.md'
+          fail: true
