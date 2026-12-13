@@ -7,7 +7,7 @@
 A desktop diff and merge tool for macOS and Linux, powered by Git and
 [delta](https://github.com/dandavison/delta).
 
-[Install](docs/install.md) · [Try it](#try-it) · [Documentation](docs/README.md) · [Git setup](docs/git.md)
+[Install](docs/install.md) · [Try it](#try-it) · [Online manual](https://nicolasschuler.github.io/delgui/) · [Git setup](docs/git.md)
 
 </div>
 
@@ -31,7 +31,7 @@ are on your `PATH`. You can compare text outside a Git repository.
 2. Click **Compare** or press <kbd>⌘Enter</kbd> on macOS or <kbd>Ctrl+Enter</kbd> on Linux.
 3. Use **Copy diff** to share the changes or **Combine…** to build a new version.
 
-[Try a guided example →](docs/guide.md)
+[Try a guided example →](docs/guide.md) · [All guides for this version](docs/README.md)
 
 ## Working with files
 

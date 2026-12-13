@@ -8,7 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- A searchable manual with a paste-and-merge tutorial, task guides and a
+- A [searchable online manual](https://nicolasschuler.github.io/delgui/)
+  with a paste-and-merge tutorial, task guides and a
   shortcut index. `llms.txt` and `llm.txt` link assistants to the same documentation.
 - The README and manual use the new Folded Moth icon. Download the navy tile
   or the transparent PNG and SVG from the [documentation home](docs/README.md).

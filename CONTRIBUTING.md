@@ -132,6 +132,11 @@ Use [mdBook](https://rust-lang.github.io/mdBook/guide/installation.html) 0.5
 and open `target/manual/index.html`. The book, search index and Markdown copies for
 assistants live under `target/manual/`. To preview live edits, run `mdbook serve`.
 
+The [online manual](https://nicolasschuler.github.io/delgui/) follows `main`.
+When the manual or its build files change, [Publish manual](.github/workflows/pages.yml)
+runs `just docs-check` and deploys `target/manual/` to GitHub Pages. To republish
+the current manual, run **Publish manual** from the Actions tab on `main`.
+
 - Use `just bless-docs` after changing the reference generator. Check the resulting diff.
 - Run `just docs-check` to rebuild and check HTML links, fragments and model guide links.
   `just check` covers the Markdown sources, keyboard shortcuts, Git recipe and the
