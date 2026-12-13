@@ -1,33 +1,30 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-  <title>delgui — Folded Delta</title>
+  <title>delgui — Folded Moth</title>
   <defs>
-    <linearGradient id="base">
-      <stop stop-color="#961d16"/>
-      <stop offset=".24" stop-color="#ff6954"/>
-      <stop offset=".47" stop-color="#ff9a76"/>
-      <stop offset=".73" stop-color="#86daac"/>
-      <stop offset="1" stop-color="#266549"/>
+    <linearGradient id="crease" gradientUnits="userSpaceOnUse" x1="39" y1="82" x2="44" y2="91">
+      <stop stop-color="#130819" stop-opacity=".48"/>
+      <stop offset="1" stop-color="#130819" stop-opacity="0"/>
     </linearGradient>
-    <linearGradient id="coral" gradientUnits="userSpaceOnUse" x1="59" y1="37" x2="74" y2="104">
-      <stop stop-color="#8f1914"/>
-      <stop offset=".13" stop-color="#ff5840"/>
-      <stop offset=".8" stop-color="#ff755f"/>
-      <stop offset="1" stop-color="#b7251a"/>
+    <linearGradient id="shadow" gradientUnits="userSpaceOnUse" x1="39" y1="75" x2="40" y2="80">
+      <stop stop-color="#1b0811" stop-opacity=".42"/>
+      <stop offset="1" stop-color="#1b0811" stop-opacity="0"/>
     </linearGradient>
-    <linearGradient id="mint" x1=".2" y1=".06" x2=".72" y2="1">
-      <stop stop-color="#24573e"/>
-      <stop offset=".22" stop-color="#9be5b9"/>
-      <stop offset=".8" stop-color="#70cc9d"/>
-      <stop offset="1" stop-color="#246047"/>
-    </linearGradient>
-    <linearGradient id="paper" x2=".3" y2="1">
-      <stop stop-color="#fff8e6"/>
-      <stop offset="1" stop-color="#f2d4a0"/>
-    </linearGradient>
+    <g id="wing">
+      <path d="M60 71 47 102l-6 4-19-13 5-12 6-9Z"/>
+      <path fill="#210b11" opacity=".23" d="M60 71 47 102l-6 4Z"/>
+      <path fill="url(#crease)" d="M60 71 41 106 22 93Z"/>
+      <path fill="url(#shadow)" d="M60 71 22 93l5-12 6-9Z"/>
+      <path d="M4 19C12 36 48 32 60 54v18l-24 4Q20 76 15 61L6 32Q4 25 4 19Z"/>
+    </g>
   </defs>
-  <path fill="url(#base)" d="M38 92h52l10 22-6 1H34l-12-1Z"/>
-  <path fill="url(#coral)" d="M51 15h27L31 109q-3 6 3 6l-24-2q-9-1-5-10Z"/>
-  <path fill="url(#mint)" d="M76 14q2 0 3 3l44 86q3 7-4 8l-25 4q6 0 3-6L64 43Z"/>
-  <path fill="url(#paper)" stroke="#b37c46" stroke-width=".8" stroke-linejoin="round"
-        d="M34 48 50 17q1-3 5-3h21q2 0 3 3-2-3-4 1L67 34q-1 2-4 3l-18 4q-8 2-11 7Z"/>
+  <use href="#wing" fill="#ff3926"/>
+  <use href="#wing" fill="#62e58c" transform="translate(128 0) scale(-1 1)"/>
+  <path fill="#020d2c" d="M20 52h31v9H20ZM79 52h9v-9h9v9h9v9h-9v9h-9v-9H79Z"/>
+  <g stroke="#50433e" stroke-linejoin="round" stroke-width="1.15" paint-order="stroke fill" fill="#ffefd7">
+    <path vector-effect="non-scaling-stroke" d="M64 47Q60 28 46 24c-4-1-5 4-1 5Q57 31 63 48h2Q71 31 83 29c4-1 3-6-1-5Q68 28 64 47Z"/>
+    <path vector-effect="non-scaling-stroke" d="M64 49 59.5 54v31l4.5 24 4.5-24V54Z"/>
+    <circle vector-effect="non-scaling-stroke" cx="64" cy="48" r="4.25"/>
+  </g>
+  <path fill="#ecd7bb" d="M64 59v48l4-22V55Z"/>
+  <path fill="#fffaf0" d="m60 54 4 5 4-5-2-2h-4Z"/>
 </svg>

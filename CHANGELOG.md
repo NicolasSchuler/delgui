@@ -10,7 +10,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - A searchable manual with a paste-and-merge tutorial, task guides and a
   shortcut index. `llms.txt` and `llm.txt` link assistants to the same documentation.
-- The README and manual use the new Folded Delta icon. Download the navy tile
+- The README and manual use the new Folded Moth icon. Download the navy tile
   or the transparent PNG and SVG from the [documentation home](docs/README.md).
 - `delgui -- FILE...` accepts literal paths starting with a dash. The Git difftool
   setup now uses this separator. All four `--mergetool` arguments are literal paths.
