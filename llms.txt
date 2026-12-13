@@ -1,0 +1,39 @@
+# delgui
+
+> delgui is a desktop app for comparing and combining text on macOS and Linux. It uses Git to find changes and the installed delta binary to highlight them.
+
+Run `delgui --version` and `delgui --help` to check the installed build. This guide describes the development branch. For 0.2.0, use its tagged reference and Git recipe. That release has binary archives, no shell installer, no `--` path separator and no **Save disk copy…** command. Its **Copy diff** copies the rendered layout instead of a unified patch.
+
+delgui requires delta 0.18 or newer and Git 2.42 or newer with named pipe support on `PATH`. A Git repository is optional for everyday comparisons. Launch from a terminal, including on macOS.
+
+- `delgui` opens two editable panels. Paste the original into A and a revision into B, then choose **Compare**.
+- `delgui a.txt b.txt c.txt` compares each candidate with a single baseline. Switch tabs to change candidates.
+- `delgui --paste new.txt` compares clipboard text with a file. `--hotkey` enables global capture while running on macOS or Linux with X11. On Wayland, paste with the app focused.
+- `delgui --watch a.txt b.txt` reloads files on save. Editing a panel pauses following for that panel.
+- `delgui --combine a.txt b.txt` starts a result from A. Take selected changes, then edit, copy or save the result. **Copy diff** copies the remaining patch.
+- There are six panels including the result, up to 4 MB per panel. Above 1 MB combined input, choose **Compare** after edits. Inputs are text files or buffers. Directory comparisons are unsupported.
+- Git mergetool binds `BASE LOCAL REMOTE MERGED` in order. Review both sides and save to `MERGED`. A separate export does not resolve a conflict. Quitting unresolved can restore Git’s backup over a working file.
+- On 0.2.0, paste into an empty panel to preserve selected text. Save before closing a hidden window. On macOS, Dock Quit during an unsaved merge can report success to Git. Use the visible window’s close button and inspect `git diff --cached`.
+- Comparisons use local pipes. Input edits stay in the window. Preferences include ignore patterns. Clipboard history and Git backups can retain text. Redact diagnostics before sharing.
+
+## Start here
+
+- [Installation, platforms and dependencies](docs/install.md)
+- [First comparison and selective merge](docs/guide.md)
+- [User documentation by task](docs/README.md)
+- [Release 0.2.0 reference and Git setup](https://raw.githubusercontent.com/NicolasSchuler/delgui/v0.2.0/docs/reference.md)
+
+## Workflows
+
+- [Baselines, navigation, Find, filters and copying diffs](docs/comparing.md)
+- [Combining changes, undo and saving](docs/combining.md)
+- [Watching files](docs/watching.md)
+- [Clipboard capture](docs/clipboard.md)
+- [Git difftool and mergetool](docs/git.md)
+- [Languages, fonts and delta configuration](docs/appearance.md)
+
+## Reference and support
+
+- [Generated reference for flags, shortcuts, settings, limits and the render pipeline](docs/reference.md)
+- [Local storage, clipboard and diagnostics](docs/privacy.md)
+- [Startup, comparison and rendering problems](docs/troubleshooting.md)

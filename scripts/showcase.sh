@@ -37,7 +37,7 @@ export XDG_CONFIG_HOME="$config" GIT_ATTR_NOSYSTEM=1
 
 DELGUI_SHOWCASE_DIR="$out" cargo test -p delgui --bin delgui -- --ignored app::showcase::
 
-names=(delgui delgui-light merge merge-light)
+names=(delgui delgui-light merge merge-light tutorial tutorial-light)
 for name in "${names[@]}"; do
     [ -f "$out/$name.png" ] || {
         echo "showcase.sh: the scenes drew no $name.png; docs/images is unchanged" >&2

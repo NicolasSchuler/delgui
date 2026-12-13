@@ -40,6 +40,16 @@ use crate::settings::{self, Context, MONO_PT, ResultPlacement, Settings, ThemeCh
 /// Where the generated file lives, relative to the workspace root.
 pub const PATH: &str = "docs/reference.md";
 
+/// Read the two paste blocks as the reader sees them. Both the headless test
+/// and the screenshot use these so an edit cannot silently join the changes.
+pub(crate) fn tutorial_inputs() -> [&'static str; 2] {
+    let mut blocks = include_str!("../../../docs/guide.md").split("```text\n").skip(1);
+    std::array::from_fn(|_| {
+        let block = blocks.next().expect("two text blocks in the tutorial");
+        block.split_once("```").expect("closing tutorial fence").0
+    })
+}
+
 /// What each command-line flag does. Keyed on `crate::cli::flags`, and
 /// `tests::every_flag_is_documented` fails if one is added without a row.
 fn describe_flag(flag: &str) -> Option<(&'static str, &'static str)> {
@@ -81,55 +91,29 @@ fn describe_flag(flag: &str) -> Option<(&'static str, &'static str)> {
 /// documented before it compiles.
 fn describe_action(action: Action) -> &'static str {
     match action {
-        Action::OpenFile => "If the result is on screen, choose an input panel's tab first.",
-        Action::CloseWindow => "Unsaved panel or result text is confirmed first.",
-        Action::Quit => {
-            "Unsaved panel or result text is confirmed first, as when closing the window. On macOS, Quit in the application menu asks too, where by default that menu item would end the app without asking."
-        }
-        Action::Compare => {
-            "Re-reads any untouched file-backed panels from disk first, like the **Compare** button. This is also how to compare panels over the [automatic comparison](#limits) limit."
-        }
-        Action::Find => {
-            "Searches the rendered rows for literal, case-sensitive text. Pressed again while the bar is open, it selects the query so typing replaces it. Return moves to the next match and Shift+Return moves back without leaving the field. The count also names the context it searched. After a miss in Changes only or Some context, when no result is being built, **Search whole file** switches the Show setting to Whole file and repeats the query. Esc closes Find."
-        }
-        Action::NextMatch => "Wraps at the end.",
-        Action::PreviousMatch => "Wraps at the start.",
-        Action::NextChange => {
-            "Works in every comparison, not only while building a result. When context joins several changes into one block, the counter also says how many changes the blocks hold; in Whole file view there is a single block."
-        }
+        Action::OpenFile => "Select an input tab first if you’re building a result.",
+        Action::CloseWindow | Action::Quit => "Asks before discarding unsaved work.",
+        Action::Compare => "Reloads untouched files. Use this for [large inputs](#limits).",
+        Action::Find => "Searches [visible diff text](comparing.md#finding-text) with case-sensitive matching.",
+        Action::NextMatch => "Also Return in Find. Wraps at the end.",
+        Action::PreviousMatch => "Also Shift+Return in Find. Wraps at the start.",
+        Action::NextChange => "Use **Changes only** to separate [nearby changes](comparing.md#moving-between-differences).",
         Action::PreviousChange => "",
-        Action::AddPanel => "An empty one, up to the [panel limit](#limits).",
+        Action::AddPanel => "Adds an empty panel up to the [limit](#limits).",
         Action::RemovePanel => "Asks first if it holds unsaved text.",
-        Action::PasteIntoNewPanel => "Into the first empty panel, adding one if all are occupied and there is room. Its comparison is then shown, unless it is the baseline. Works while you are typing in a panel, too: the text goes to the fresh panel, not the focused one.",
-        Action::ShowDiff(_) => {
-            "Against the baseline. One shortcut per panel, matching the panel limit."
-        }
-        Action::MakeReference => {
-            "Every other panel is then compared against it."
-        }
-        Action::SwapSides => {
-            "Compares the same two panels the other way round: the baseline and the candidate on screen exchange places, so what was removed is now added. Not available while a result is being built, where the baseline is the result itself."
-        }
-        Action::ToggleSideBySide => "Toggles old and new in two columns instead of one.",
-        Action::ToggleLineNumbers => "Toggles line numbers beside each line.",
-        Action::ToggleWrap => {
-            "Toggles wrapping long lines instead of cutting them off at the column edge."
-        }
-        Action::ToggleSettings => "Opens or closes the settings drawer.",
-        Action::ToggleHelp => "Opens or closes the overlay listing every shortcut and gesture.",
-        Action::SaveResult => {
-            "The first save asks where, starting in the shared folder of the file-backed inputs when there is one. With `--mergetool` this writes MERGED and answers Git; saving an unchanged starting result there first asks for confirmation."
-        }
-        Action::SaveResultAs => {
-            "Asks where, starting from the result's current file once it has one. With `--mergetool` it is labelled **Export copy…** and starts beside Git's MERGED file with a copy name such as `notes.copy.txt`: choosing anywhere else exports a copy without changing where later saves go or marking the conflict resolved, and choosing MERGED itself writes it and resolves the conflict."
-        }
-        Action::TakeCurrentDifference => {
-            "While building a result, takes the selected difference from the candidate on screen."
-        }
-        Action::UndoTake => {
-            "Ignored while a text field has focus, where it is that field's own undo."
-        }
-        Action::RedoTake => "",
+        Action::PasteIntoNewPanel => "Uses the first empty panel or adds one. Keeps your selection intact.",
+        Action::ShowDiff(_) => "The number matches the panel’s letter.",
+        Action::MakeReference => "Compares the other panels with this one.",
+        Action::SwapSides => "Unavailable while building a result.",
+        Action::ToggleSideBySide => "Switches between two columns and one.",
+        Action::ToggleLineNumbers => "",
+        Action::ToggleWrap => "Applies to side-by-side view.",
+        Action::ToggleSettings => "Opens or closes the drawer.",
+        Action::ToggleHelp => "Includes mouse gestures.",
+        Action::SaveResult => "Asks where the first time. In a [Git merge](git.md), writes `MERGED`.",
+        Action::SaveResultAs => "In a Git merge, **Export copy…** to a separate file leaves the conflict unresolved.",
+        Action::TakeCurrentDifference => "Uses the selected candidate’s lines.",
+        Action::UndoTake | Action::RedoTake => "Inside an editor this affects typing.",
     }
 }
 
@@ -377,37 +361,35 @@ pub fn reference() -> String {
     } = o.clone();
 
     let onoff = |b: bool| if b { "on" } else { "off" };
-    let by_default = |b: bool| format!("on or off; {} by default", onoff(b));
+    let by_default = |b: bool| format!("on or off (default {})", onoff(b));
     let the_default = |is: bool| if is { ", the default" } else { "" };
 
     d.push_str("<!-- Generated by `crates/delgui/src/docs.rs`. Do not edit by hand. -->\n");
     d.push_str("<!-- Regenerate: DELGUI_BLESS=1 cargo test -p delgui docs:: -->\n\n");
-    d.push_str("# delgui reference\n\n");
     d.push_str(
-        "Every setting, shortcut, flag and limit in delgui, generated from the source that \
-         defines it. New to delgui? Start with the [guide](guide.md). For why it works the way \
-         it does, see [research.md](research.md).\n\n",
+        "[← Documentation](README.md) · [First comparison](guide.md)\n\n\
+         # delgui reference\n\n\
+         These shortcuts, defaults, options and limits come from the source for this build.\n\n\
+         - **Controls** · [Keyboard](#keyboard) · [Mouse](#mouse) · [Toolbar](#toolbar) · \
+         [Panels and result](#panel-and-result-controls)\n\
+         - **Configuration** · [Settings](#settings) · [Preferences and privacy](#settings-file-and-privacy)\n\
+         - **Commands** · [Command line](#command-line) · [Git setup](#use-with-git) · [Exit status](#exit-status)\n\
+         - **Diagnostics** · [Requirements and errors](#requirements-and-errors) · [Limits](#limits) · \
+         [Pipeline](#the-pipeline) · [Environment](#environment) · [Timings](#timings)\n\n",
     );
 
     // ---- Concepts -----------------------------------------------------------
     let _ = write!(
         d,
         "## Concepts\n\n\
-         - **Panel**: an editable text buffer. Type or paste into it, or load a file. delgui \
-         opens two, and you can add more up to the limit of {}.\n\
-         - **Baseline**: the panel every other panel is compared against. Click a panel's \
-         letter to choose it.\n\
-         - **Candidate**: a panel compared against the baseline. The candidate on screen is \
-         the one whose tab is selected.\n\
-         - **Comparison**: the baseline against one candidate. With more than two panels, \
-         each comparison has its own tab.\n\
-         - **Difference**: one block of changes, as Git reports it (Git calls it a *hunk*). \
-         The Show setting decides how much unchanged context surrounds it, and so how many \
-         changes one block holds.\n\
-         - **Result**: a panel you build from the others with **Combine…** and then save. \
-         Creating one makes it the baseline.\n\
-         - **Take**: copying one difference into the result, with its **Use B's version** \
-         button (named for the candidate on screen).\n\n",
+         A **panel** holds editable text. You start with two panels and can have up to {}. \
+         Choose a **baseline** by clicking its letter. Each other panel is a **candidate**. \
+         A **comparison** shows the baseline against one candidate.\n\n\
+         A **difference** is one block of changes, called a *hunk* in Git. \
+         [Show](#differences) controls how much unchanged text surrounds each change.\n\n\
+         **Combine…** creates a **result** panel and makes it the baseline. A **take** \
+         copies one difference from the selected candidate into the result. \
+         [Try it with two snippets](guide.md#keep-only-the-longer-timeout).\n\n",
         app::MAX_PANELS
     );
 
@@ -416,15 +398,15 @@ pub fn reference() -> String {
     let _ = write!(
         d,
         "## Keyboard\n\n\
-         Every shortcut includes ⌘ or Ctrl, so none of them fires while you type into a panel. \
-         Plain paste, undo and redo act on the focused text field. Esc closes the help overlay \
-         and the find bar. In the app, `{}` (`{}` on Linux) or the **?** button lists every \
-         shortcut.\n\n",
+         Open the shortcut list with `{}` on macOS, `{}` on Linux or the **?** button. \
+         Press Esc to close it or the Find bar. Paste, undo and redo act on the focused text field.\n\n\
+         [File](#file) · [Compare](#compare) · [Panels](#panels) · [Result](#result) · \
+         [View](#view) · [Global capture](#clipboard-capture-from-other-apps)\n\n",
         help.0, help.1
     );
     for group in ["file", "compare", "panels", "result", "view"] {
         let _ = writeln!(d, "### {}\n", capitalised(group));
-        d.push_str("| macOS | Linux | action |\n| --- | --- | --- |\n");
+        d.push_str("| Action | macOS | Linux |\n| --- | --- | --- |\n");
         let mut seen: Vec<&str> = Vec::new();
         let mut described: Vec<Action> = Vec::new();
         for b in keys::bindings().iter().filter(|b| b.group == group) {
@@ -446,7 +428,7 @@ pub fn reference() -> String {
             } else {
                 format!("**{label}.** {details}")
             };
-            let _ = writeln!(d, "| `{}` | `{}` | {action} |", b.mac, b.other);
+            let _ = writeln!(d, "| {action} | <kbd>`{}`</kbd> | <kbd>`{}`</kbd> |", b.mac, b.other);
         }
         d.push('\n');
     }
@@ -486,7 +468,8 @@ pub fn reference() -> String {
         d,
         "## Settings\n\n\
          Open the settings drawer with {} or the **Settings** button. Every setting is \
-         remembered across restarts; see [Settings file and privacy](#settings-file-and-privacy).\n\n",
+         remembered across restarts. See [Settings file and privacy](#settings-file-and-privacy).\n\n\
+         [Appearance](#appearance) · [Syntax](#syntax) · [Differences](#differences) · [delta](#delta)\n\n",
         both(Action::ToggleSettings)
     );
 
@@ -679,27 +662,18 @@ pub fn reference() -> String {
     d.push_str("## Panel and result controls\n\n");
     d.push_str(
         "### Per-panel\n\n\
-         | control | where | what it does |\n| --- | --- | --- |\n\
-         | Syntax | the chip in each panel's header | The syntax delta highlights with: the \
-         file's extension, a guess from the content, or `prose`, which is left unhighlighted. \
-         Click it to enter a file extension such as `rs`, or choose **Detect automatically**. \
-         Every panel reaches delta as a snapshot without a file name, so a value you type wins \
-         over the file's extension. A comparison uses the candidate's chip, or the baseline's \
-         when the candidate has none. |\n\
-         | Open… | the panel's ⋯ menu | Loads a file into this panel. |\n\
-         | Make baseline | the panel's ⋯ menu, on any panel but the baseline | Compares every \
-         other panel against this one. |\n\
-         | Reload from disk | the panel's ⋯ menu, file-backed panels only | Reads the file \
-         again. |\n\
-         | Discard my edits | the panel's ⋯ menu, edited file-backed panels only | Throws away \
-         your typing and reloads the file. |\n\
-         | Follow changes on disk | the panel's ⋯ menu, file-backed panels only | Reloads and \
-         compares again whenever the file is saved. What `--watch` turns on. Not remembered \
-         across restarts. |\n\
-         | Clear panel | the panel's ⋯ menu | Empties the panel. |\n\
-         | Remove panel | the panel's ⋯ menu, with more than two panels | Removes the panel. |\n\n\
-         Typing into a file-backed panel marks it edited, and from then on your text, not the \
-         file, is what gets compared. The panel header shows tags such as these:\n\n\
+         Click the [language chip](appearance.md#the-language-chip) to choose a syntax. \
+         The candidate’s language takes precedence, followed by the baseline’s. \
+         Use **Detect automatically** to return to the file extension or content guess.\n\n\
+         | Panel ⋯ menu | What it does |\n| --- | --- |\n\
+         | Open… | Loads a file into this panel. |\n\
+         | Make baseline | Compares every other panel with this one. |\n\
+         | Reload from disk | Reads the file again. |\n\
+         | Discard my edits | Replaces your edits with the contents of the file. |\n\
+         | Follow changes on disk | [Reloads a file on save](watching.md) for this session. |\n\
+         | Clear panel | Empties the panel and detaches its file. |\n\
+         | Remove panel | Closes this panel if more than two are open. |\n\n\
+         The header tells you which version delgui is comparing.\n\n\
          | tag | meaning |\n| --- | --- |\n\
          | BASELINE | Every other panel is compared against this one. |\n\
          | EDITED | The text here no longer matches the file. What you see is what gets \
@@ -713,9 +687,7 @@ pub fn reference() -> String {
          Reload from disk retries it. |\n\
          | NOT TEXT | Git handed over a file that is not text, so there is nothing to show on \
          this side. |\n\n\
-         Language detection leans towards answering \"don't know\": prose is a normal thing to \
-         paste, delta renders it fine unhighlighted, and prose sprayed with syntax colour is \
-         worse than prose left plain.\n\n",
+         When unsure, delgui leaves pasted text as `prose` without syntax highlighting.\n\n",
     );
     d.push_str(
         "### Result panel\n\n\
@@ -776,34 +748,31 @@ pub fn reference() -> String {
     let _ = write!(
         d,
         "## Use with Git\n\n\
-         These commands make delgui the tool `git difftool` and `git mergetool` open. How each \
-         window behaves, and what to do in it, is in [Use delgui with Git](git.md).\n\n\
+         **Check `delgui --help` before copying these commands.** The 0.2.0 release \
+         rejects `--`. See [Git setup for your version](git.md#set-up). \
+         The `--global` settings apply to all your repositories.\n\n\
          ```sh\n{}```\n\n\
-         `--mergetool` takes exactly four paths and binds them **by position**, because an empty \
-         ancestor is an ordinary both-sides-added conflict and must not be filled in by \
-         \"the first empty panel\". BASE, LOCAL and REMOTE become panels; MERGED is the write \
-         target and never a panel.\n\n\
-         The result is seeded from the ancestor, not from Git's half-merged file — seeding from \
-         that would mean diffing against its conflict markers — so each side arrives as \
-         differences to take.\n\n",
+         `--mergetool` takes four literal paths in order. `BASE`, `LOCAL` and `REMOTE` fill \
+         A, B and C respectively. `MERGED` is the save destination. The result starts with \
+         the common ancestor, which can be empty if both branches added the file. \
+         [Review both sides before saving](git.md#resolve-conflicts-with-git-mergetool).\n\n",
         crate::GIT_SETUP
     );
     d.push_str(
         "### Exit status\n\n\
-         The exit status is the answer Git acts on under `trustExitCode`:\n\n\
+         Git uses the exit status when `trustExitCode` is enabled.\n\n\
          | status | meaning |\n| --- | --- |\n\
          | 0 | MERGED holds the merge. Git stages the file. |\n\
          | 1 | It does not. Git leaves the conflict. |\n\n\
          When MERGED holds the saved result, the status says to close the window to return to \
          Git. Editing the result or changing the saved file on disk updates that status. \
-         Quitting unresolved can restore Git's backup over the working file. Use **Save disk copy…** \
-         to keep an earlier save or an external edit, and **Export copy…** to keep your result.\n\n",
+         Quitting unresolved can restore Git's backup over the working file. See [what to preserve before quitting](git.md#before-you-quit-unresolved).\n\n",
     );
 
     // ---- Settings file and privacy ---------------------------------------------
     d.push_str(
         "## Settings file and privacy\n\n\
-         delgui remembers your preferences and nothing you compare.\n\n\
+         Preferences include **Ignore lines matching**. [Check what goes to disk or the clipboard](privacy.md).\n\n\
          | platform | file |\n| --- | --- |\n\
          | macOS | `~/Library/Application Support/delgui/app.ron` |\n",
     );
@@ -817,7 +786,7 @@ pub fn reference() -> String {
     d.push_str(
         "It is a plain-text RON file, written when you quit and every 30 seconds while delgui \
          runs. Window size and position are kept beside it in `window.ron`.\n\n\
-         **To reset every preference**, quit delgui, then delete `app.ron`; delete `window.ron` \
+         **To reset every preference**, quit delgui, then move `app.ron` aside. Move `window.ron` \
          too to forget the window's size and position. The next start uses the defaults.\n\n",
     );
     d.push_str("| field | holds |\n| --- | --- |\n");
@@ -854,23 +823,14 @@ pub fn reference() -> String {
         let _ = writeln!(d, "| `{field}` | {holds} |");
     }
     d.push_str(
-        "\n**Not saved: panel contents, panel paths, which panel is the baseline, which comparison \
-         is shown, per-panel follow flags, the find query, the result, or the undo history.** This \
-         is the point rather than an omission — delgui exists partly so that text you would not \
-         paste into a web diff can still be diffed, and writing that text to a settings \
-         directory every 30 seconds would quietly undo it. Only an explicit Save writes a \
-         result to disk.\n\n\
-         Unknown and missing fields are tolerated, so an older file keeps working. An unreadable \
-         file is backed up as `app.unreadable.ron` (or a numbered copy if that name is taken) \
-         before delgui replaces it; the window reports the damage and uses defaults. Text sizes \
-         outside the supported range are corrected with a notice, so a hand-edited file cannot \
-         produce a window with 2 pt text and no way back to the control that fixes it. Two more \
-         repairs happen on load, each announced: a saved syntax theme the installed delta no \
-         longer lists is dropped, and a saved feature preset your gitconfig no longer defines is \
-         disabled. A font that is missing or no longer readable falls back rather than \
-         crashing.\n\n\
+        "\nThe preferences exclude panel text and paths, the baseline, the selected comparison, \
+         follow flags, Find queries, the result and undo history.\n\n\
+         delgui tolerates unknown or missing fields. It tries to keep an unreadable file \
+         as `app.unreadable.ron` or a numbered copy and reports what happened. It can repair \
+         text sizes, drop missing syntax themes and disable missing presets. Unreadable fonts \
+         fall back to the defaults.\n\n\
          Each save locks, rereads and atomically replaces the file, keeping preferences this \
-         window left alone, so two windows do not undo each other's changes.\n\n",
+         window left alone so two windows do not undo each other’s changes.\n\n",
     );
 
     // ---- Requirements and errors -----------------------------------------------
@@ -991,14 +951,12 @@ pub fn reference() -> String {
     let _ = write!(
         d,
         "### The pipeline\n\n\
-         With every setting at its default, in a dark window, delgui runs:\n\n\
-         ```\n{}\n```\n\n\
-         A and B are the two panels. Each reaches Git as an in-memory pipe (`/dev/fd/N`), never \
-         as a temporary file. delgui runs the diff step itself and pipes Git's patch into delta, \
-         rather than letting delta's two-file mode run `git diff`, so it knows exactly which \
-         differences it is showing. The rendering matches what delta's two-file mode draws, as \
-         [research.md](research.md) §7 and §16 record. Git exits 1 when the inputs differ, \
-         which is not an error when a patch came back.\n\n",
+         In a dark window with default settings, the pipeline has this shape.\n\n\
+         ```text\n{}\n```\n\n\
+         A and B reach Git through pipes (`/dev/fd/N`). delgui pipes the patch to delta \
+         and uses the same patch for navigation and taking changes. Git exiting 1 with a patch \
+         means the inputs differ. The [design research](https://github.com/NicolasSchuler/delgui/blob/main/docs/research.md) \
+         compares this output with delta’s two-file mode.\n\n",
         pipeline(&o)
     );
     d.push_str("| argument | why |\n| --- | --- |\n");

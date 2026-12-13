@@ -1,0 +1,51 @@
+# Dependency policy for `cargo deny check` (cargo-deny 0.16+ / v2 schema).
+# Run via `just deps` during dependency reviews and before bumping crates.
+
+[graph]
+# delgui targets macOS and Linux (Windows is deliberately unsupported).
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+all-features = false
+
+[advisories]
+ignore = []
+
+[licenses]
+# Permissive licenses covering delgui and its current dependency graph.
+# Copyleft licenses are intentionally omitted; dual-licensed crates (e.g.
+# self_cell, r-efi) satisfy this via their MIT/Apache-2.0 option.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "Unlicense",
+    "CC0-1.0",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.8
+
+# Scope font-specific licenses strictly to egui's bundled font crate.
+[[licenses.exceptions]]
+crate = "epaint_default_fonts"
+allow = ["OFL-1.1", "Ubuntu-font-1.0"]
+
+[bans]
+multiple-versions = "allow"
+# `delgui-core` is referenced by path without a crates.io version; keep `warn`
+# so true `*` wildcards remain visible without blocking local workspace audits.
+wildcards = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

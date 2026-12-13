@@ -1,0 +1,29 @@
+[book]
+title = "delgui"
+description = "Compare text and files, keep selected changes and resolve Git conflicts with delgui."
+language = "en"
+src = "docs"
+
+[build]
+build-dir = "target/manual"
+create-missing = false
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "navy"
+additional-css = ["theme/delgui.css"]
+additional-js = ["theme/screenshots.js"]
+git-repository-url = "https://github.com/NicolasSchuler/delgui"
+no-section-label = true
+
+[output.html.search]
+limit-results = 15
+heading-split-level = 3
+
+[output.html.playground]
+runnable = false
+
+# mdBook renames the first README.md to index.html. The Markdown breadcrumbs
+# still need to point to README.md on GitHub and in unpacked archives.
+[output.html.redirect]
+"README.html" = "index.html"

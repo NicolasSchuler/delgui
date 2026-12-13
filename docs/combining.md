@@ -1,0 +1,82 @@
+[← Documentation](README.md) · [Try it with sample text](guide.md)
+
+# Combine changes into a result
+
+Keep the lines you want from each version, then edit, copy or save the finished text.
+delgui puts it in a separate **result** panel. Your input files stay as they were.
+
+## Building a result
+
+1. Open or paste your versions. Click **Combine…** and choose the closest starting point,
+   such as **A**. Choose **Start empty** to write from scratch.
+2. Select the version you want to take changes from, such as **B**. The result is now the
+   baseline. Read each difference from the result on the left to B on the right.
+3. Click **Use B's version** above a change to replace just those lines in the result.
+   To take the current change from the keyboard, press <kbd>⌘⇧Enter</kbd> or <kbd>Ctrl+Shift+Enter</kbd>.
+4. Switch to another tab to take changes from that version. If two versions changed the
+   same lines, take the closer one and edit the result by hand.
+
+To start directly from the first file, run `delgui --combine ours.rs theirs.rs`.
+Leave a panel free for the result. There’s room for five inputs and one result.
+
+<a href="images/merge-light.png" title="Open the screenshot at full size"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/merge.png">
+  <img src="images/merge-light.png" alt="The result at the bottom contains B’s new greeting. The strip shows three remaining differences from B and offers Undo.">
+</picture></a>
+
+In the [example files](comparing.md#try-the-example-files), taking B’s greeting leaves
+three differences. To keep A’s greeting and take the validation check instead, start
+from A and choose **Use B's version** above the change containing `cfg.validate()?`.
+
+**The count compares the result with the selected version.** You can save at any count.
+Switching tabs can make the count go up because you’re comparing against a different version.
+
+During a merge, delgui shows **Changes only** and turns off ignore filters. Your choices
+return when you stop building. If delgui cannot match the visible changes to the exact lines
+it would copy, it hides the take buttons and displays the reason. You can still edit by hand.
+
+## Undo and redo
+
+**Undo** in the strip reverses the last take. With no text field focused, use
+<kbd>⌘Z</kbd> or <kbd>Ctrl+Z</kbd> to undo, and <kbd>⌘⇧Z</kbd> or <kbd>Ctrl+Shift+Z</kbd>
+to redo. In a text field these shortcuts affect your typing.
+
+> **Undo unwanted takes before typing in the result.** A manual edit clears the
+> [take history](reference.md#limits). The original panels stay available.
+
+## Saving and placing the result
+
+- **Copy** puts the entire result on the clipboard. [Copy diff](comparing.md#copying-the-diff)
+  copies the remaining changes between the result and the selected version.
+- **Save…** (<kbd>⌘S</kbd> or <kbd>Ctrl+S</kbd>) asks for a destination the first time.
+  It suggests a name such as `config_after.merged.rs` in the inputs’ shared folder when
+  possible. Subsequent saves go to the same file.
+- **Save as…** (<kbd>⌘⇧S</kbd> or <kbd>Ctrl+Shift+S</kbd>) changes the destination for
+  future saves. After the first save, you’ll also find it in the result’s **⋯** menu.
+
+The header tracks whether you’ve saved and whether the file still matches. If it says
+**saved file missing or changed**, check the file before using **Save as…** to pick or
+confirm a destination. A normal save stops if another program changed the file.
+delgui also protects files open in other panels.
+
+**Resolving a Git conflict?** Git supplies the save destination. A separate export leaves
+the conflict unresolved. Follow [the Git merge instructions](git.md#resolve-conflicts-with-git-mergetool)
+before closing the window.
+
+### Move, pause or restart
+
+In the result’s **⋯** menu, choose **Bottom** for a full-width diff. Choose **Left** or
+**Right** for a taller editor. A [narrow window](reference.md#result-placement) keeps the
+result at the bottom.
+
+**Stop building** keeps the result and hides the take controls. Choosing a different
+baseline also stops building. **Back to the result** resumes where you left off.
+
+**Start over from** replaces the result with a panel’s text or an empty buffer.
+delgui asks first if you would lose unsaved work. **Remove the result panel** is available
+with more than two panels.
+
+---
+
+[Resolve a Git conflict](git.md#resolve-conflicts-with-git-mergetool) ·
+[Result controls](reference.md#result-panel) · [What gets saved](privacy.md)

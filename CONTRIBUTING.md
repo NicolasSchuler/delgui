@@ -11,11 +11,16 @@ introduction. [RELEASING.md](RELEASING.md) is the runbook for cutting a release.
 | `crates/delgui-core` | delta and git invocation, ANSI→span parsing, hunk arithmetic, file watching — no GUI dependencies |
 | `crates/delgui` | egui frontend: state, rendering, theme, fonts, keymap, hotkey |
 | `docs/README.md` | index of the user documentation |
-| `docs/guide.md` | the user guide: panels, reading a diff, building a result, capture |
+| `docs/guide.md` | first comparison and selective merge, with two pasteable examples |
+| `docs/comparing.md` and `docs/combining.md` | working with panels, diffs and results |
+| `docs/clipboard.md` and `docs/watching.md` | clipboard capture and following files |
+| `docs/appearance.md` and `docs/privacy.md` | delta configuration and local storage |
 | `docs/install.md` | installing delgui and delta, and building from source |
 | `docs/git.md` | using delgui as Git's difftool and mergetool |
 | `docs/troubleshooting.md` | problems and their fixes, and frequently asked questions |
 | `docs/reference.md` | generated reference: every option, chord, flag and limit |
+| `docs/SUMMARY.md` and `book.toml` | chapters and configuration for the searchable manual |
+| `llms.txt` and `llm.txt` | product guidance for assistants and its short entry point |
 | `docs/research.md` | the measurements the design rests on |
 | `docs/qa/` | the GUI scenario suite, run by hand against the native window |
 | `dist-workspace.toml` | what a tagged release builds and publishes |
@@ -32,6 +37,8 @@ test commands use [cargo-nextest](https://nexte.st/) 0.9.98 or newer (the minimu
 plain `cargo test`, which runs the same tests.
 
 ```sh
+just check                                                        # full pre-merge gate (clippy, rustdoc, build, nextest, doctests, lychee)
+just deps                                                         # unused deps, cargo-deny, outdated roots
 cargo build --release
 cargo run -- examples/config_before.rs examples/config_after.rs   # try it by hand
 cargo nextest run --workspace                                     # process-per-test runner (or `cargo test`)
@@ -89,7 +96,7 @@ as a mis-render. [`examples/`](examples/README.md) holds small inputs for trying
 - **Some dependencies are held back on purpose.** At the last update egui and eframe stayed on
   0.36, because 0.37 needs a porting pass of about thirty sites and changes how everything is
   drawn; notify stayed on 8, because notify 9 opens about eleven file descriptors per watched
-  directory on macOS, against the descriptor ceiling [CLAUDE.md](CLAUDE.md) describes; and
+  directory on macOS, against the descriptor ceiling [docs/design-constraints.md](docs/design-constraints.md) describes; and
   `read-fonts` stays on the version egui's text layout uses, so the check that rejects a font
   file before egui sees it parses fonts the same way. Bumping any of them is a decision, not
   routine maintenance.
@@ -106,7 +113,32 @@ that looks arbitrary — and several that are worth knowing even outside this pr
 example, **delta infers syntax from the right-hand path only**, so `delta file.rs <(pbpaste)`
 silently loses highlighting where `delta <(pbpaste) file.rs` keeps it. The load-bearing design
 constraints themselves, and the test that pins each one, are explained in
-[CLAUDE.md](CLAUDE.md) under "Constraints that look arbitrary but are not".
+[docs/design-constraints.md](docs/design-constraints.md#constraints-that-look-arbitrary-but-are-not).
+Module boundaries, declared axes of change, and core invariants live in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+The [architecture plan](docs/architecture-plan.md) records the review and implementation.
+For behavioural checks, see the [GUI scenarios](docs/qa/README.md) and the
+[coverage and performance plan](docs/coverage-and-performance-plan.md).
+
+## Updating the manual
+
+The [documentation home](docs/README.md) and [chapter list](docs/SUMMARY.md) use the
+same Markdown files. Keep task links relative so the manual works on GitHub and in
+release archives. Add a new chapter to both lists and to [llms.txt](llms.txt) when
+it helps answer a product question. [llm.txt](llm.txt) points to the full guide.
+
+Use [mdBook](https://rust-lang.github.io/mdBook/guide/installation.html) 0.5
+(tested with 0.5.4) for the HTML manual. From the repository root, run `just docs`
+and open `target/manual/index.html`. The book, search index and Markdown copies for
+assistants live under `target/manual/`. To preview live edits, run `mdbook serve`.
+
+- Use `just bless-docs` after changing the reference generator. Check the resulting diff.
+- Run `just docs-check` to rebuild and check HTML links, fragments and model guide links.
+  `just check` covers the Markdown sources, keyboard shortcuts, Git recipe and the
+  tutorial’s selective merge. It does not require mdBook.
+- Check the manual on a narrow phone and a desktop in light and dark themes. Try the
+  two code blocks in [the tutorial](docs/guide.md). They also supply the inputs to
+  the screenshot and the `tutorial_takes_only_the_timeout` test.
 
 ## Updating screenshots
 
@@ -118,19 +150,19 @@ scripts/showcase.sh
 ```
 
 It runs the ignored scenes in
-[`crates/delgui/src/app/showcase.rs`](crates/delgui/src/app/showcase.rs). Each builds the real app
-on `examples/config_before.rs` and `examples/config_after.rs`, with no gitconfig and no saved
-preferences, and renders it at 2x through `egui_kittest`'s wgpu renderer into an offscreen
-texture. No window opens, nothing takes keyboard focus from your desktop, and the clipboard is
-never touched. The hero shows the pair side by side; the merge scene builds a result from A and
-clicks the first **Use B's version**, so it shows three differences left and Undo on offer. The
-scenes write `delgui.png` and `merge.png` in the dark theme and `delgui-light.png` and
-`merge-light.png` in the light one. The README shows whichever matches the reader's theme; the
-guide uses the dark pair.
+[`crates/delgui/src/app/showcase.rs`](crates/delgui/src/app/showcase.rs). Each builds the real
+app with an empty gitconfig and default preferences, then renders at 2× through
+`egui_kittest` and wgpu. No window opens, focus stays on your desktop and the clipboard
+is untouched. Each scene has a dark PNG and a `-light.png` variant.
+
+- `delgui` shows `examples/config_before.rs` beside `examples/config_after.rs`.
+- `merge` starts from A and clicks the first **Use B's version**. Three differences remain.
+- `tutorial` takes the proposed timeout from the guide and keeps the original retry limit.
+  Check that all four input lines are visible and one difference remains.
 
 The scenes write only into the directory named by `DELGUI_SHOWCASE_DIR`, and skip when it is
 unset, so running the suite with `--ignored` never touches `docs/images/`. The script points it at
-a temporary directory and fails, leaving `docs/images/` as it was, unless all four images are
+a temporary directory and fails, leaving `docs/images/` as it was, unless all six images are
 drawn. Only then does it compress each into `docs/images/` with `magick IN -strip PNG8:OUT` and
 print its dimensions and size, which should stay under 250 KB.
 

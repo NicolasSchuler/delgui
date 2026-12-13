@@ -598,6 +598,26 @@ fn a_take_over_a_real_render_lands_on_the_candidates_lines() {
     assert_eq!(app.panels[app.reference].text, app.panels[shown].text);
 }
 
+/// A shared unchanged line keeps the two changes independently selectable.
+/// The tutorial only works if taking the first leaves the retry limit alone.
+#[test]
+fn tutorial_takes_only_the_timeout() {
+    let delta = Delta::discover().expect("this test requires `delta` on PATH");
+    let mut app = test_app_with_settings(Settings { inherit_gitconfig: false, ..Settings::default() });
+    for text in crate::docs::tutorial_inputs() {
+        app.paste_into_new_panel(Some(text.into()));
+    }
+    app.start_result(Some(0));
+    assert_eq!(app.shown, 1);
+    render_test_pair(&mut app, &delta);
+    assert_eq!(app.renders.cache[&app.shown].hunks.len(), 2);
+
+    app.take_hunk(0, &egui::Context::default());
+    assert_eq!(app.panels[app.reference].text, "timeout_seconds=45\nendpoint=internal\nretries=2\nlog_level=info\n");
+    render_test_pair(&mut app, &delta);
+    assert_eq!(app.renders.cache[&app.shown].hunks.len(), 1);
+}
+
 /// "Nothing taken yet" was the fixed tooltip, and false at the one moment
 /// someone hovers a disabled Undo to ask where their takes went.
 #[test]

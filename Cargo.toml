@@ -68,6 +68,24 @@ missing_safety_doc = "warn"
 doc_markdown = "warn"
 too_long_first_doc_paragraph = "warn"
 
+# Performance lint group plus curated ownership/allocation/idiom checks that
+# pass cleanly today under CI's `CARGO_BUILD_WARNINGS=deny`. Full `pedantic`
+# stays opt-in (`just clippy-pedantic`) so pre-existing warnings do not block CI.
+perf = { level = "warn", priority = -1 }
+cloned_instead_of_copied = "warn"
+dbg_macro = "warn"
+flat_map_option = "warn"
+implicit_clone = "warn"
+inefficient_to_string = "warn"
+large_futures = "warn"
+large_stack_arrays = "warn"
+large_types_passed_by_value = "warn"
+manual_instant_elapsed = "warn"
+manual_let_else = "warn"
+manual_string_new = "warn"
+trivially_copy_pass_by_ref = "warn"
+unnecessary_wraps = "warn"
+
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "warn"
 private_intra_doc_links = "warn"

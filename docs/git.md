@@ -1,14 +1,28 @@
+[← Documentation](README.md) · [Install delgui](install.md)
+
 # Use delgui with Git
 
-delgui can be Git's diff tool and its merge tool. This page sets both up once, then walks through
-reviewing changes with `git difftool` and resolving a conflict with `git mergetool`.
+Open a change in **git difftool** to review it. Open a conflict in **git mergetool**
+to build and save a resolution. You can use either tool on its own.
 
-Shortcuts are written for macOS. On Linux, use Ctrl for ⌘ and Alt for ⌥; the
-[reference](reference.md#keyboard) lists both.
+[Set up](#set-up) · [Review changes](#review-changes-with-git-difftool) ·
+[Resolve conflicts](#resolve-conflicts-with-git-mergetool) · [Quit safely](#before-you-quit-unresolved)
 
 ## Set up
 
-Run these once. They are the same lines `delgui --help` prints:
+Run `delgui --version` and `delgui --help` in the same terminal you use for Git.
+The help text includes the recipe for your installed build.
+
+> **Using delgui 0.2.0?** Copy the [0.2.0 setup](https://github.com/NicolasSchuler/delgui/blob/v0.2.0/docs/reference.md#as-gits-diff-and-merge-tool)
+> or the one in your local help. That release uses `delgui "$LOCAL" "$REMOTE"`.
+> It rejects the extra `--` in the development recipe below. On macOS, read the
+> [merge warning](#resolve-conflicts-with-git-mergetool) before enabling mergetool.
+
+### Development build
+
+The following commands match `delgui --help` on `main`. Run them once in a
+POSIX shell such as Bash or Zsh. **`--global` changes the defaults for all your
+repositories.** For just one repository, run the commands inside it without `--global`.
 
 ```sh
 git config --global diff.tool delgui
@@ -19,118 +33,98 @@ git config --global mergetool.delgui.cmd \
 git config --global mergetool.delgui.trustExitCode true
 ```
 
-- The first two lines make `git difftool` open delgui with the old and the new version of a file.
-- The next two make `git mergetool` open delgui with the three versions of a conflicted file, plus
-  the file Git wants the answer written to.
-- The last line tells Git to believe delgui's exit status, so a file is staged only when you
-  actually saved a resolution.
+The first two settings configure difftool. The other three configure mergetool and tell
+Git to use delgui’s exit status to decide whether to stage the resolution.
 
-The `--` in the difftool command makes every following argument a file path, even a name like
-`--help`. Use it the same way at the terminal, for example `delgui -- before.txt --help`.
-The four arguments after `--mergetool` are always paths, so that command needs no separator.
-
-`git difftool` asks before it opens each file. To stop it asking, you can add
-`git config --global difftool.prompt false`. It is not in the block above because it applies to
-every diff tool you use, not only delgui. To skip the question for a single run, use
-`git difftool -y` instead.
-
-Git starts delgui by name, so `delgui` has to be on your `PATH`, along with delta and Git
-themselves. [Install](install.md#requirements) covers this. Running `delgui --version` in the
-terminal you use for Git is a quick check.
+Keep the single quotes so Git can supply the paths when it starts delgui. The `--` tells
+delgui to treat every following argument as a file, even one named `--help`.
+After `--mergetool`, all four arguments are already literal paths.
 
 ## Review changes with git difftool
 
-Run `git difftool` wherever you would run `git diff`, with the same arguments:
-
 ```sh
-git difftool                # changes you have not staged yet
-git difftool --cached       # changes you have staged
-git difftool main...HEAD    # everything on this branch since it left main
+git difftool                # unstaged changes
+git difftool --cached       # staged changes
+git difftool main...HEAD    # changes on this branch since it diverged from main
 ```
 
-Git opens one delgui window per changed file, with the old version in panel A and the new version
-in panel B. Close the window and Git opens the next file. When the last window closes, you are back
-at the prompt.
+Git opens one window per changed file. **A** is the old version and **B** is the new one.
+Close the window to move to the next file. For a large pair, click **Compare**.
+[Read and navigate a diff](comparing.md#reading-the-diff).
 
-Git often hands delgui temporary copies with long generated names, so each panel is labelled with
-its role and the real file name instead: **Before · config.toml** and **After · config.toml**.
-Everything else works as in any comparison: <kbd>⌘⌥↓</kbd> jumps to the next difference, and
-[Reading the diff](guide.md#reading-the-diff) covers the rest. If the pair is over the
-[automatic comparison limit](reference.md#limits), delgui waits for you to click **Compare** or
-press <kbd>⌘Enter</kbd>.
+Git normally prompts before each file. Use `git difftool -y` to skip the prompt for one
+run. The optional setting `git config --global difftool.prompt false` skips it for all
+your diff tools.
 
-A few kinds of change look different:
+Git can hand delgui temporary files. Current builds use **Before** and **After** labels
+with the real file name. Here’s what to expect for special cases.
 
-- **An added or deleted file.** The side that does not exist is empty and reads **Absent before**
-  or **Absent after** beside the file name, so you never mistake it for an empty file. The diff
-  shows every line as added or removed.
-- **A binary file.** delgui compares text. Both panels keep their **Before** and **After** labels,
-  the side that is not text is tagged *not text*, and the diff area says **Not a text file**:
-  Git reports the file as changed, but delgui cannot show it. Close the window to move on.
-- **Folders.** delgui compares one pair of files at a time, so `git difftool --dir-diff` is not
-  supported. If you try it, the window says both arguments are folders. Run `git difftool` without
-  `--dir-diff`.
+- **Added or deleted file.** The missing side reads **Absent before** or **Absent after**.
+  Every line appears on the other side.
+- **Binary file.** The window reports **Not a text file**. Close it to continue.
+- **Directories.** Run `git difftool` without `--dir-diff`. delgui compares one pair of
+  text files per window.
 
 ## Resolve conflicts with git mergetool
 
-When a merge, rebase or cherry-pick stops with conflicts, run `git mergetool`. Git opens one delgui
-window per conflicted file. For each one:
+> **delgui 0.2.0 on macOS** can report success for an unsaved merge if you quit from
+> the Dock, use AppleScript to quit or log out. Git could then stage an unresolved file.
+> Bring the window forward, save your resolution and use the window’s close button.
+> Check `git diff --cached` before continuing. The [development build](install.md#build-from-source)
+> fixes this exit-status problem.
 
-1. **Check the inputs.** The common ancestor (Git's `BASE`) is panel A, your side (`LOCAL`) is B
-   and the incoming side (`REMOTE`) is C. During a rebase Git swaps the two sides, so B is the
-   branch you are rebasing onto. The panels are placed by position, so an empty A is normal when
-   both branches added the same file: there was no ancestor. The banner names the file you are
-   resolving, and the result panel shows it as **Git target**.
-2. **Start from the ancestor.** The result panel starts as a copy of A, and it is the baseline. So
-   each side's changes arrive as differences to take, not as Git's conflict markers.
-3. **Take what you want.** Click B's tab and click **Use B's version** on each difference you want
-   from your side. Then click C's tab and do the same with **Use C's version**.
-   <kbd>⌘⇧Enter</kbd> takes the current difference, and <kbd>⌘Z</kbd> undoes a take when no text
-   field has focus. [Building a result](guide.md#building-a-result) explains takes in full.
-4. **Settle overlaps by hand.** Where both sides changed the same lines, take one side's version,
-   then edit the result panel directly. It is an ordinary text field.
-5. **Save.** <kbd>⌘S</kbd> writes the result to Git's file (`MERGED`) without asking where. If you
-   have not taken or changed anything yet, delgui first asks **Save unchanged result?**, because
-   that would drop both sides' changes and still mark the conflict resolved. Choose **Save
-   unchanged result** if the ancestor really is the answer, or **Cancel** to keep working.
-6. **Close the window.** When the banner says "Saved rollout.conf. Close this window to return to
-   Git.", close it. Git moves on to the next conflicted file, or back to the prompt.
+When Git stops a merge, rebase or cherry-pick with conflicts, run `git mergetool`.
+Each conflicted file gets its own window.
 
-To keep a copy somewhere else, for a colleague say, choose **Export copy…** from the result's
-**⋯** menu. It writes a separate file and does not resolve the conflict.
-
-If you close the window while Git's file does not hold your result, delgui asks **Git merge is not
-saved** and offers **Save to Git target and quit**, **Quit unresolved** or **Keep working**.
-
-**Quitting unresolved can restore Git’s backup over the working file**, including
-changes made outside delgui or an earlier save. In either case, choose
-**Save disk copy…** to preserve its current contents in a separate file. Use
-**Keep working** and **Export copy…** to preserve your edited result separately.
-
-On macOS, application Quit requests go through the window's close prompt.
-Save your result before logging out or shutting down.
-
-With `trustExitCode` set, delgui's exit status is the answer Git acts on:
-
-| Exit status | When | What Git does |
+| Panel | Git input | What you see |
 | --- | --- | --- |
-| 0 | Git's file holds the result you saved | Stages the file |
-| 1 | You closed without saving, or edited the result after saving | Leaves the file conflicted |
+| A | `BASE` | The common ancestor. It can be empty if both branches added the file. |
+| B | `LOCAL` | Your side in a merge. During a rebase this is the branch you’re rebasing onto. |
+| C | `REMOTE` | The incoming side in a merge, or the commit being replayed in a rebase. |
+| Result | `MERGED` | The file Git wants you to save. The result starts with a copy of A. |
 
-Saving and then typing more counts as unsaved, so the banner changes to "Unsaved changes for …"
-until you save again. If you quit unresolved while other files are still conflicted, Git asks
-whether to carry on with them.
+1. **Review both sides.** Select B and use **Use B's version** for each change you want.
+   Switch to C and repeat. Check the whole file, including changes outside the original
+   conflict. You’re starting from the ancestor.
+2. **Edit overlaps.** Where both sides changed the same lines, take the closer version
+   and edit the result. [How to undo a take](combining.md#undo-and-redo).
+3. **Save to Git’s target.** Press <kbd>⌘S</kbd> or <kbd>Ctrl+S</kbd>. If you see
+   **Save unchanged result?**, continuing would keep the ancestor and drop both sides’
+   changes. Choose **Cancel** to keep working unless that is the resolution you intend.
+4. **Return to Git.** Check the result’s saved status and close the window. With
+   `trustExitCode` enabled, Git stages the resolved file. Review the staged result with
+   `git diff --cached` before continuing your merge or rebase.
+
+The number of differences from B or C can be nonzero after a successful merge. What
+matters is that Git’s target holds the result you saved. Typing more after saving
+means you need to save again.
+
+## Before you quit unresolved
+
+> **Git can restore its backup over the working file when you quit unresolved.**
+> That can replace an earlier save or someone else’s edit on disk.
+
+- To keep the text you assembled, choose **Keep working**, then **⋯ → Export copy…**
+  in the result. Pick a separate file. Exporting there leaves the conflict unresolved.
+- To preserve the file as it exists on disk, choose **Save disk copy…** when offered.
+  On 0.2.0 or if delgui cannot read it, copy that file separately before quitting.
+- To finish the resolution, use **Save to Git target and quit** when offered.
+
+With `trustExitCode` enabled, Git treats exit status **0** as a resolution and stages
+the file. Status **1** leaves the conflict unresolved. Git may ask whether to continue
+with other files. Save before logging out or shutting down.
 
 ## If something goes wrong
 
-- **Another program changed Git's file after you saved.** The banner says so, and <kbd>⌘S</kbd>
-  refuses to overwrite it. Check the file first. To replace it anyway, use **Export copy…** and
-  choose Git's file itself. A separate hard link or symbolic link is an export.
-- **The target cannot be verified.** delgui checks regular files up to 16 MB before
-  a plain Save. If the file is larger or cannot be read, use **Export copy…** to
-  keep the result separately. Preserve the existing file yourself before quitting
-  unresolved when delgui cannot read it.
-- **An input could not be read.** The window is titled "Git merge unavailable" and nothing can be
-  saved. Close it, and Git keeps the conflict, so you can retry.
+- **Another program changed Git’s file.** Check the file and preserve any edits first.
+  A normal save stops. To confirm replacement, choose **Export copy…** and select Git’s
+  exact target. On current builds a different hard link or symbolic link is an export.
+- **The target cannot be verified.** Current builds check regular files up to
+  [16 MB](reference.md#limits). Export your result separately and preserve the existing
+  file before closing.
+- **An input could not be read.** A window titled **Git merge unavailable** cannot
+  save a resolution. Close it, fix the file problem and retry `git mergetool`.
 
-For anything else, see [Troubleshooting](troubleshooting.md).
+---
+
+[Git command reference](reference.md#use-with-git) · [Troubleshooting](troubleshooting.md)

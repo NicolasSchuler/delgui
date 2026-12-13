@@ -1,42 +1,40 @@
 # delgui documentation
 
-delgui is a desktop GUI for [delta](https://github.com/dandavison/delta): paste or open two
-versions, see delta's real diff, and build one file from several. The [README](../README.md) is
-the short introduction; everything else is here.
+**New to delgui?** [Install the app](install.md), then [compare two pieces of text](guide.md).
+The example includes both snippets.
 
-## Start here
+> Run `delgui --version` to check your build. These pages follow `main`.
+> Using 0.2.0? See [what’s different](install.md#which-instructions-match-my-version)
+> and the [release reference](https://github.com/NicolasSchuler/delgui/blob/v0.2.0/docs/reference.md).
 
-- [Install](install.md): the installer script, prebuilt binaries, building from source, and
-  installing delta itself
-- [A five-minute tour](guide.md#a-five-minute-tour): compare the example pair, step through the
-  differences, then paste your own text
+## Compare text and files
 
-## Use delgui
+- [Compare clipboard text with a file](clipboard.md)
+- [Compare three drafts](comparing.md#the-baseline-and-comparisons)
+- [Follow a file as you edit it](watching.md)
+- [Ignore whitespace or timestamps](comparing.md#ignoring-noise)
+- [Match your terminal’s colours](appearance.md)
 
-- [Guide](guide.md): the whole app, task by task
-  - [Panels and the baseline](guide.md#panels-and-the-baseline)
-  - [Reading the diff](guide.md#reading-the-diff)
-  - [Ignoring noise](guide.md#ignoring-noise)
-  - [Building a result](guide.md#building-a-result)
-  - [Capturing from other apps](guide.md#capturing-from-other-apps)
-  - [Matching your terminal](guide.md#matching-your-terminal)
-  - [What delgui writes to disk](guide.md#what-delgui-writes-to-disk)
-- [Use with git](git.md): difftool and mergetool, set up once
-- [Troubleshooting](troubleshooting.md): the error messages, what they mean, and frequently asked
-  questions
+## Keep the changes you want
 
-## Look things up
+- [Save selected changes in a new file](combining.md)
+- [Copy a diff to share](comparing.md#copying-the-diff)
+- [Review changes in Git](git.md#review-changes-with-git-difftool)
+- [Resolve a Git merge conflict](git.md#resolve-conflicts-with-git-mergetool)
 
-- [Reference](reference.md): every setting, shortcut, flag and limit. It is generated from the
-  source, so it cannot drift from the app.
-- [Changelog](../CHANGELOG.md): what changed in each release
+## Find an answer
 
-## Contribute and maintain
+[Shortcuts](reference.md#keyboard) · [Command line](reference.md#command-line) ·
+[Settings](reference.md#settings) · [Limits](reference.md#limits) ·
+[Privacy](privacy.md) · [Reference](reference.md)
 
-- [Contributing](../CONTRIBUTING.md): building, testing and the house rules
-- [Architecture plan](architecture-plan.md): the review findings, implementation and checks
-- [Test coverage and performance plan](coverage-and-performance-plan.md): regression checks and measured speedups
-- [Design research](research.md): the measurements behind every decision that looks arbitrary
-- [GUI scenarios](qa/README.md): the end-to-end scenarios run against the app before a release
-- [Releasing](../RELEASING.md): how a release is cut
-- [Example inputs](../examples/README.md): small files to try the app with
+[Troubleshoot a problem](troubleshooting.md)
+
+---
+
+[Project home](https://github.com/NicolasSchuler/delgui) ·
+[Changelog](https://github.com/NicolasSchuler/delgui/blob/main/CHANGELOG.md) ·
+[Contributor guides](https://github.com/NicolasSchuler/delgui/blob/main/CONTRIBUTING.md)
+
+[<img src="images/delgui-icon.png" width="28" height="28" align="absmiddle" alt=""> Icon](images/delgui-icon.png) ·
+[Transparent PNG](images/delgui-transparent.png) · [SVG](images/delgui-mark.svg)

@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>delgui — Folded Delta</title>
+  <defs>
+    <linearGradient id="base">
+      <stop stop-color="#961d16"/>
+      <stop offset=".24" stop-color="#ff6954"/>
+      <stop offset=".47" stop-color="#ff9a76"/>
+      <stop offset=".73" stop-color="#86daac"/>
+      <stop offset="1" stop-color="#266549"/>
+    </linearGradient>
+    <linearGradient id="coral" gradientUnits="userSpaceOnUse" x1="59" y1="37" x2="74" y2="104">
+      <stop stop-color="#8f1914"/>
+      <stop offset=".13" stop-color="#ff5840"/>
+      <stop offset=".8" stop-color="#ff755f"/>
+      <stop offset="1" stop-color="#b7251a"/>
+    </linearGradient>
+    <linearGradient id="mint" x1=".2" y1=".06" x2=".72" y2="1">
+      <stop stop-color="#24573e"/>
+      <stop offset=".22" stop-color="#9be5b9"/>
+      <stop offset=".8" stop-color="#70cc9d"/>
+      <stop offset="1" stop-color="#246047"/>
+    </linearGradient>
+    <linearGradient id="paper" x2=".3" y2="1">
+      <stop stop-color="#fff8e6"/>
+      <stop offset="1" stop-color="#f2d4a0"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#base)" d="M38 92h52l10 22-6 1H34l-12-1Z"/>
+  <path fill="url(#coral)" d="M51 15h27L31 109q-3 6 3 6l-24-2q-9-1-5-10Z"/>
+  <path fill="url(#mint)" d="M76 14q2 0 3 3l44 86q3 7-4 8l-25 4q6 0 3-6L64 43Z"/>
+  <path fill="url(#paper)" stroke="#b37c46" stroke-width=".8" stroke-linejoin="round"
+        d="M34 48 50 17q1-3 5-3h21q2 0 3 3-2-3-4 1L67 34q-1 2-4 3l-18 4q-8 2-11 7Z"/>
+</svg>

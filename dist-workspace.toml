@@ -27,5 +27,6 @@ install-path = "CARGO_HOME"
 # holds a README that points at nothing; with it, the archive carries the user
 # docs for exactly the version it ships. dist copies the folder under its own
 # name, so docs/guide.md resolves from the README as it does on GitHub.
-include = ["docs"]
+# Both model guides use the same release-local paths as the README.
+include = ["docs", "llm.txt", "llms.txt"]
 install-updater = false

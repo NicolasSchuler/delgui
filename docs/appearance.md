@@ -1,0 +1,69 @@
+[← Documentation](README.md) · [Read a diff](comparing.md#reading-the-diff)
+
+# Match your terminal
+
+delgui runs the delta it finds on your `PATH`. If a diff looks different in your terminal,
+first check **Settings → delta → Use my [delta] gitconfig**. It starts on. For a
+repository-specific configuration, launch delgui from that repository.
+
+## Choose a theme
+
+- **Settings → Appearance → Theme** changes the window. **System** follows your operating
+  system. **Light** or **Dark** keeps the window fixed.
+- **Settings → Syntax → Theme** changes code highlighting. Choose *from your gitconfig*
+  or select a theme installed with delta. Each is labelled light or dark.
+
+delgui tells delta the window’s background. If you choose a syntax theme for the other
+background, **Switch to light** or **Switch to dark** changes the window to match.
+
+## The language chip
+
+Look beside **⋯** in the panel header. A file extension such as `rs` or `py` tells you
+which language delta will use. For pasted text, delgui makes a guess. **prose** leaves
+the text plain.
+
+Click the chip and type an extension such as `json` to override it, including for a file
+with a different extension. **Detect automatically** restores the guess. The candidate’s
+language takes precedence. If it has none, delgui uses the baseline’s language.
+
+If delta cannot list the extensions, use **Retry language lookup** on builds that
+offer it. If the extension is unknown, check the installed delta’s `--list-languages`.
+
+## Use your delta presets
+
+Under **Settings → delta**, each `[delta "name"]` section and each name in `delta.features`
+has a checkbox. Hover over a name to see what it changes. The first time you open delgui,
+the selection reflects `delta.features` and `DELTA_FEATURES`.
+
+Later presets take precedence. Untick and reselect one to move it to the end. delgui
+remembers the order even when you turn inheritance off. Below the presets you can see
+which Git configuration files delgui read. If discovery failed, current builds offer
+**Retry theme and Git discovery** under **Syntax**.
+
+## Where the defaults differ
+
+| Control | delgui | delta in a terminal |
+| --- | --- | --- |
+| **Highlight** | Characters | Words |
+| **Side by side** and **Numbers** | On | Off |
+| **Hunk headers** | Off | On |
+
+delgui sets the width, wrapping, background and within-line highlighting for the window.
+Use **Wrap**, **Theme** and **Highlight** here to change those choices. If a toolbar
+choice conflicts with a setting delta cannot switch off, delgui disables inheritance and
+shows a notice. [Check which options apply](troubleshooting.md#my-delta-settings-do-not-apply).
+
+**Settings → render pipeline** shows the Git and delta arguments for the current comparison.
+[The pipeline](reference.md#the-pipeline) explains how they fit together.
+
+## Choose fonts
+
+**Settings → Appearance → Interface** changes labels and menus. **Diff** changes the
+panels and the diff. Pick a monospaced font so columns line up. For Chinese, Japanese
+or Korean, look for a font whose wide characters occupy exactly two columns. delgui
+warns you when it detects a mismatch.
+
+---
+
+[Fix missing characters](troubleshooting.md#characters-show-as-boxes-or-the-columns-do-not-line-up) ·
+[Settings reference](reference.md#settings)

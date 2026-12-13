@@ -1,10 +1,28 @@
+[← Documentation](README.md) · [Install delgui](install.md)
+
 # Troubleshooting
 
-This page covers the messages delgui shows when something is wrong and the surprises people meet
-most often. Each heading is the message or symptom as you see it, followed by its cause and fix.
+- **Can’t start?** Check the [download](#the-installer-returns-404), [delta](#delta-was-not-found-on-path)
+  or [Git](#git-was-not-found-on-path).
+- **No diff?** Check [the first comparison](#i-pasted-into-both-panels-and-nothing-happened),
+  [large inputs](#a-large-pair-does-not-compare-by-itself) or [a paused file](watching.md#why-did-following-stop).
+- **Unexpected colours?** Check the [language](#pasted-text-is-not-highlighted),
+  [font](#characters-show-as-boxes-or-the-columns-do-not-line-up) or [delta configuration](#my-delta-settings-do-not-apply).
+- **Git trouble?** Check [the command for your version](#git-difftool-reports-an-unknown-option)
+  or [a merge that won’t save](git.md#if-something-goes-wrong).
+- [Capture shortcut](#the-capture-shortcut-does-nothing) · [Common questions](#frequently-asked-questions) · [Report a problem](#still-stuck)
 
-Shortcuts are written for macOS. On Linux, use Ctrl for ⌘ and Alt for ⌥; the
-[reference](reference.md#keyboard) lists both.
+## The installer returns 404
+
+The 0.2.0 release has no shell installer. [Download the archive for your platform](install.md#download-a-prebuilt-binary).
+If `delgui` then says “command not found”, [check your PATH](install.md#check-that-it-works).
+
+## Git difftool reports an unknown option
+
+If the message says `unknown option --`, run `delgui --version` and `delgui --help`
+in the terminal you use for Git. Version 0.2.0 rejects the separator in the newer
+[Git setup](git.md#set-up). Use the recipe printed by your installed copy.
+If you have more than one, `command -v delgui` shows which one runs.
 
 ## `delta` was not found on PATH
 
@@ -62,7 +80,7 @@ These appear in a banner, followed by the program's own complaint, and the previ
 screen. delta usually objects to a value in your `[delta]` gitconfig: `minus-style = notacolour`
 gives "Invalid color or style attribute: notacolour". Turning off **Use my [delta] gitconfig**
 (Settings › delta) confirms it. Git usually objects to an invalid regular expression in Settings ›
-Differences › **Ignore lines matching**. Fix the value, then press **Compare** (<kbd>⌘Enter</kbd>).
+Differences › **Ignore lines matching**. Fix the value, then press **Compare** (<kbd>⌘Enter</kbd> or <kbd>Ctrl+Enter</kbd>).
 
 ## delta did not finish within … seconds
 
@@ -70,28 +88,29 @@ The banner goes on: "delta's time grows with how much it has to draw: choose Cha
 Settings to leave out the unchanged lines, or compare smaller inputs." Larger input gets more time
 ([Limits](reference.md#limits)), but a big pair that differs a lot, shown with context or whole,
 can still run out. Set Settings › Differences › **Show** to **Changes only**, or compare smaller
-pieces, then press **Compare** (<kbd>⌘Enter</kbd>).
+pieces, then press **Compare** (<kbd>⌘Enter</kbd> or <kbd>Ctrl+Enter</kbd>).
 
 ## Pasted text is not highlighted
 
 delta picks a syntax from a file name, and pasted text has none, so delgui guesses from the
 content and answers `prose` when it is unsure. Click the chip in the panel's header, beside its
 **⋯** menu, and type an extension such as `rs`, or load the text from a file with the right
-extension. [The language chip](guide.md#the-language-chip) has the details.
+extension. [The language chip](appearance.md#the-language-chip) has the details.
 
 ## I pasted into both panels and nothing happened
 
 The diff area says **Ready to compare** and "Choose Compare to see the differences between these
 panels." A fresh window waits to be asked once, so half a paste is never compared: press
-**Compare** (<kbd>⌘Enter</kbd>). From then on the diff follows your typing a moment after you
-pause. Pasting with <kbd>⌘⇧V</kbd>, opening a file or dropping one compares straight away.
+**Compare** (<kbd>⌘Enter</kbd> or <kbd>Ctrl+Enter</kbd>). From then on the diff follows your typing a moment after you
+pause. For small inputs, [pasting into a fresh panel](clipboard.md#paste-without-replacing-a-selection),
+opening a file or dropping one compares straight away.
 
 ## A large pair does not compare by itself
 
 The diff area says **Ready to compare** and "Automatic comparison is paused for large inputs."
 Above 1 MB of text in the two panels together, delgui stops comparing on its own: delta can take
 seconds over input that size, and re-running it on every keystroke would get in your way. Press
-**Compare** (<kbd>⌘Enter</kbd>). After an edit, the diff is marked "Out of date" until you press it
+**Compare** (<kbd>⌘Enter</kbd> or <kbd>Ctrl+Enter</kbd>). After an edit, the diff is marked "Out of date" until you press it
 again.
 
 A panel over 4 MB is refused, with a message such as "Could not read export.csv: it is 5.2 MB.
@@ -104,13 +123,14 @@ delgui stops at 4 MB so the GUI stays responsive." Compare smaller pieces instea
 forward and pastes the clipboard into a fresh panel while another app has focus. It is off unless
 you start `delgui --hotkey`, and it works only while delgui is running: it cannot start delgui.
 
-If you did, the keyboard overlay (<kbd>⌘/</kbd>) ends with "⌘⇧D pastes into delgui from anywhere
-while it runs" once the shortcut is registered. Otherwise it repeats the startup notice "Global
-capture unavailable (…)", which names the reason: "⌘⇧D is already in use, possibly by another
-delgui window" (close that window or app), or on Linux "Wayland session detected, X11 desktop
-required". Either way, <kbd>⌘⇧V</kbd> (<kbd>Ctrl+Shift+V</kbd> on Linux) with delgui focused
-pastes the clipboard into a fresh panel. See
-[Capturing from other apps](guide.md#capturing-from-other-apps).
+- **0.2.0** reports registration errors in the launching terminal. Capture can also stall
+  while the app is idle in the background. Bring delgui forward, click in an empty panel
+  and paste normally to avoid replacing a selection.
+- **Development build** shows capture status under **?**. If you see **Global capture
+  unavailable**, another app or delgui window may hold the shortcut, or you may be using
+  Wayland. With delgui focused, <kbd>⌘⇧V</kbd> or <kbd>Ctrl+Shift+V</kbd> pastes into a fresh panel.
+
+[Compare clipboard text with a file](clipboard.md).
 
 ## Characters show as boxes, or the columns do not line up
 
@@ -159,10 +179,10 @@ delgui repaired that one setting and kept the rest.
 
 ### Is my text written anywhere?
 
-No. Panel text reaches Git and delta through pipes, never temporary files, and Git is told not to
-run any external diff or text-conversion helper on it. delgui writes panel text to a file only when
-you save a result. Preferences never contain panel text, panel file paths or your search;
-[What delgui writes to disk](guide.md#what-delgui-writes-to-disk) has the details.
+Comparisons use local pipes. Saving or exporting a result writes a file. The system
+clipboard may keep text you copy, and Git may create temporary files or backups.
+Preferences include ignore patterns and exclude panel text.
+[See what delgui stores](privacy.md).
 
 ### Why is there no Windows version or macOS .app?
 
@@ -177,12 +197,15 @@ wrapper for launchers.
 
 A one-character change, such as a `<` that became `<=`, is the easiest to miss, so by default
 delgui picks out exactly the characters that differ; delta's own default marks whole words. To
-change it, open Settings (<kbd>⌘,</kbd>) › delta › **Highlight** and choose **Characters**,
+change it, open Settings (<kbd>⌘,</kbd> or <kbd>Ctrl+,</kbd>) › delta › **Highlight** and choose **Characters**,
 **Words** or **Whole lines**.
 
 ## Still stuck?
 
-Open an issue at <https://github.com/NicolasSchuler/delgui/issues> with the message you saw, the
-output of `delgui --version` and `delta --version`, and what **Copy pipeline shape** (Settings ›
-render pipeline) puts on the clipboard: the Git and delta arguments for the comparison on screen,
-never panel text.
+[Open an issue](https://github.com/NicolasSchuler/delgui/issues) with your operating system,
+the exact error message, and the output of `delgui --version`, `delta --version` and
+`git --version`. If possible, include a small example with invented text.
+
+For rendering problems, **Settings → render pipeline → Copy pipeline shape** copies
+the command arguments. [Check for private details](privacy.md#clipboard-and-diagnostics)
+such as ignore patterns, paths and preset names before sharing anything.

@@ -3,12 +3,11 @@
 //! Captured by hand they drifted: the README's hero predated the "4 changes in
 //! 1 block" note the guide's tour points at, and a capture shows whatever the
 //! maintainer's `[delta]` gitconfig adds. Here the app is built from the same
-//! parts `main` uses -- the font stack, the theme, `Launch` with two files --
+//! parts `main` uses -- the font stack, the theme and `Launch` --
 //! but with an empty gitconfig and no saved preferences, and `egui_kittest`'s
 //! wgpu renderer draws each frame into an offscreen texture. No window opens,
 //! the desktop's focus is never taken, the clipboard is never read, and the
-//! only inputs are the example pair in `examples/` and, in the merge scene, one
-//! click.
+//! inputs come from `examples/` or the two paste blocks in `docs/guide.md`.
 //!
 //! Not part of the suite: what a scene draws follows the installed delta and
 //! fonts, so every scene is ignored. Run with `--ignored` anyway, a scene still
@@ -72,10 +71,31 @@ fn output_dir() -> Option<PathBuf> {
     dir
 }
 
-/// The window `delgui examples/config_before.rs examples/config_after.rs`
-/// opens -- or, with `combine`, `delgui --combine …`, which is Combine… →
-/// panel A -- settled on its finished diff and drawn in `theme`.
-fn shoot(theme: ThemeChoice, combine: bool, height: f32) -> Harness<'static, App> {
+#[derive(Clone, Copy)]
+enum Scene {
+    Compare,
+    Merge,
+    Tutorial,
+}
+
+impl Scene {
+    fn size(self) -> Vec2 {
+        match self {
+            Self::Compare => Vec2::new(WIDTH, HERO_HEIGHT),
+            Self::Merge => Vec2::new(WIDTH, MERGE_HEIGHT),
+            // Stay above the compact split so both retry limits and the
+            // complete four-line result are visible at the same time.
+            Self::Tutorial => Vec2::new(920.0, 788.0),
+        }
+    }
+
+    fn window(self) -> egui::Rect {
+        egui::Rect::from_min_size(egui::Pos2::ZERO, self.size())
+    }
+}
+
+/// Open the example files or paste the tutorial snippets, then wait for delta.
+fn shoot(theme: ThemeChoice, scene: Scene) -> Harness<'static, App> {
     // delta falls back to it for the syntax theme even under --no-gitconfig, so
     // the images would carry this machine's taste rather than delta's default.
     assert!(
@@ -91,19 +111,28 @@ fn shoot(theme: ThemeChoice, combine: bool, height: f32) -> Harness<'static, App
         result_placement: ResultPlacement::Bottom,
         ..Settings::default()
     };
-    let launch = Launch {
-        files: vec![examples.join("config_before.rs"), examples.join("config_after.rs")],
-        combine,
-        ..Launch::default()
+    let launch = match scene {
+        Scene::Compare | Scene::Merge => Launch {
+            files: vec![examples.join("config_before.rs"), examples.join("config_after.rs")],
+            combine: matches!(scene, Scene::Merge),
+            ..Launch::default()
+        },
+        Scene::Tutorial => Launch::default(),
     };
     // The theme list only fills the Settings drawer's picker, which no scene
     // opens. Empty keeps `delta --list-syntax-themes`, and any theme installed
     // on this machine, out of the picture.
-    let app = App::new_with_environment(
+    let mut app = App::new_with_environment(
         delta, settings.clone(), launch, Vec::new(), DeltaConfig::default(),
     );
+    if matches!(scene, Scene::Tutorial) {
+        for text in crate::docs::tutorial_inputs() {
+            app.paste_into_new_panel(Some(text.into()));
+        }
+        app.start_result(Some(0));
+    }
     let mut harness = Harness::builder()
-        .with_size(Vec2::new(WIDTH, height))
+        .with_size(scene.size())
         .with_pixels_per_point(PIXELS_PER_POINT)
         .with_theme(match theme {
             ThemeChoice::Light => egui::Theme::Light,
@@ -181,11 +210,6 @@ fn settled(app: &App) -> bool {
         && app.prepared.as_ref().is_some_and(|prepared| prepared.render_key == key)
 }
 
-/// The window, in points.
-fn window(height: f32) -> egui::Rect {
-    egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(WIDTH, height))
-}
-
 /// `rect`, the bounds of an AccessKit node, is entirely inside `within`.
 ///
 /// egui publishes a node for every widget it laid out this frame, clipped or
@@ -209,7 +233,7 @@ fn assert_result_unclipped(harness: &Harness<'static, App>) {
     let editor = harness.ctx.read_response(harness.state().panels[i].editor_id()).expect("the result editor was laid out");
     assert!(
         editor.interact_rect.expand(0.5).contains_rect(editor.rect),
-        "the result editor at {:?} is cut off by its viewport at {:?}; raise MERGE_HEIGHT",
+        "the result editor at {:?} is cut off by its viewport at {:?}; raise the scene height",
         editor.rect,
         editor.interact_rect,
     );
@@ -229,67 +253,78 @@ fn write(dir: &Path, images: impl IntoIterator<Item = (&'static str, image::Rgba
     }
 }
 
-/// The README's hero and the guide's first tour step: the pair side by side at
-/// the default settings, with the counter reading "1 of 1" beside "4 changes in
-/// 1 block" -- which step 3 of the tour tells the reader to look for.
+/// The README's example, with the note about grouping explained in the manual.
 #[test]
 #[ignore = "draws docs/images; run deliberately with scripts/showcase.sh"]
 fn hero() {
     let Some(dir) = output_dir() else { return };
     let images = [(ThemeChoice::Dark, "delgui.png"), (ThemeChoice::Light, "delgui-light.png")].map(
         |(theme, name)| {
-            let mut harness = shoot(theme, false, HERO_HEIGHT);
+            let mut harness = shoot(theme, Scene::Compare);
             let note = harness.get_by_label("4 changes in 1 block").rect();
-            assert_inside(note, window(HERO_HEIGHT), "the note the tour describes", "the window");
+            assert_inside(note, Scene::Compare.window(), "the note the tour describes", "the window");
             (name, render(&mut harness))
         },
     );
     write(&dir, images);
 }
 
-/// Building a result: started from A, with B's first difference already taken
-/// -- as clicking its "Use B's version" does -- so the strip counts three left
-/// and offers Undo, the three each under their own row, and the result along
-/// the bottom.
-#[test]
-#[ignore = "draws docs/images; run deliberately with scripts/showcase.sh"]
-fn merge() {
+/// Keep the same checks on the visible count, Undo and take controls for both
+/// walkthroughs, even though the two results have very different lengths.
+fn after_first_take(theme: ThemeChoice, scene: Scene, left: usize) -> image::RgbaImage {
     fn take_control(node: &egui_kittest::kittest::AccessKitNode<'_>) -> bool {
         node.label().is_some_and(|label| label.starts_with("Use B's version"))
     }
+    let mut harness = shoot(theme, scene);
+    assert_eq!(harness.query_all_by(take_control).count(), left + 1, "every difference has a take control");
+    // A pointer click, as the reader would make it -- which also takes
+    // focus from the result editor, as any click outside it does. Then
+    // the pointer leaves: kittest paints a cursor wherever one hovers,
+    // and the control that moves up under it would show its hover state
+    // and, a moment later, its tooltip.
+    harness.get_all_by(take_control).next().expect("a first take control").click();
+    harness.remove_cursor();
+    settle(&mut harness);
+
+    let window = scene.window();
+    let label = format!("{left} difference{} from B", if left == 1 { "" } else { "s" });
+    let count = harness.get_by_label(&label).rect();
+    assert_inside(count, window, "the strip's count of what is left", "the window");
+    let undo = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Undo");
+    assert!(!undo.accesskit_node().is_disabled(), "Undo is offered after the take");
+    let diff = harness.get_by_label("Diff scroll region").rect();
+    let editor = harness
+        .get_by(|node| node.label().is_some_and(|label| label.starts_with("Result editor,")))
+        .rect();
+    let controls: Vec<_> = harness.query_all_by(take_control).map(|node| node.rect()).collect();
+    assert_eq!(controls.len(), left, "a take control for each difference left");
+    for control in controls {
+        assert_inside(control, diff, "a take control", "the diff's viewport");
+        assert_inside(control, window, "a take control", "the window");
+        assert!(control.bottom() <= editor.top(), "a take control at {control:?} is not above the result");
+    }
+    assert_result_unclipped(&harness);
+    render(&mut harness)
+}
+
+/// Start with A and take B's greeting. Three differences remain.
+#[test]
+#[ignore = "draws docs/images; run deliberately with scripts/showcase.sh"]
+fn merge() {
     let Some(dir) = output_dir() else { return };
     let images = [(ThemeChoice::Dark, "merge.png"), (ThemeChoice::Light, "merge-light.png")].map(
-        |(theme, name)| {
-            let mut harness = shoot(theme, true, MERGE_HEIGHT);
-            assert_eq!(harness.query_all_by(take_control).count(), 4, "every difference has a take control");
-            // A pointer click, as the reader would make it -- which also takes
-            // focus from the result editor, as any click outside it does. Then
-            // the pointer leaves: kittest paints a cursor wherever one hovers,
-            // and the control that moves up under it would show its hover state
-            // and, a moment later, its tooltip.
-            harness.get_all_by(take_control).next().expect("a first take control").click();
-            harness.remove_cursor();
-            settle(&mut harness);
+        |(theme, name)| (name, after_first_take(theme, Scene::Merge, 3)),
+    );
+    write(&dir, images);
+}
 
-            let window = window(MERGE_HEIGHT);
-            let count = harness.get_by_label("3 differences from B").rect();
-            assert_inside(count, window, "the strip's count of what is left", "the window");
-            let undo = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Undo");
-            assert!(!undo.accesskit_node().is_disabled(), "Undo is offered after the take");
-            let diff = harness.get_by_label("Diff scroll region").rect();
-            let editor = harness
-                .get_by(|node| node.label().is_some_and(|label| label.starts_with("Result editor,")))
-                .rect();
-            let controls: Vec<_> = harness.query_all_by(take_control).map(|node| node.rect()).collect();
-            assert_eq!(controls.len(), 3, "a take control for each difference left");
-            for control in controls {
-                assert_inside(control, diff, "a take control", "the diff's viewport");
-                assert_inside(control, window, "a take control", "the window");
-                assert!(control.bottom() <= editor.top(), "a take control at {control:?} is not above the result");
-            }
-            assert_result_unclipped(&harness);
-            (name, render(&mut harness))
-        },
+/// Keep B's timeout and A's retry count, just as in the tutorial.
+#[test]
+#[ignore = "draws docs/images; run deliberately with scripts/showcase.sh"]
+fn tutorial() {
+    let Some(dir) = output_dir() else { return };
+    let images = [(ThemeChoice::Dark, "tutorial.png"), (ThemeChoice::Light, "tutorial-light.png")].map(
+        |(theme, name)| (name, after_first_take(theme, Scene::Tutorial, 1)),
     );
     write(&dir, images);
 }

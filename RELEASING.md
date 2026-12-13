@@ -7,10 +7,9 @@ checksum for each archive plus a combined `sha256.sum`, builds the shell
 installer `delgui-installer.sh`, and publishes all of them as a GitHub Release
 whose notes come from `CHANGELOG.md`. The workflow is **generated** by
 [`dist`](https://github.com/axodotdev/cargo-dist) from `dist-workspace.toml`.
-Each archive holds the binary with `README.md`, `LICENSE`, `CHANGELOG.md` and
-the whole `docs/` folder (`include` in `dist-workspace.toml`), so the README's
-links to the user docs and its screenshots resolve in an unpacked archive as
-they do on GitHub, against the docs of that exact version.
+Each archive includes the binary, `README.md`, `LICENSE`, `CHANGELOG.md`,
+`llm.txt`, `llms.txt` and the `docs/` folder. The README and both model guides
+link to the manual and screenshots for that exact version.
 
 ## Installers
 
@@ -75,8 +74,9 @@ Before tagging:
 
 - CI is green on **both** macOS and Linux for the exact commit being tagged. The
   Linux job is the one that catches a macOS-only import.
-- Re-read [`docs/install.md`](docs/install.md) against what this release
-  actually publishes.
+- Check [installation](docs/install.md) against the release assets. Update the version
+  notes in the [manual](docs/README.md), [Git setup](docs/git.md) and [model guide](llms.txt).
+  Run `just docs-check` and check the README and model links in an unpacked archive.
 - If the UI visibly changed, refresh the screenshots
   ([CONTRIBUTING.md](CONTRIBUTING.md#updating-screenshots) says how).
 
