@@ -135,7 +135,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install lychee
-        uses: taiki-e/install-action@lychee
+        uses: taiki-e/install-action@v2
+        with:
+          tool: lychee
       # Offline keeps it deterministic; fragments catch renamed headings in the generated reference.
       - name: Check Markdown and model guide links
         run: |
