@@ -25,7 +25,7 @@ check-fast:
 bless-docs:
     DELGUI_BLESS=1 cargo test --locked -p delgui docs::
 
-# Build the searchable user manual and keep the Markdown links in llms.txt local.
+# Build the searchable user manual, workspace rustdoc, and local Markdown links for assistants.
 docs:
     mdbook build
     cp llm.txt llms.txt target/manual/
@@ -34,10 +34,16 @@ docs:
     for chapter in docs/*.md; do \
         if grep -Fq "($(basename "$chapter"))" docs/SUMMARY.md; then cp "$chapter" target/manual/docs/; fi; \
     done
+    rm -rf target/doc target/manual/api
+    RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+    mkdir -p target/manual/api
+    cp -R target/doc/. target/manual/api/
+    rm -f target/manual/api/.lock
+    cp theme/api-index.html target/manual/api/index.html
 
 # Check rendered links too. mdBook rewrites file names and heading fragments.
 docs-check: docs
-    lychee --offline --include-fragments --no-progress --root-dir "$PWD/target/manual" 'target/manual/*.html' 'target/manual/docs/*.md'
+    lychee --offline --include-fragments --no-progress --root-dir "$PWD/target/manual" 'target/manual/*.html' 'target/manual/docs/*.md' 'target/manual/api/index.html'
     cat target/manual/llm.txt target/manual/llms.txt | lychee --offline --no-progress --default-extension md --base-url "file://$PWD/target/manual/" -
 
 # Dependency hygiene audit (unused deps, advisories/licenses/sources, outdated roots).

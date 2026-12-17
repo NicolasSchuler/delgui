@@ -26,8 +26,8 @@ Click the chip and type an extension such as `json` to override it, including fo
 with a different extension. **Detect automatically** restores the guess. The candidate’s
 language takes precedence. If it has none, delgui uses the baseline’s language.
 
-If delta cannot list the extensions, use **Retry language lookup** on builds that
-offer it. If the extension is unknown, check the installed delta’s `--list-languages`.
+If delta cannot list the extensions, use **Retry language lookup**.
+If the extension is unknown, check the installed delta’s `--list-languages`.
 
 ## Use your delta presets
 
@@ -37,7 +37,7 @@ the selection reflects `delta.features` and `DELTA_FEATURES`.
 
 Later presets take precedence. Untick and reselect one to move it to the end. delgui
 remembers the order even when you turn inheritance off. Below the presets you can see
-which Git configuration files delgui read. If discovery failed, current builds offer
+which Git configuration files delgui read. If discovery failed, use
 **Retry theme and Git discovery** under **Syntax**.
 
 ## Where the defaults differ

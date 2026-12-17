@@ -20,9 +20,13 @@ introduction. [RELEASING.md](RELEASING.md) is the runbook for cutting a release.
 | `docs/troubleshooting.md` | problems and their fixes, and frequently asked questions |
 | `docs/reference.md` | generated reference: every option, chord, flag and limit |
 | `docs/SUMMARY.md` and `book.toml` | chapters and configuration for the searchable manual |
+| `theme/` | custom CSS, screenshot theme script, and favicon for the mdBook manual |
 | `llms.txt` and `llm.txt` | product guidance for assistants and its short entry point |
+| `ARCHITECTURE.md` and `docs/design-constraints.md` | module boundaries, extension axes, and load-bearing delta/platform invariants |
+| `AGENTS.md` and `CLAUDE.md` | agent workflow rules and repo non-negotiables |
 | `docs/research.md` | the measurements the design rests on |
 | `docs/qa/` | the GUI scenario suite, run by hand against the native window |
+| `justfile` and `scripts/` | verification/docs/coverage recipes, offscreen screenshots, and worktree helpers |
 | `dist-workspace.toml` | what a tagged release builds and publishes |
 
 `delgui-core` is deliberately frontend-agnostic, so a terminal (ratatui) frontend stays a real
@@ -38,7 +42,9 @@ plain `cargo test`, which runs the same tests.
 
 ```sh
 just check                                                        # full pre-merge gate (clippy, rustdoc, build, nextest, doctests, lychee)
+just check-fast                                                   # faster inner-loop gate (clippy + nextest)
 just deps                                                         # unused deps, cargo-deny, outdated roots
+just clippy-pedantic                                              # opt-in pedantic Clippy audit
 cargo build --release
 cargo run -- examples/config_before.rs examples/config_after.rs   # try it by hand
 cargo nextest run --workspace                                     # process-per-test runner (or `cargo test`)
@@ -56,9 +62,9 @@ output is *meant* to fail a test rather than mis-render silently. The watch test
 filesystem events, synchronized with readiness probes and `.config/nextest.toml`'s `fsevents`
 group on macOS.
 
-For a quick check during development, choose the relevant cases. The last two
-commands are opt-in measurements. Run them on an idle machine after the release
-build finishes.
+For a quick check during development, choose the relevant cases. The last three
+commands (also bundled as `just bench-probes`) are opt-in measurements. Run them on
+an idle machine after the release build finishes.
 
 ```sh
 cargo test --locked -p delgui-core --lib merge::
@@ -66,10 +72,11 @@ cargo test --locked -p delgui --bin delgui render::tests::
 cargo test --locked -p delgui-core --test fidelity -- parser_understands_every_escape_delta_emits parsing_preserves_visible_text_exactly
 cargo test --release --locked -p delgui --bin delgui many_hunks_frame_cost -- --ignored --nocapture
 cargo test --release --locked -p delgui --bin delgui editor_frame_cost -- --ignored --nocapture
+cargo test --release --locked -p delgui --bin delgui panel_update_frame_cost -- --ignored --nocapture
 ```
 
-With `cargo-llvm-cov`, `llvm-tools-preview` and nextest installed, run
-`cargo llvm-cov nextest --locked --workspace --all-targets --html` for line
+With `cargo-llvm-cov`, `llvm-tools-preview` and nextest installed, run `just cov`
+(`cargo llvm-cov nextest --locked --workspace --all-targets --html`) for line
 coverage. Run doctests separately. The raw report includes test helpers.
 See the [coverage and performance plan](docs/coverage-and-performance-plan.md)
 for the production counts, workloads and remaining native checks.
@@ -129,13 +136,16 @@ it helps answer a product question. [llm.txt](llm.txt) points to the full guide.
 
 Use [mdBook](https://rust-lang.github.io/mdBook/guide/installation.html) 0.5
 (tested with 0.5.4) for the HTML manual. From the repository root, run `just docs`
-and open `target/manual/index.html`. The book, search index and Markdown copies for
-assistants live under `target/manual/`. To preview live edits, run `mdbook serve`.
+and open `target/manual/index.html` (or `target/manual/api/index.html` for workspace
+`rustdoc`). The book, search index, workspace `rustdoc` (`api/`), and Markdown copies
+for assistants live under `target/manual/`. To preview live edits, run `mdbook serve`.
 
-The [online manual](https://nicolasschuler.github.io/delgui/) follows `main`.
-When the manual or its build files change, [Publish manual](.github/workflows/pages.yml)
-runs `just docs-check` and deploys `target/manual/` to GitHub Pages. To republish
-the current manual, run **Publish manual** from the Actions tab on `main`.
+The [online manual](https://nicolasschuler.github.io/delgui/) and
+[Rust API docs](https://nicolasschuler.github.io/delgui/api/) follow `main`.
+When the manual, workspace crates, or docs build files change,
+[Publish manual](.github/workflows/pages.yml) runs `just docs-check` and deploys
+`target/manual/` to GitHub Pages. To republish manually, run **Publish manual**
+from the Actions tab on `main`.
 
 - Use `just bless-docs` after changing the reference generator. Check the resulting diff.
 - Run `just docs-check` to rebuild and check HTML links, fragments and model guide links.

@@ -7,6 +7,7 @@ version = "0.3.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/NicolasSchuler/delgui"
+homepage = "https://nicolasschuler.github.io/delgui/"
 authors = ["Nicolas Schuler"]
 # egui and eframe 0.36 require Rust 1.95, which sets the workspace's build floor.
 rust-version = "1.95"

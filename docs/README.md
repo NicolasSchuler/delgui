@@ -3,9 +3,9 @@
 **New to delgui?** [Install the app](install.md), then [compare two pieces of text](guide.md).
 The example includes both snippets.
 
-> Run `delgui --version` to check your build. These pages follow `main`.
-> Using 0.2.0? See [what’s different](install.md#which-instructions-match-my-version)
-> and the [release reference](https://github.com/NicolasSchuler/delgui/blob/v0.2.0/docs/reference.md).
+> Run `delgui --version` to check your build. These pages cover **0.3.0** (and `main`).
+> Still on 0.2.0? See [what’s different](install.md#which-instructions-match-my-version)
+> and the [0.2.0 reference](https://github.com/NicolasSchuler/delgui/blob/v0.2.0/docs/reference.md).
 
 ## Compare text and files
 
@@ -34,7 +34,8 @@ The example includes both snippets.
 
 [Project home](https://github.com/NicolasSchuler/delgui) ·
 [Changelog](https://github.com/NicolasSchuler/delgui/blob/main/CHANGELOG.md) ·
-[Contributor guides](https://github.com/NicolasSchuler/delgui/blob/main/CONTRIBUTING.md)
+[Contributor guides](https://github.com/NicolasSchuler/delgui/blob/main/CONTRIBUTING.md) ·
+[Rust API docs](https://nicolasschuler.github.io/delgui/api/)
 
 [<img src="images/delgui-icon.png" width="28" height="28" align="absmiddle" alt=""> Icon](images/delgui-icon.png) ·
 [Transparent PNG](images/delgui-transparent.png) · [SVG](images/delgui-mark.svg)

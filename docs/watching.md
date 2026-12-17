@@ -15,8 +15,8 @@ terminal, run the following command.
 delgui --watch before.rs after.rs
 ```
 
-Save `after.rs` in your editor. Its panel should update. The development build also
-labels the panel **following** while it watches the file.
+Save `after.rs` in your editor. Its panel should update, and its header shows
+**following** while it watches the file.
 If the two inputs total more than [1 MB](reference.md#limits), click **Compare** to
 refresh the diff after the panel reloads.
 

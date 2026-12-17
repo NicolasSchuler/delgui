@@ -134,8 +134,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install lychee
+        uses: taiki-e/install-action@lychee
       # Offline keeps it deterministic; fragments catch renamed headings in the generated reference.
-      - uses: lycheeverse/lychee-action@v2
-        with:
-          args: --offline --include-fragments --no-progress './**/*.md'
-          fail: true
+      - name: Check Markdown and model guide links
+        run: |
+          lychee --offline --include-fragments --no-progress --exclude-path '^target/' './**/*.md'
+          cat llm.txt llms.txt | lychee --offline --no-progress --default-extension md --base-url "file://$PWD/" -

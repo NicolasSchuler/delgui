@@ -6,15 +6,31 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-17
+
 ### Added
 
+- Release archives include `docs/`, `llm.txt`, and `llms.txt`, so the README's links to the
+  user docs, model guides, and screenshots work in an unpacked archive, against the docs of the
+  version it ships.
 - A [searchable online manual](https://nicolasschuler.github.io/delgui/)
-  with a paste-and-merge tutorial, task guides and a
-  shortcut index. `llms.txt` and `llm.txt` link assistants to the same documentation.
+  with a paste-and-merge tutorial, task guides, a shortcut index, and
+  [workspace Rust API docs](https://nicolasschuler.github.io/delgui/api/).
+  `llms.txt` and `llm.txt` link assistants to the same documentation.
 - The README and manual use the new Folded Moth icon. Download the navy tile
   or the transparent PNG and SVG from the [documentation home](docs/README.md).
+- Releases include a shell installer (`delgui-installer.sh`) and publish a Homebrew formula
+  (`brew install NicolasSchuler/tap/delgui`) that declares `git-delta` and `git` as runtime
+  dependencies.
+- `delgui --help` names the requirements and links to the documentation.
 - `delgui -- FILE...` accepts literal paths starting with a dash. The Git difftool
   setup now uses this separator. All four `--mergetool` arguments are literal paths.
+- Find shows which context it searched. After a miss in a limited-context comparison,
+  **Search whole file** expands the context and keeps the query.
+- File panel headers say **following** while disk changes are followed, beside the paused
+  and reload-failed marks they already showed.
+- Git difftool shows the filename with **Before** or **After**. Added and deleted files
+  show **Absent before** or **Absent after** on the missing side.
 - Before quitting a merge unresolved, **Save disk copy…** can keep an earlier save
   or an external edit in a separate file before Git restores its backup.
 - Settings can retry failed theme and Git discovery. The language menu checks
@@ -22,6 +38,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Updated dependencies: egui and eframe 0.36.2, notify 8.2.2, arboard 3.7, rfd 0.18 and
+  global-hotkey 0.10. On macOS, global-hotkey 0.10 refuses a capture shortcut that another
+  application already holds, so `--hotkey` reports it as unavailable instead of registering
+  a shortcut that never fires.
+- The README is now a short introduction; the user guide, install, Git and troubleshooting
+  pages live in `docs/`.
+- `docs/reference.md` is ordered by task, with how delgui runs delta in a closing appendix.
 - Large comparisons with many differences spend less time on off-screen
   rows when accessibility is inactive. Screen readers still reach every row.
 - Taking a difference now copies the three relevant text slices directly,
@@ -34,8 +57,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- On macOS, application Quit now uses the same unsaved-work prompt as closing
-  the window, including when delgui is hidden or minimised.
+- On macOS, application Quit (including from the Dock, AppleScript, or when delgui is hidden
+  or minimised) now uses the same unsaved-work prompt as closing the window, and exits with
+  status 1 when a Git merge is not saved so Git leaves the file conflicted instead of staging
+  it.
 - Startup detects Git versions that compare pipe names and display false
   differences on Linux. Use Git 2.42 or newer with named pipe support.
 - A late language lookup warning no longer moves **Detect automatically**
@@ -59,34 +84,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Following files handles rescans and replaced parent directories, with an
   independent reload deadline for each path. Saving identical bytes keeps
   the current diff, Copy diff and Take available.
-
-## [0.3.0] - 2026-12-11
-
-### Added
-
-- Releases include a shell installer (`delgui-installer.sh`).
-- Release archives include the `docs/` folder, so the README's links to the user docs and
-  its screenshots work in an unpacked archive, against the docs of the version it ships.
-- `delgui --help` names the requirements and links to the documentation.
-- Find shows which context it searched. After a miss in a limited-context comparison,
-  **Search whole file** expands the context and keeps the query.
-- File panel headers say **following** while disk changes are followed, beside the paused
-  and reload-failed marks they already showed.
-- Git difftool shows the filename with **Before** or **After**. Added and deleted files
-  show **Absent before** or **Absent after** on the missing side.
-
-### Changed
-
-- Updated dependencies: egui and eframe 0.36.2, notify 8.2.2, arboard 3.7, rfd 0.18 and
-  global-hotkey 0.10. On macOS, global-hotkey 0.10 refuses a capture shortcut that another
-  application already holds, so `--hotkey` reports it as unavailable instead of registering
-  a shortcut that never fires.
-- The README is now a short introduction; the user guide, install, Git and troubleshooting
-  pages live in `docs/`.
-- `docs/reference.md` is ordered by task, with how delgui runs delta in a closing appendix.
-
-### Fixed
-
 - With `--hotkey`, clipboard capture responds while delgui is idle in the background.
   delgui reports an unavailable shortcut in the window, including on Wayland.
 - Paste into a fresh panel now preserves text selected in the focused editor. It fills an
@@ -132,9 +129,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   merge, the exit status reflects Git's file at the moment of closing.
 - With `--hotkey`, the capture shortcut brings the window forward even when an open dialog,
   such as the unsaved-content prompt, holds the capture back.
-- On macOS, quitting from the Dock, logging out or an AppleScript `quit` during a Git merge
-  exits with status 1 when the merge is not saved, so Git leaves the file conflicted instead
-  of staging it. These quits still skip the unsaved-content prompt.
 - **Remove the result panel** restores the baseline that was in effect before the result
   was started.
 - **Combine…** is disabled while all six panels are in use, with the same reason as

@@ -2,9 +2,10 @@
 
 # Install delgui
 
-Get [delta and Git](#requirements), [download delgui](#download-a-prebuilt-binary),
-then [check your installation](#check-that-it-works). You can also
-[build from source](#build-from-source) to try changes on `main`.
+Install with [Homebrew](#install-with-homebrew-or-the-installer-script) (which also installs
+delta and Git), use the [shell installer](#install-with-homebrew-or-the-installer-script),
+[download a prebuilt archive](#download-a-prebuilt-binary), or [build from source](#build-from-source).
+Then [check your installation](#check-that-it-works).
 
 ## Requirements
 
@@ -17,7 +18,7 @@ delta --version
 git --version
 ```
 
-Git compares the text even outside a repository. The development build checks that Git can
+Git compares the text even outside a repository. delgui checks that Git can
 read two test buffers at startup. Some distributions backport the necessary Git fix.
 delgui uses Unix pipes and process groups, so there is no Windows build.
 
@@ -100,10 +101,10 @@ startup file, such as `~/.zshrc` on macOS, if the directory isn’t already on y
 
 ## Which instructions match my version?
 
-The [first comparison](guide.md) works with the **0.2.0 download** and a build from
-**`main`**. Screenshots and the [generated reference](reference.md) follow `main`.
+The [first comparison](guide.md) works on **0.3.0** and **0.2.0**. Screenshots and the
+[generated reference](reference.md) match **0.3.0**.
 
-| Task | 0.2.0 | Development build |
+| Task | 0.2.0 | 0.3.0 |
 | --- | --- | --- |
 | [Configure Git](git.md#set-up) | Use the [tagged recipe](https://github.com/NicolasSchuler/delgui/blob/v0.2.0/docs/reference.md#as-gits-diff-and-merge-tool) | Accepts `--` before file paths |
 | [Copy a diff](comparing.md#copying-the-diff) | Copies the displayed layout | Copies a unified patch with panel names |
@@ -135,12 +136,24 @@ from its root instead. Cargo installs into `~/.cargo/bin` by default.
 If you also installed an archive, `command -v delgui` shows which copy you’re running.
 Use `delgui --help` to check [the Git setup for that build](git.md#set-up).
 
-## Install with the installer script
+## Install with Homebrew or the installer script
 
-The [0.2.0 release](https://github.com/NicolasSchuler/delgui/releases/tag/v0.2.0) ships
-archives only. If `delgui-installer.sh` returns 404, use the
-[archive for your machine](#download-a-prebuilt-binary). For later releases, check the
-assets and installation instructions on that release’s page.
+With Homebrew (macOS or Linux), install delgui together with its `git-delta` and `git`
+runtime dependencies:
+
+```sh
+brew install NicolasSchuler/tap/delgui
+```
+
+Or install the latest prebuilt binary into `$CARGO_HOME/bin` (`~/.cargo/bin` by default)
+with the shell installer (requires `delta` and `git` on `PATH`):
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/NicolasSchuler/delgui/releases/latest/download/delgui-installer.sh | sh
+```
+
+(The older [0.2.0 release](https://github.com/NicolasSchuler/delgui/releases/tag/v0.2.0) shipped
+archives only.)
 
 ## Start delgui from a terminal on macOS
 
@@ -158,9 +171,9 @@ exec delgui "$@"
 
 ## Uninstall
 
-For an archive, remove the executable you installed, usually `~/.local/bin/delgui`.
-For an installation made by Cargo, run `cargo uninstall delgui`. Git and delta remain
-available for other programs.
+For Homebrew, run `brew uninstall delgui`. For an archive, remove the executable you
+installed, usually `~/.local/bin/delgui`. For an installation made by Cargo, run
+`cargo uninstall delgui`. Git and delta remain available for other programs.
 
 To forget preferences and window size too, quit delgui and remove its
 [settings files](reference.md#settings-file-and-privacy).

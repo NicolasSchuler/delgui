@@ -4,14 +4,14 @@ members = ["cargo:."]
 # Config for 'dist'. Regenerate .github/workflows/release.yml after any change
 # here with `dist generate`; the workflow is generated, not hand-edited.
 [dist]
-cargo-dist-version = "0.32.0"
+cargo-dist-version = "0.34.0"
 ci = "github"
 # The shell installer downloads release assets anonymously, which works now
-# that the repository is public. Homebrew stays off for a different reason: a
-# formula is published to a tap, which is a repository of its own, and the
-# release workflow needs a token with write access to it. Neither exists yet.
-# RELEASING.md records how to create them and switch Homebrew on.
-installers = ["shell"]
+# that the repository is public. The Homebrew formula is published to
+# NicolasSchuler/homebrew-tap using the HOMEBREW_TAP_TOKEN secret.
+installers = ["shell", "homebrew"]
+tap = "NicolasSchuler/homebrew-tap"
+publish-jobs = ["homebrew"]
 # No x86_64-pc-windows-msvc, which `dist init` offers by default: panel buffers
 # reach delta as /dev/fd/N pipes and the subprocess teardown kills a process
 # group, both of which are #[cfg(unix)]. Windows would not build, and a target
@@ -30,3 +30,10 @@ install-path = "CARGO_HOME"
 # Both model guides use the same release-local paths as the README.
 include = ["docs", "llm.txt", "llms.txt"]
 install-updater = false
+
+# delta is a hard runtime dependency and git is part of the render pipeline,
+# so the formula declares both. `brew install NicolasSchuler/tap/delgui` then
+# cannot leave a user with an app whose first act is to report delta missing.
+[dist.dependencies.homebrew]
+git-delta = { stage = ["run"] }
+git = { stage = ["run"] }

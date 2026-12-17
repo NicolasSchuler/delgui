@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>delgui — Rust API documentation</title>
+<link rel="icon" type="image/png" href="../images/delgui-icon.png">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #ffffff;
+    --fg: #263248;
+    --muted: #5b677d;
+    --link: #1958bb;
+    --card: #f5f7fb;
+    --border: #d8dfeb;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #141923;
+      --fg: #e0e6f0;
+      --muted: #a0adc2;
+      --link: #93beff;
+      --card: #1b2230;
+      --border: #2c374c;
+    }
+  }
+  body {
+    margin: 0;
+    padding: 3rem 1.5rem;
+    background: var(--bg);
+    color: var(--fg);
+    font: 16px/1.6 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  main { max-width: 44rem; margin: 0 auto; }
+  h1 { margin: 0 0 0.5rem; font-size: 2rem; letter-spacing: -0.025em; }
+  p.lead { margin: 0 0 2rem; color: var(--muted); }
+  .cards { display: grid; gap: 1rem; margin: 1.5rem 0 2rem; }
+  a.card {
+    display: block;
+    padding: 1.15rem 1.25rem;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 0.6rem;
+    color: inherit;
+    text-decoration: none;
+  }
+  a.card:hover { border-color: var(--link); }
+  a.card strong { display: block; color: var(--link); font-size: 1.1rem; margin-bottom: 0.25rem; }
+  a.card span { color: var(--muted); font-size: 0.95rem; }
+  nav a { color: var(--link); text-underline-offset: 0.2em; }
+</style>
+</head>
+<body>
+<main>
+  <h1>delgui Rust documentation</h1>
+  <p class="lead">Generated with <code>rustdoc</code> from <code>main</code> for both crates in the workspace.</p>
+  <div class="cards">
+    <a class="card" href="delgui_core/index.html">
+      <strong>delgui_core</strong>
+      <span>Public, frontend-agnostic core library: Git/delta invocation, ANSI parsing, hunk merging, language detection, and file watching.</span>
+    </a>
+    <a class="card" href="delgui/index.html">
+      <strong>delgui</strong>
+      <span>Desktop GUI binary crate built with egui/eframe: application state, viewport renderer, theme, fonts, keymap, settings, and platform adapters.</span>
+    </a>
+  </div>
+  <nav>
+    <a href="../index.html">← User manual</a> ·
+    <a href="https://github.com/NicolasSchuler/delgui">GitHub repository</a>
+  </nav>
+</main>
+</body>
+</html>

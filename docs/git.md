@@ -15,12 +15,12 @@ The help text includes the recipe for your installed build.
 
 > **Using delgui 0.2.0?** Copy the [0.2.0 setup](https://github.com/NicolasSchuler/delgui/blob/v0.2.0/docs/reference.md#as-gits-diff-and-merge-tool)
 > or the one in your local help. That release uses `delgui "$LOCAL" "$REMOTE"`.
-> It rejects the extra `--` in the development recipe below. On macOS, read the
+> It rejects the extra `--` in the 0.3.0 recipe below. On macOS, read the
 > [merge warning](#resolve-conflicts-with-git-mergetool) before enabling mergetool.
 
-### Development build
+### delgui 0.3.0
 
-The following commands match `delgui --help` on `main`. Run them once in a
+The following commands match `delgui --help` in 0.3.0. Run them once in a
 POSIX shell such as Bash or Zsh. **`--global` changes the defaults for all your
 repositories.** For just one repository, run the commands inside it without `--global`.
 
@@ -56,7 +56,7 @@ Git normally prompts before each file. Use `git difftool -y` to skip the prompt 
 run. The optional setting `git config --global difftool.prompt false` skips it for all
 your diff tools.
 
-Git can hand delgui temporary files. Current builds use **Before** and **After** labels
+Git can hand delgui temporary files. delgui uses **Before** and **After** labels
 with the real file name. Here’s what to expect for special cases.
 
 - **Added or deleted file.** The missing side reads **Absent before** or **Absent after**.
@@ -70,7 +70,7 @@ with the real file name. Here’s what to expect for special cases.
 > **delgui 0.2.0 on macOS** can report success for an unsaved merge if you quit from
 > the Dock, use AppleScript to quit or log out. Git could then stage an unresolved file.
 > Bring the window forward, save your resolution and use the window’s close button.
-> Check `git diff --cached` before continuing. The [development build](install.md#build-from-source)
+> Check `git diff --cached` before continuing. Upgrading to [0.3.0](install.md)
 > fixes this exit-status problem.
 
 When Git stops a merge, rebase or cherry-pick with conflicts, run `git mergetool`.
@@ -118,8 +118,8 @@ with other files. Save before logging out or shutting down.
 
 - **Another program changed Git’s file.** Check the file and preserve any edits first.
   A normal save stops. To confirm replacement, choose **Export copy…** and select Git’s
-  exact target. On current builds a different hard link or symbolic link is an export.
-- **The target cannot be verified.** Current builds check regular files up to
+  exact target. A different hard link or symbolic link is treated as an export.
+- **The target cannot be verified.** delgui checks regular files up to
   [16 MB](reference.md#limits). Export your result separately and preserve the existing
   file before closing.
 - **An input could not be read.** A window titled **Git merge unavailable** cannot

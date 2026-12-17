@@ -23,9 +23,10 @@ A desktop diff and merge tool for macOS and Linux, powered by Git and
 
 ## Try it
 
-[Download delgui](docs/install.md#download-a-prebuilt-binary) and make sure
+Install with Homebrew (`brew install NicolasSchuler/tap/delgui`, which also installs `git-delta` and `git`),
+or [download delgui](docs/install.md#download-a-prebuilt-binary) with
 [delta](https://github.com/dandavison/delta#installation) 0.18 or newer and Git 2.42 or newer
-are on your `PATH`. You can compare text outside a Git repository.
+on your `PATH`. You can compare text outside a Git repository.
 
 1. Run `delgui` from a terminal. Paste the original into **A** and the revision into **B**.
 2. Click **Compare** or press <kbd>⌘Enter</kbd> on macOS or <kbd>Ctrl+Enter</kbd> on Linux.

@@ -4,10 +4,17 @@
 
 # Subagent worktrees & local env overrides
 .claude/worktrees/
+.claude/settings.local.json
 .worktrees/
+.target.seed.*
 .direnv/
 .env
 .env.local
+.env.*
+
+# LLVM coverage profiles generated outside target/
+*.profraw
+*.profdata
 
 # Backup preference files created on corrupt settings recovery
 *.unreadable.ron

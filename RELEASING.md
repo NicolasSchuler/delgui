@@ -4,69 +4,45 @@ Releases are cut by pushing a tag. Everything else is done by
 `.github/workflows/release.yml`: it builds the three targets (macOS on Apple
 silicon and on Intel, and x86_64 Linux) and a source tarball, writes a SHA-256
 checksum for each archive plus a combined `sha256.sum`, builds the shell
-installer `delgui-installer.sh`, and publishes all of them as a GitHub Release
-whose notes come from `CHANGELOG.md`. The workflow is **generated** by
-[`dist`](https://github.com/axodotdev/cargo-dist) from `dist-workspace.toml`.
+installer `delgui-installer.sh` and Homebrew formula `delgui.rb`, publishes
+the release assets as a GitHub Release whose notes come from `CHANGELOG.md`,
+and pushes `Formula/delgui.rb` to `NicolasSchuler/homebrew-tap`. The workflow
+is **generated** by [`dist`](https://github.com/axodotdev/cargo-dist) from
+`dist-workspace.toml`.
 Each archive includes the binary, `README.md`, `LICENSE`, `CHANGELOG.md`,
 `llm.txt`, `llms.txt` and the `docs/` folder. The README and both model guides
 link to the manual and screenshots for that exact version.
 
 ## Installers
 
-`installers = ["shell"]`. The repository is public, so the installer can
-download release assets with no credentials, and it installs into
-`$CARGO_HOME/bin` (`~/.cargo/bin` by default) because `install-path =
-"CARGO_HOME"`. `install-updater = false`, so no self-updater is installed
-alongside it. The binaries are not signed or notarised. v0.2.0 was released
-before the installer was switched on, so the first release that has one is the
-one after it.
+`installers = ["shell", "homebrew"]`.
 
-Homebrew is off. A formula is published to a tap, which is a repository of its
-own, and the release workflow needs a token that can write to it. Neither exists
-yet; the next section is how to add them.
+- **Shell installer:** The repository is public, so `delgui-installer.sh` can
+  download release assets with no credentials, and it installs into
+  `$CARGO_HOME/bin` (`~/.cargo/bin` by default) because `install-path =
+  "CARGO_HOME"`. `install-updater = false`, so no self-updater is installed
+  alongside it.
+- **Homebrew formula:** `publish-jobs = ["homebrew"]` pushes `Formula/delgui.rb`
+  to [`NicolasSchuler/homebrew-tap`](https://github.com/NicolasSchuler/homebrew-tap),
+  allowing `brew install NicolasSchuler/tap/delgui`. Because
+  `[dist.dependencies.homebrew]` declares `git-delta` and `git` as runtime
+  dependencies, installing via Homebrew supplies both required binaries
+  automatically.
+- **Signing & rollout:** The binaries are not signed or notarised. `v0.2.0` was
+  released before the shell installer and Homebrew formula were switched on;
+  `v0.3.0` is the first release that ships them.
 
-## Turning on the Homebrew formula (not done yet)
+## Homebrew tap credentials
 
-The blocker is that there is no tap repository and no token for it. Three steps,
-in this order:
+`GITHUB_TOKEN` is scoped to this repository alone, so the `publish-homebrew-formula`
+job authenticates to `NicolasSchuler/homebrew-tap` using a fine-grained PAT with
+`Contents: Read and write` on that tap, stored as a **repository-level Actions
+secret** named `HOMEBREW_TAP_TOKEN` on `NicolasSchuler/delgui` (not an
+environment-scoped secret, because `cargo-dist`'s generated job does not attach
+a GitHub Actions `environment`).
 
-1. **Create the tap.** A Homebrew tap is an ordinary GitHub repository whose
-   name begins with `homebrew-`; nothing is registered with Homebrew itself.
-   `brew install NicolasSchuler/tap/delgui` resolves to `delgui.rb` in
-   `github.com/NicolasSchuler/homebrew-tap`, so that repository has to exist and
-   be public.
-
-   ```sh
-   gh repo create NicolasSchuler/homebrew-tap --public \
-     --description "Homebrew formulae for NicolasSchuler's tools"
-   ```
-
-2. **Give the release workflow write access to it.** `GITHUB_TOKEN` is scoped to
-   this repository alone, so add a PAT with `contents: write` on the tap as a
-   repository secret named `HOMEBREW_TAP_TOKEN`.
-
-3. **Add Homebrew to the installers** in `dist-workspace.toml` and regenerate:
-
-   ```toml
-   installers = ["shell", "homebrew"]
-   tap = "NicolasSchuler/homebrew-tap"
-   publish-jobs = ["homebrew"]
-
-   # delta is a hard runtime dependency and git is part of the render pipeline,
-   # so the formula says so. This is the best argument for shipping via brew at
-   # all: `brew install delgui` then cannot leave you with an app whose first
-   # act is to tell you delta is missing.
-   [dist.dependencies.homebrew]
-   git-delta = { stage = ["run"] }
-   git = { stage = ["run"] }
-   ```
-
-   ```sh
-   dist generate
-   ```
-
-   Then add Homebrew to [`docs/install.md`](docs/install.md) and to the install
-   line in the README.
+If the token expires or rotates, update `HOMEBREW_TAP_TOKEN` under
+**Settings → Secrets and variables → Actions → Repository secrets**.
 
 ## Cutting a release
 

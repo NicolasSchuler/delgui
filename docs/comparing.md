@@ -68,7 +68,7 @@ pasted text or unsaved edits. **Clear panel** empties a panel and detaches its f
 **Remove panel** closes it. At least two panels stay open.
 
 You can have [up to six panels](reference.md#limits), including a result. Each holds up to
-4 MB of text. On current builds, if an edit, paste or take would exceed that limit, the
+4 MB of text. If an edit, paste or take would exceed that limit, the
 previous text stays in place. Open individual text files, one per panel.
 
 ## Reading the diff
@@ -107,17 +107,16 @@ and treats punctuation literally. It scrolls to the matching row. Press the shor
 to replace your query. Use **Next** and **Previous** to move between matches.
 
 **Find searches the rendered diff.** An unchanged line far from a change may be missing.
-Set **Show** to **Whole file** and search again. On the development build you can also
-choose **Search whole file** after a miss. That setting stays on until you change it.
+Set **Show** to **Whole file** and search again, or choose **Search whole file** after a
+miss. That setting stays on until you change it.
 While building a result, only changed lines are available.
 
 ### Copying the diff
 
-In 0.2.0, **Copy diff** copies the layout you see. Switch off **Side by side** if you
-want a single column.
-
-On the development build, **Copy diff** puts a unified diff on your clipboard, even in side-by-side view.
+**Copy diff** puts a unified diff on your clipboard, even in side-by-side view.
 The first two lines identify the panels. The baseline comes first.
+(In 0.2.0, **Copy diff** copies the displayed layout instead; switch off **Side by side**
+for a single column.)
 
 ```diff
 --- A (baseline) · config_before.rs

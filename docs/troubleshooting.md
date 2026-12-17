@@ -14,7 +14,9 @@
 
 ## The installer returns 404
 
-The 0.2.0 release has no shell installer. [Download the archive for your platform](install.md#download-a-prebuilt-binary).
+`delgui-installer.sh` and the Homebrew tap were introduced in **0.3.0**; the older 0.2.0
+release has archives only. Install via [Homebrew or the shell installer](install.md#install-with-homebrew-or-the-installer-script),
+or [download the archive for your platform](install.md#download-a-prebuilt-binary).
 If `delgui` then says “command not found”, [check your PATH](install.md#check-that-it-works).
 
 ## Git difftool reports an unknown option
@@ -123,12 +125,12 @@ delgui stops at 4 MB so the GUI stays responsive." Compare smaller pieces instea
 forward and pastes the clipboard into a fresh panel while another app has focus. It is off unless
 you start `delgui --hotkey`, and it works only while delgui is running: it cannot start delgui.
 
+- **0.3.0** shows capture status under **?**. If you see **Global capture
+  unavailable**, another app or delgui window may hold the shortcut, or you may be using
+  Wayland. With delgui focused, <kbd>⌘⇧V</kbd> or <kbd>Ctrl+Shift+V</kbd> pastes into a fresh panel.
 - **0.2.0** reports registration errors in the launching terminal. Capture can also stall
   while the app is idle in the background. Bring delgui forward, click in an empty panel
   and paste normally to avoid replacing a selection.
-- **Development build** shows capture status under **?**. If you see **Global capture
-  unavailable**, another app or delgui window may hold the shortcut, or you may be using
-  Wayland. With delgui focused, <kbd>⌘⇧V</kbd> or <kbd>Ctrl+Shift+V</kbd> pastes into a fresh panel.
 
 [Compare clipboard text with a file](clipboard.md).
 

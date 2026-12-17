@@ -17,7 +17,7 @@ When you start it through Git, **Git itself** may supply temporary files and kee
 | Edit an input panel | Your edits stay in the window. The original file stays as it was. |
 | Save a result | The result goes to the destination you choose. In a Git merge, **Save** writes to Git’s target. |
 | Export a copy | The result goes to the chosen file. A separate export leaves Git’s conflict unresolved. |
-| Save a disk copy during a Git merge | On builds with **Save disk copy…**, this preserves the working file as it exists on disk, including external edits. |
+| Save a disk copy during a Git merge | **Save disk copy…** preserves the working file as it exists on disk, including external edits. |
 | Change preferences | `app.ron` holds settings, including the **Ignore lines matching** pattern. `window.ron` stores window geometry. |
 
 Preferences exclude panel text, input file paths, the Find query, the result and undo
@@ -27,8 +27,8 @@ history. Avoid putting private text in a saved ignore pattern. See the
 ## Before closing the window
 
 **Save or copy anything you want to keep.** There is no session recovery for panel text.
-The development build asks before discarding unsaved work. In 0.2.0, closing a minimised
-or covered window can skip that prompt. Bring the window forward and use its close button.
+delgui asks before discarding unsaved work. (In 0.2.0, closing a minimised or covered
+window can skip that prompt; bring the window forward and use its close button.)
 
 During a [Git merge](git.md#resolve-conflicts-with-git-mergetool), quitting unresolved can
 cause Git to restore a backup over the working file. With 0.2.0 on macOS, avoid quitting
@@ -37,7 +37,7 @@ from the Dock or logging out during a merge.
 ## Clipboard and diagnostics
 
 **Copy** puts the entire result on the system clipboard. **Copy diff** includes the
-changed text and context, plus panel names on the development build. A clipboard manager
+changed text, context, and panel names. A clipboard manager
 may keep a history of both.
 The optional [capture shortcut](clipboard.md#capturing-from-other-apps) reads the clipboard
 when you invoke it.
