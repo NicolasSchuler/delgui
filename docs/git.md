@@ -15,12 +15,12 @@ The help text includes the recipe for your installed build.
 
 > **Using delgui 0.2.0?** Copy the [0.2.0 setup](https://github.com/NicolasSchuler/delgui/blob/v0.2.0/docs/reference.md#as-gits-diff-and-merge-tool)
 > or the one in your local help. That release uses `delgui "$LOCAL" "$REMOTE"`.
-> It rejects the extra `--` in the 0.3.0 recipe below. On macOS, read the
+> It rejects the extra `--` in the 0.3.x recipe below. On macOS, read the
 > [merge warning](#resolve-conflicts-with-git-mergetool) before enabling mergetool.
 
-### delgui 0.3.0
+### delgui 0.3.x
 
-The following commands match `delgui --help` in 0.3.0. Run them once in a
+The following commands match `delgui --help` in 0.3.0 and later. Run them once in a
 POSIX shell such as Bash or Zsh. **`--global` changes the defaults for all your
 repositories.** For just one repository, run the commands inside it without `--global`.
 

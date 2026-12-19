@@ -6,6 +6,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-19
+
+### Added
+
+- Release archives now publish GitHub build provenance attestations alongside
+  their SHA-256 checksums.
+
+### Changed
+
+- Linux x86_64 release builds and release packaging jobs now run on `ubuntu-24.04`
+  instead of `ubuntu-22.04` (glibc 2.39).
+- Shortened the `delgui` package description to fit Homebrew formula guidelines.
+- Hardened CI and Pages workflows with pinned action commits, least-privilege
+  permissions, dependency policy checks (`cargo-deny`), workflow security checks
+  (`actionlint`, `zizmor`), secret scanning (`betterleaks`), and weekly Dependabot
+  updates.
+
 ## [0.3.0] - 2026-12-17
 
 ### Added
@@ -279,7 +296,8 @@ repository at the commit linked below.
 - Rust 1.87 to build (`std::io::pipe`).
 - macOS and Linux. Windows is not supported.
 
-[Unreleased]: https://github.com/NicolasSchuler/delgui/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/NicolasSchuler/delgui/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/NicolasSchuler/delgui/releases/tag/v0.3.1
 [0.3.0]: https://github.com/NicolasSchuler/delgui/releases/tag/v0.3.0
 [0.2.0]: https://github.com/NicolasSchuler/delgui/releases/tag/v0.2.0
 [0.1.0]: https://github.com/NicolasSchuler/delgui/tree/d88516d6c9c3afa01e724f5761afff7296131e49

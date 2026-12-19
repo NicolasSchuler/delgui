@@ -43,7 +43,8 @@ in your downloads directory.
 
 > The binaries are unsigned and the Mac builds are not notarised. The
 > [release page](https://github.com/NicolasSchuler/delgui/releases/latest) lists SHA-256
-> checksums for the archives. If macOS blocks a download, you can [build from source](#build-from-source).
+> checksums for the archives, and 0.3.1 and later publish GitHub build provenance
+> attestations. If macOS blocks a download, you can [build from source](#build-from-source).
 
 ### Mac with Apple silicon
 
@@ -101,10 +102,10 @@ startup file, such as `~/.zshrc` on macOS, if the directory isn’t already on y
 
 ## Which instructions match my version?
 
-The [first comparison](guide.md) works on **0.3.0** and **0.2.0**. Screenshots and the
-[generated reference](reference.md) match **0.3.0**.
+The [first comparison](guide.md) works on **0.3.x** and **0.2.0**. Screenshots and the
+[generated reference](reference.md) match **0.3.1**.
 
-| Task | 0.2.0 | 0.3.0 |
+| Task | 0.2.0 | 0.3.x |
 | --- | --- | --- |
 | [Configure Git](git.md#set-up) | Use the [tagged recipe](https://github.com/NicolasSchuler/delgui/blob/v0.2.0/docs/reference.md#as-gits-diff-and-merge-tool) | Accepts `--` before file paths |
 | [Copy a diff](comparing.md#copying-the-diff) | Copies the displayed layout | Copies a unified patch with panel names |

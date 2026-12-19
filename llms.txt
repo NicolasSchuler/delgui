@@ -2,7 +2,7 @@
 
 > delgui is a desktop app for comparing and combining text on macOS and Linux. It uses Git to find changes and the installed delta binary to highlight them.
 
-Run `delgui --version` and `delgui --help` to check the installed build. This guide describes delgui 0.3.0 (installable via Homebrew `brew install NicolasSchuler/tap/delgui`, the shell installer, or release archives). For 0.2.0, use its tagged reference and Git recipe. That older release has binary archives only, no shell installer or Homebrew formula, no `--` path separator and no **Save disk copy…** command, and its **Copy diff** copies the rendered layout instead of a unified patch.
+Run `delgui --version` and `delgui --help` to check the installed build. This guide describes delgui 0.3.1 (installable via Homebrew `brew install NicolasSchuler/tap/delgui`, the shell installer, or release archives). For 0.2.0, use its tagged reference and Git recipe. That older release has binary archives only, no shell installer or Homebrew formula, no `--` path separator and no **Save disk copy…** command, and its **Copy diff** copies the rendered layout instead of a unified patch.
 
 delgui requires delta 0.18 or newer and Git 2.42 or newer with named pipe support on `PATH`. A Git repository is optional for everyday comparisons. Launch from a terminal, including on macOS.
 

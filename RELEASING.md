@@ -3,7 +3,8 @@
 Releases are cut by pushing a tag. Everything else is done by
 `.github/workflows/release.yml`: it builds the three targets (macOS on Apple
 silicon and on Intel, and x86_64 Linux) and a source tarball, writes a SHA-256
-checksum for each archive plus a combined `sha256.sum`, builds the shell
+checksum for each archive plus a combined `sha256.sum`, generates GitHub build
+provenance attestations for the target archives, builds the shell
 installer `delgui-installer.sh` and Homebrew formula `delgui.rb`, publishes
 the release assets as a GitHub Release whose notes come from `CHANGELOG.md`,
 and pushes `Formula/delgui.rb` to `NicolasSchuler/homebrew-tap`. The workflow

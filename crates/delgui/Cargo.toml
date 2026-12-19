@@ -8,7 +8,7 @@ homepage.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 readme = "../../README.md"
-description = "A GUI for delta: paste two versions, see the real delta diff, merge them a click at a time"
+description = "Desktop GUI for delta diffs and click-by-click interactive merging"
 keywords = ["diff", "delta", "gui", "git", "merge"]
 categories = ["development-tools", "gui", "command-line-utilities"]
 

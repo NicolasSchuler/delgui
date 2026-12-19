@@ -30,6 +30,12 @@ install-path = "CARGO_HOME"
 # Both model guides use the same release-local paths as the README.
 include = ["docs", "llm.txt", "llms.txt"]
 install-updater = false
+github-attestations = true
+
+# Pin GitHub Actions runners away from deprecated ubuntu-22.04.
+[dist.github-custom-runners]
+global = "ubuntu-24.04"
+x86_64-unknown-linux-gnu = "ubuntu-24.04"
 
 # delta is a hard runtime dependency and git is part of the render pipeline,
 # so the formula declares both. `brew install NicolasSchuler/tap/delgui` then

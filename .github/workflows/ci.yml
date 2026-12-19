@@ -13,8 +13,16 @@ on:
     - cron: "0 6 * * 1"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
   # Denies compiler and Clippy warnings on workspace crates (stabilized in
   # Cargo 1.97) without mutating `RUSTFLAGS` fingerprints or overriding
   # `.cargo/config.toml`.
@@ -24,17 +32,22 @@ jobs:
   test:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [macos-latest, ubuntu-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install delta (macOS)
         if: runner.os == 'macOS'
@@ -42,19 +55,9 @@ jobs:
 
       - name: Install delta (Linux)
         if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          # Debian's git-delta lags badly, and the point of the weekly run is to
-          # test the delta people actually have. Note the tag carries no leading
-          # "v": the asset is delta-0.19.2-x86_64-unknown-linux-gnu.tar.gz.
-          version=$(curl -fsSL https://api.github.com/repos/dandavison/delta/releases/latest \
-            | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
-          test -n "$version"
-          echo "testing against delta $version"
-          name="delta-${version}-x86_64-unknown-linux-gnu"
-          curl -fsSL "https://github.com/dandavison/delta/releases/download/${version}/${name}.tar.gz" \
-            | tar xz -C /tmp "${name}/delta"
-          sudo install -m755 "/tmp/${name}/delta" /usr/local/bin/delta
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        with:
+          tool: git-delta
 
       - name: Versions under test
         run: |
@@ -63,7 +66,9 @@ jobs:
           cargo --version
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        with:
+          tool: nextest@0.9.152
 
       - name: Install GUI build dependencies (Linux)
         if: runner.os == 'Linux'
@@ -78,8 +83,9 @@ jobs:
 
       # The rustdoc lints in Cargo.toml (broken or private intra-doc links,
       # bare URLs, a missing crate-level doc) only run under rustdoc, which
-      # clippy does not invoke.
+      # clippy does not invoke. Running on Linux avoids redundant work on macOS.
       - name: Docs
+        if: runner.os == 'Linux'
         run: cargo doc --locked --workspace --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
@@ -109,19 +115,24 @@ jobs:
   msrv:
     name: MSRV (1.95)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       # Installing a default alone does not override rust-toolchain.toml's
       # stable channel. Pin both the build and cache to the promised floor.
       RUSTUP_TOOLCHAIN: "1.95.0"
       RUSTFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: 1.95.0
       - name: Versions under test
         run: |
           rustc --version
           cargo --version
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install GUI build dependencies
         run: |
           sudo apt-get update
@@ -132,14 +143,85 @@ jobs:
 
   links:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - name: Install lychee
-        uses: taiki-e/install-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          tool: lychee
+          persist-credentials: false
+      - name: Install lychee
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        with:
+          tool: lychee@0.24.2
       # Offline keeps it deterministic; fragments catch renamed headings in the generated reference.
       - name: Check Markdown and model guide links
         run: |
           lychee --offline --include-fragments --no-progress --exclude-path '^target/' './**/*.md'
           cat llm.txt llms.txt | lychee --offline --no-progress --default-extension md --base-url "file://$PWD/" -
+
+  cargo-deny:
+    name: Dependency policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        with:
+          tool: cargo-deny@0.22.3
+      - name: Run cargo-deny
+        run: cargo deny check
+
+  workflow-security:
+    name: Workflow & secret checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Run actionlint
+        # `release.yml` is autogenerated by `dist generate` and carries upstream
+        # shellcheck style warnings; lint the hand-maintained workflows strictly.
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/actionlint.tar.gz"
+          curl -fsSL -o "${archive}" \
+            "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  ${archive}" | sha256sum -c -
+          tar -xzf "${archive}" -C "${RUNNER_TEMP}" actionlint
+          "${RUNNER_TEMP}/actionlint" .github/workflows/ci.yml .github/workflows/pages.yml
+      - name: Run zizmor
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          advanced-security: false
+      - name: Secret scan (betterleaks)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/betterleaks.tar.gz"
+          curl -fsSL -o "${archive}" \
+            "https://github.com/betterleaks/betterleaks/releases/download/v2.0.3/betterleaks_2.0.3_linux_x64.tar.gz"
+          echo "08300905d9c526a19712779ba05084a734ed9fdcc633da72a8ec4a708a6ba2ac  ${archive}" | sha256sum -c -
+          tar -xzf "${archive}" -C "${RUNNER_TEMP}" betterleaks
+          config_args=()
+          if [ -f .betterleaks.toml ]; then
+            config_args=(--config .betterleaks.toml)
+          fi
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${BASE_SHA}" ] && [ -n "${HEAD_SHA}" ]; then
+            rev="${BASE_SHA}..${HEAD_SHA}"
+          elif [ "${EVENT_NAME}" = "push" ] && [ -n "${BEFORE_SHA}" ] && [ "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ] && [ "${BEFORE_SHA}" != "${CURRENT_SHA}" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            rev="${BEFORE_SHA}..${CURRENT_SHA}"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            rev="HEAD~1..HEAD"
+          else
+            rev="HEAD"
+          fi
+          "${RUNNER_TEMP}/betterleaks" git . --revision "${rev}" "${config_args[@]}" --no-banner --redact
