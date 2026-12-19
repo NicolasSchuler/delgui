@@ -30,7 +30,7 @@ serde = { version = "1", features = ["derive"] }
 ron = "0.12"
 # Atomically replace the profile from a temporary file in the same directory.
 tempfile = "3"
-global-hotkey = "0.10"
+global-hotkey = "0.11"
 
 # Already used by winit. Route application Quit to the window's close guard.
 [target.'cfg(target_os = "macos")'.dependencies]
