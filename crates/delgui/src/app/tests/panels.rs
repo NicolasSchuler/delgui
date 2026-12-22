@@ -118,7 +118,7 @@ fn an_oversized_file_drop_is_rejected_as_one_batch() {
         ..Default::default()
     };
     ctx.run_ui(input, |_ui| app.accept_drops(&ctx)).textures_delta.clear();
-    assert!(app.destructive.is_none(), "a partial batch was queued");
+    assert!(app.dialog.is_none(), "a partial batch was queued");
     assert!(app.notice.as_deref().is_some_and(|text| text.contains("Nothing was loaded")));
 }
 
@@ -196,7 +196,7 @@ fn opening_a_selected_result_preserves_contents_and_save_identity() {
             });
             output.textures_delta.clear();
             assert!(app.notice.as_deref().is_some_and(|text| text.contains("input panel")));
-            assert!(app.destructive.is_none());
+            assert!(app.dialog.is_none());
 
             // A caller bypassing the dialog still cannot bind a result to
             // an input path or leave unrelated text claiming to be saved.
@@ -406,7 +406,7 @@ fn a_plain_render_knows_where_its_differences_are() {
 
     for hunk_headers in [false, true] {
         let mut app = test_app();
-        app.preferences.opts.hunk_headers = hunk_headers;
+        app.preferences.settings.hunk_headers = hunk_headers;
         app.panels[0].text = before.clone();
         app.panels[1].text = after.clone();
         assert!(!app.merging());
@@ -518,7 +518,7 @@ fn whole_file_view_says_how_many_changes_its_one_block_holds() {
         changed[i] = format!("changed {i}\n");
     }
     let mut app = test_app();
-    app.preferences.opts.inherit_gitconfig = false;
+    app.preferences.settings.inherit_gitconfig = false;
     app.panels[0].text = lines.concat();
     app.panels[1].text = changed.concat();
     app.compared = true;

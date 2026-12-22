@@ -6,7 +6,7 @@ fn identical_atomic_save_keeps_copy_and_take_available() {
     let path = dir.path().join("candidate");
     std::fs::write(&path, "new\n").unwrap();
     let mut app = test_app();
-    app.preferences.opts.inherit_gitconfig = false;
+    app.preferences.settings.inherit_gitconfig = false;
     app.panels[0].replace("old\n".into());
     app.panels[1].bind(path.clone()).unwrap();
     app.panels[1].watch = true;

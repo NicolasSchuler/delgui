@@ -81,7 +81,7 @@ fn settings_drawer_stays_inside_its_supported_narrow_width() {
 #[test]
 fn help_is_a_named_scrollable_modal_with_a_visible_close_action() {
     let mut app = test_app();
-    app.show_help = true;
+    app.dialog = Some(Dialog::Help);
     let ctx = egui::Context::default();
     ctx.set_fonts(crate::fonts::test_definitions());
     crate::theme::install(&ctx, 20.0, 24.0);
@@ -241,7 +241,7 @@ fn quit_alert_keeps_actions_visible_with_a_long_git_target_at_max_font() {
     let result = app.result_panel().unwrap();
     app.panels[result].text = "unwritten result\n".into();
     app.panels[result].dirty = true;
-    app.quit_guard = true;
+    app.dialog = Some(Dialog::Quit { target_changed: false });
 
     let (ctx, screen) = modal_test_context();
     let mut output = ctx.run_ui(screen_input(screen), |_ui| app.quit_guard(&ctx));
@@ -319,7 +319,7 @@ fn quit_alert_honors_its_displayed_save_shortcut() {
     let result = app.result_panel().unwrap();
     app.panels[result].text = "saved by shortcut\n".into();
     app.panels[result].dirty = true;
-    app.quit_guard = true;
+    app.dialog = Some(Dialog::Quit { target_changed: false });
 
     let (ctx, screen) = modal_test_context();
     let mut first = ctx.run_ui(screen_input(screen), |_ui| app.quit_guard(&ctx));
@@ -339,7 +339,7 @@ fn quit_alert_honors_its_displayed_save_shortcut() {
     let mut output = ctx.run_ui(input, |_ui| app.quit_guard(&ctx));
     assert_eq!(std::fs::read_to_string(&merged).unwrap(), "saved by shortcut\n");
     assert!(app.closing);
-    assert!(!app.quit_guard);
+    assert!(!asks_to_quit(&app));
     assert!(resolved.load(Ordering::Relaxed));
     assert!(
         output.viewport_output[&egui::ViewportId::ROOT]
@@ -385,7 +385,7 @@ fn destructive_alert_restores_a_stable_editor_after_cancel() {
         modifiers: egui::Modifiers::NONE,
     });
     let mut second = ctx.run_ui(escape, |ui| render(ui, &mut app));
-    assert!(app.destructive.is_none());
+    assert!(app.dialog.is_none());
     second.textures_delta.clear();
 
     let mut third = ctx.run_ui(screen_input(screen), |ui| render(ui, &mut app));
@@ -477,7 +477,7 @@ fn long_help_rows_and_the_capture_notice_wrap_inside_the_overlay() {
         let mut app = test_app_with_launch(test_delta(), Settings::default(), Launch {
             hotkey: Some(Err(message.clone())), ..Default::default()
         });
-        app.show_help = true;
+        app.dialog = Some(Dialog::Help);
         let ctx = egui::Context::default();
         ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, ui_pt, 12.5);

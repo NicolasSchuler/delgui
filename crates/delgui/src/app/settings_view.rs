@@ -1,0 +1,568 @@
+//! The settings drawer: every control that writes a preference.
+//!
+//! Drawing only. `Preferences` owns the values and what is done with them.
+
+use delgui_core::delta::Whitespace;
+use egui::{Align, Frame, Layout, Margin, RichText, Stroke, TextStyle};
+
+use super::App;
+use crate::fonts::Face;
+use crate::settings::{Context, MONO_PT, ThemeChoice, UI_PT};
+use crate::theme::radius;
+use crate::ui;
+
+/// Every label the settings drawer draws through [`ui::field`], as a set --
+/// "Theme" labels both the app theme and the syntax theme. [`ui::field_column`]
+/// sizes the label column from these and [`ui::field`] asserts that the label it
+/// was handed is one of them, so a new field that is not added here fails
+/// `settings_drawer_stays_inside_its_supported_narrow_width`.
+const SETTINGS_FIELDS: &[&str] = &[
+    "Theme",
+    "Interface",
+    "Interface size",
+    "Diff",
+    "Diff size",
+    "Show",
+    "Highlight",
+    "Whitespace",
+    "Ignore lines matching",
+];
+
+impl App {
+    pub(super) fn settings_drawer(&mut self, ui: &mut egui::Ui) {
+        let t = ui::tokens(ui);
+        let drawer_width = ui.available_width().min(ui.clip_rect().width());
+        // What the scroll area reserves for its own bar, asked for rather than
+        // guessed: the 8 that used to sit here was only safe because the theme
+        // asks for a floating bar, whose allowance is 6.
+        let content_width = (drawer_width - ui.spacing().scroll.allocated_width()).max(1.0);
+        egui::ScrollArea::both()
+            .id_salt("settings-drawer-scroll")
+            .max_width(drawer_width)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // Keep ordinary rows on the drawer width. At the maximum UI
+                // font, indivisible native controls may still be wider; the
+                // horizontal axis is enabled as a last-resort path to them.
+                ui.set_width(content_width);
+                // Measured here rather than at each row: every `ui::field`
+                // below is a direct child of this `Ui`, so `available_width` is
+                // the same at this point as it is at each of them -- which is
+                // what makes one measurement legitimate for all nine.
+                let fields = ui::field_column(ui, SETTINGS_FIELDS);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Settings").text_style(TextStyle::Heading));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui::icon(ui, "×", "Close settings", None)
+                            .on_hover_text("Close settings")
+                            .clicked()
+                        {
+                            self.set_settings_open(false, ui.ctx());
+                        }
+                    });
+                });
+                ui.add_space(12.0);
+
+                // Section names are lower case, like every other `ui::micro`
+                // tag: it uppercases them for display either way.
+                ui::section(ui, &t, "appearance");
+                let mut theme = self.preferences.settings.theme;
+                let options: Vec<(ThemeChoice, &str)> =
+                    ThemeChoice::ALL.iter().map(|c| (*c, c.label())).collect();
+                ui::field(ui, &t, fields, "Theme", |ui| {
+                    ui::choice(ui, &t, "Appearance theme", &mut theme, &options, |_| None);
+                });
+                self.preferences.settings.theme = theme;
+
+                let catalog_ready = self.catalog_started && self.catalog_rx.is_none();
+                ui::field(ui, &t, fields, "Interface", |ui| {
+                    self.font_combo(ui, false, catalog_ready);
+                });
+                ui::field(ui, &t, fields, "Interface size", |ui| {
+                    ui.spacing_mut().slider_width = 112.0;
+                    ui::slider_visuals(ui, &t);
+                    let response = ui.add(
+                        egui::Slider::new(&mut self.preferences.settings.ui_pt, UI_PT).suffix(" pt"),
+                    );
+                    response.ctx.accesskit_node_builder(response.id, |node| {
+                        node.set_label("Interface font size");
+                    });
+                });
+                ui.add_space(6.0);
+                ui::field(ui, &t, fields, "Diff", |ui| {
+                    self.font_combo(ui, true, catalog_ready);
+                });
+                ui::field(ui, &t, fields, "Diff size", |ui| {
+                    ui.spacing_mut().slider_width = 112.0;
+                    ui::slider_visuals(ui, &t);
+                    let response = ui.add(
+                        egui::Slider::new(&mut self.preferences.settings.mono_pt, MONO_PT).suffix(" pt"),
+                    );
+                    response.ctx.accesskit_node_builder(response.id, |node| {
+                        node.set_label("Diff font size");
+                    });
+                });
+                if let Some(p) = self.probe {
+                    if !p.fixed_pitch {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "That font is not monospaced. delta lays its output out in \
+                             columns, so the diff will not line up.",
+                            )
+                            .color(t.warning),
+                        );
+                    } else if !p.cjk_aligns() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            ui::small(
+                                "No double-width CJK in this font, so lines containing CJK will \
+                             drift. delta pads them to two columns.",
+                            )
+                            .color(t.text_muted),
+                        );
+                    }
+                }
+
+                ui.add_space(16.0);
+                let mut dirty = false;
+                ui::section(ui, &t, "syntax");
+                if !self.preferences.themes_available || !self.preferences.config_available {
+                    if !self.preferences.themes_available {
+                        ui.label("Could not list delta syntax themes.");
+                    }
+                    if ui.add_enabled(
+                        !self.preferences.retrying(),
+                        egui::Button::new("Retry theme and Git discovery"),
+                    ).clicked() {
+                        self.preferences.retry_catalogs(&self.delta, ui.ctx());
+                    }
+                }
+                ui::field(ui, &t, fields, "Theme", |ui| {
+                    let automatic = if self.preferences.settings.inherit_gitconfig {
+                        "from your gitconfig"
+                    } else {
+                        "delta default"
+                    };
+                    let current = self.preferences
+                        .settings
+                        .syntax_theme
+                        .clone()
+                        .unwrap_or_else(|| automatic.into());
+                    let combo = egui::ComboBox::from_id_salt("syntax-theme")
+                        .selected_text(current)
+                        .width(ui::control_width(ui))
+                        .show_ui(ui, |ui| {
+                            dirty |= ui
+                                .selectable_value(
+                                    &mut self.preferences.settings.syntax_theme,
+                                    None,
+                                    automatic,
+                                )
+                                .changed();
+                            for (name, dark) in &self.preferences.themes {
+                                let label =
+                                    format!("{name}  ·  {}", if *dark { "dark" } else { "light" });
+                                dirty |= ui
+                                    .selectable_value(
+                                        &mut self.preferences.settings.syntax_theme,
+                                        Some(name.clone()),
+                                        label,
+                                    )
+                                    .changed();
+                            }
+                        });
+                    ui.ctx().accesskit_node_builder(combo.response.id, |node| {
+                        node.set_label("Syntax theme");
+                    });
+                });
+                // A syntax theme built for the other appearance is legible only by
+                // accident: it sets the code colours, while --light/--dark sets the
+                // ground they land on.
+                if let Some(name) = &self.preferences.settings.syntax_theme {
+                    let dark_theme = self.preferences.themes.iter().find(|(n, _)| n == name).map(|(_, d)| *d);
+                    if let Some(dark) = dark_theme
+                        && dark != t.dark
+                    {
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{name} is a {} theme.",
+                                    if dark { "dark" } else { "light" }
+                                ))
+                                .color(t.warning),
+                            );
+                            if ui::ghost(
+                                ui,
+                                if dark {
+                                    "Switch to dark"
+                                } else {
+                                    "Switch to light"
+                                },
+                            )
+                            .clicked()
+                            {
+                                self.preferences.settings.theme = if dark {
+                                    ThemeChoice::Dark
+                                } else {
+                                    ThemeChoice::Light
+                                };
+                            }
+                        });
+                    }
+                }
+
+                ui.add_space(16.0);
+                ui::section(ui, &t, "differences");
+                let merging = self.merging();
+                ui::field(ui, &t, fields, "Show", |ui| {
+                    let options: Vec<(Context, &str)> =
+                        Context::ALL.iter().map(|c| (*c, c.label())).collect();
+                    dirty |= ui::choice(
+                        ui,
+                        &t,
+                        "Show context",
+                        &mut self.preferences.settings.context,
+                        &options,
+                        |c| {
+                            Some(match c {
+                                Context::Tight => {
+                                    "Only the changed lines, so each separate change is its own \
+                                     difference."
+                                }
+                                Context::Normal => {
+                                    "Three unchanged lines around each change, git's own default."
+                                }
+                                Context::Whole => "The entire file, with the changes marked.",
+                            })
+                        },
+                    );
+                });
+                ui::field(ui, &t, fields, "Whitespace", |ui| {
+                    dirty |= ui::choice(
+                        ui,
+                        &t,
+                        "Whitespace",
+                        &mut self.preferences.settings.whitespace,
+                        &[
+                            (Whitespace::Exact, "Exact"),
+                            (Whitespace::Amount, "Ignore amount"),
+                            (Whitespace::All, "Ignore all"),
+                        ],
+                        |w| {
+                            Some(match w {
+                                Whitespace::Exact => {
+                                    "Every change to whitespace is a difference. Git's default."
+                                }
+                                Whitespace::Amount => {
+                                    "Passes -b. Changed indentation and trailing spaces are not \
+                                     differences, but space added where there was none still is."
+                                }
+                                Whitespace::All => {
+                                    "Passes -w. Whitespace is never a difference, indentation \
+                                     included."
+                                }
+                            })
+                        },
+                    );
+                });
+                dirty |= ui
+                    .checkbox(&mut self.preferences.settings.ignore_blank_lines, "Ignore blank lines")
+                    .on_hover_text(
+                        "Passes --ignore-blank-lines. A change that only adds or removes blank \
+                         lines is not a difference.",
+                    )
+                    .changed();
+                dirty |= ui
+                    .checkbox(
+                        &mut self.preferences.settings.ignore_cr_at_eol,
+                        "Ignore Windows line endings",
+                    )
+                    .on_hover_text(
+                        "A file saved with CRLF differs from the same file saved with LF on \
+                         every single line.",
+                    )
+                    .changed();
+                ui::field(ui, &t, fields, "Ignore lines matching", |ui| {
+                    const HINT: &str = "Passes --ignore-matching-lines. A change whose lines \
+                                        all match this regular expression, such as a timestamp \
+                                        or a build number, is not a difference. Applied when \
+                                        you press Return or leave the field.";
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut self.preferences.ignore_draft)
+                            .id(egui::Id::new("ignore-lines"))
+                            .desired_width(ui::control_width(ui))
+                            .hint_text("regular expression"),
+                    );
+                    ui.ctx().accesskit_node_builder(response.id, |node| {
+                        node.set_label("Ignore lines matching regular expression");
+                        node.set_description(HINT);
+                    });
+                    let response = response.on_hover_text(HINT);
+                    // On losing focus, not on every keystroke: a half-typed
+                    // pattern is usually not a valid one, and git refuses the
+                    // whole diff over it.
+                    dirty |= response.lost_focus() && self.preferences.commit_ignore();
+                });
+                if merging {
+                    ui.add_space(6.0);
+                    ui.label(
+                        ui::small(
+                            "While a result is being built these are off: a take copies a \
+                             difference's lines exactly, so nothing may be left out of one.",
+                        )
+                        .color(t.text_muted),
+                    );
+                }
+
+                ui.add_space(16.0);
+                ui::section(ui, &t, "delta");
+                // Here rather than under "differences": this is a delta flag and
+                // it colours part of a changed line, where everything in that
+                // section decides which lines are changed at all. Which is also
+                // why it needs no merge-mode exception -- it cannot make
+                // `merge::verify` false.
+                ui::field(ui, &t, fields, "Highlight", |ui| {
+                    use delgui_core::delta::Granularity;
+                    dirty |= ui::choice(
+                        ui,
+                        &t,
+                        "Highlight",
+                        &mut self.preferences.settings.granularity,
+                        &crate::settings::GRANULARITIES,
+                        |g| {
+                            Some(match g {
+                                Granularity::Character => {
+                                    "Only the characters that differ are picked out, so a \
+                                     one-character change is hard to miss."
+                                }
+                                Granularity::Word => {
+                                    "A changed word is marked whole. delta's own default."
+                                }
+                                Granularity::Line => {
+                                    "Nothing is picked out within a line: removed and added \
+                                     lines are coloured whole."
+                                }
+                            })
+                        },
+                    );
+                });
+                dirty |= ui
+                    .checkbox(&mut self.preferences.settings.hunk_headers, "Hunk headers")
+                    .on_hover_text(
+                        "delta's boxed line number above each hunk. Worth having on a long \
+                     diff, redundant on two pasted buffers.",
+                    )
+                    .changed();
+                if self.merging() {
+                    ui.label(
+                        ui::small(
+                            "While a result is being built, each hunk header is replaced by \
+                             the control that takes it.",
+                        )
+                        .color(t.text_muted),
+                    );
+                }
+                let inherit_changed = ui
+                    .checkbox(&mut self.preferences.settings.inherit_gitconfig, "Use my [delta] gitconfig")
+                    .on_hover_text(
+                        "Off passes --no-gitconfig, which is the only way to get output that \
+                     does not depend on your gitconfig or working directory.",
+                    )
+                    .changed();
+                if inherit_changed {
+                    if self.preferences.settings.inherit_gitconfig {
+                        self.resume_gitconfig();
+                    } else {
+                        self.set_aside_features();
+                    }
+                    dirty = true;
+                }
+
+                if !self.preferences.settings.inherit_gitconfig {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Gitconfig inheritance is off. Config-defined feature presets are disabled.",
+                        )
+                        .color(t.text_muted),
+                    );
+                } else if !self.preferences.config_available {
+                    ui.label("Git configuration is unavailable. Retry under Syntax.");
+                } else if self.preferences.gitconfig.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "No [delta] section in your gitconfig, so delgui is using \
+                         delta's own defaults.",
+                        )
+                        .color(t.text_muted),
+                    );
+                } else {
+                    let names = self.preferences.gitconfig.selectable_features();
+                    if !names.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(ui::micro("features from your gitconfig").color(t.text_muted));
+                        for name in names {
+                            let mut on = self.preferences.features.contains(&name);
+                            let hover = self.preferences
+                                .gitconfig
+                                .features
+                                .get(&name)
+                                .map(|s| {
+                                    s.iter()
+                                        .map(|(k, v)| format!("{k} = {v}"))
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                })
+                                .unwrap_or_else(|| "a preset built into delta".into());
+                            if ui.checkbox(&mut on, &name).on_hover_text(hover).changed() {
+                                if on {
+                                    self.preferences.features.push(name.clone());
+                                    // A preset can force a view mode too.
+                                    self.adopt_inherited_view_modes();
+                                } else {
+                                    self.preferences.features.retain(|selected| selected != &name);
+                                }
+                                dirty = true;
+                            }
+                        }
+                    }
+                    if !self.preferences.gitconfig.sources.is_empty() {
+                        ui.add_space(6.0);
+                        for src in &self.preferences.gitconfig.sources {
+                            ui.label(ui::small(src.display().to_string()).color(t.text_muted));
+                        }
+                    }
+                }
+
+                ui.add_space(16.0);
+                ui::section(ui, &t, "render pipeline");
+                let argv = self.command_line();
+                Frame::new()
+                    .fill(t.surface_sunken)
+                    .stroke(Stroke::new(1.0, t.border_subtle))
+                    .corner_radius(radius::CONTROL)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(ui::chord(argv.clone()).color(t.text_secondary))
+                                .selectable(true)
+                                .wrap(),
+                        );
+                    });
+                ui.add_space(6.0);
+                if ui::ghost(ui, "Copy pipeline shape").clicked() {
+                    ui.ctx().copy_text(argv);
+                }
+                ui.label(
+                    ui::small(
+                        "/dev/fd/N marks private in-memory snapshots; this diagnostic shape is not a directly runnable command.",
+                    )
+                    .color(t.text_muted),
+                );
+
+                ui.add_space(16.0);
+                ui.label(ui::small(self.delta.version_string.clone()).color(t.text_muted));
+                ui.label(
+                    ui::small(
+                        "Comparisons use private snapshots. Only an explicit Save writes a result to disk.",
+                    )
+                    .color(t.text_muted),
+                );
+
+                if dirty {
+                    self.touch();
+                }
+            });
+    }
+
+    /// The shape of the owned Git-to-delta pipeline. Snapshot descriptors are
+    /// deliberately placeholders: exposing a process-local descriptor as a
+    /// supposedly runnable command would be less truthful than naming it.
+    fn command_line(&self) -> String {
+        let options = self.effective_options();
+        let git = options
+            .git_diff_args()
+            .into_iter()
+            .chain(["/dev/fd/N".into(), "/dev/fd/N".into()])
+            .map(|word| shell_quote(&word))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let delta = options
+            .to_args()
+            .into_iter()
+            .map(|word| shell_quote(&word))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("git {git} | delta {delta}")
+    }
+
+    fn font_combo(&mut self, ui: &mut egui::Ui, mono: bool, ready: bool) {
+        /// What `None` actually selects, said the same way in both pickers.
+        ///
+        /// It used to read "Default" in the interface picker, which was the one
+        /// label it could not be: `Settings::default` sets `ui_font` to
+        /// [`fonts::default_ui_face`] -- the system font -- while `None` means
+        /// egui's bundled families with `Hack` pushed to the *front* of the
+        /// proportional chain (`fonts::definitions`). Picking "Default" therefore
+        /// put every label, heading and button in the app into a monospace face,
+        /// which is the opposite of the default and reads as an unfinished app.
+        /// The real default is reachable by name: `fonts::scan` lists the same
+        /// face as "System Font", and it compares equal, so it shows as selected.
+        const BUNDLED: &str = "Hack (bundled)";
+
+        let current = if mono {
+            self.preferences.settings.mono_font.clone()
+        } else {
+            self.preferences.settings.ui_font.clone()
+        };
+        let label = current
+            .as_ref()
+            .map(|f| f.family.clone())
+            .unwrap_or_else(|| BUNDLED.into());
+        let salt = if mono { "font-mono" } else { "font-ui" };
+        let combo = egui::ComboBox::from_id_salt(salt)
+            .selected_text(label)
+            .width(ui::control_width(ui))
+            .show_ui(ui, |ui| {
+                let mut pick: Option<Option<(Face, Option<Face>)>> = None;
+                if ui.selectable_label(current.is_none(), BUNDLED).clicked() {
+                    pick = Some(None);
+                }
+                if !ready {
+                    ui.label(ui::small("Looking for installed fonts…"));
+                }
+                for family in &self.catalog {
+                    let selected = current.as_ref() == Some(&family.regular);
+                    if ui.selectable_label(selected, family.name()).clicked() {
+                        pick = Some(Some((family.regular.clone(), family.strong.clone())));
+                    }
+                }
+                if let Some(choice) = pick {
+                    match (mono, choice) {
+                        (true, c) => self.preferences.settings.mono_font = c.map(|(r, _)| r),
+                        (false, Some((regular, strong))) => {
+                            self.preferences.settings.ui_font = Some(regular);
+                            self.preferences.settings.ui_font_strong = strong;
+                        }
+                        (false, None) => {
+                            self.preferences.settings.ui_font = None;
+                            self.preferences.settings.ui_font_strong = None;
+                        }
+                    }
+                }
+            });
+        ui.ctx().accesskit_node_builder(combo.response.id, |node| {
+            node.set_label(if mono { "Diff font" } else { "Interface font" });
+        });
+    }
+}
+
+/// Quote one POSIX shell word. Single quotes suppress every metacharacter; an
+/// embedded quote is represented by ending the quote, inserting an escaped
+/// quote, and starting it again.
+pub(super) fn shell_quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', "'\\''"))
+}

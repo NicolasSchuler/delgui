@@ -5,7 +5,7 @@ use super::*;
 fn replacing_a_baseline_invalidates_equal_and_late_comparisons() {
     let delta = Delta::discover().unwrap();
     let mut app = test_app();
-    app.preferences.opts.inherit_gitconfig = false;
+    app.preferences.settings.inherit_gitconfig = false;
     for _ in 0..2 {
         app.paste_into_new_panel(Some("alpha\n".into()));
     }
@@ -28,7 +28,7 @@ fn replacing_a_baseline_invalidates_equal_and_late_comparisons() {
 fn replacing_a_candidate_cannot_replay_its_cached_deletion() {
     let delta = Delta::discover().unwrap();
     let mut app = test_app();
-    app.preferences.opts.inherit_gitconfig = false;
+    app.preferences.settings.inherit_gitconfig = false;
     app.paste_into_new_panel(Some("seed\n".into()));
     app.start_result(Some(0));
     app.clear_panel(1);
@@ -47,10 +47,10 @@ fn replacing_a_candidate_cannot_replay_its_cached_deletion() {
 #[test]
 fn marker_prefixed_content_cannot_look_equal() {
     let mut app = test_app();
-    app.preferences.opts.inherit_gitconfig = false;
-    app.preferences.opts.side_by_side = false;
-    app.preferences.opts.line_numbers = false;
-    app.preferences.opts.hunk_headers = false;
+    app.preferences.settings.inherit_gitconfig = false;
+    app.preferences.settings.side_by_side = false;
+    app.preferences.settings.line_numbers = false;
+    app.preferences.settings.hunk_headers = false;
     app.preferences.settings.context = Context::Tight;
     app.paste_into_new_panel(Some("␟foo\n".into()));
     app.paste_into_new_panel(Some("␟bar\n".into()));
@@ -297,11 +297,11 @@ fn selected_features_keep_precedence_through_pause_and_restart() {
         );
         let mut app = load(Settings { features: selected, inherit_gitconfig: true, ..Default::default() });
         assert_eq!(app.effective_options().features, expected);
-        app.preferences.opts.inherit_gitconfig = false;
+        app.preferences.settings.inherit_gitconfig = false;
         app.set_aside_features();
         assert!(app.effective_options().features.is_empty());
         let mut restarted = load(app.persisted());
-        restarted.preferences.opts.inherit_gitconfig = true;
+        restarted.preferences.settings.inherit_gitconfig = true;
         restarted.resume_gitconfig();
         assert_eq!(restarted.effective_options().features, expected);
         assert_eq!(restarted.persisted().features.as_ref(), Some(&expected));
@@ -319,9 +319,9 @@ fn unavailable_catalogs_do_not_rewrite_preferences() {
             test_delta(), settings.clone(), Launch::default(), Err(DeltaError::NotFound), Err(DeltaError::GitNotFound),
         );
         assert!(!app.preferences.config_available);
-        app.preferences.opts.inherit_gitconfig = false;
+        app.preferences.settings.inherit_gitconfig = false;
         app.set_aside_features();
-        app.preferences.opts.inherit_gitconfig = true;
+        app.preferences.settings.inherit_gitconfig = true;
         app.resume_gitconfig();
         assert_eq!(app.persisted().features, settings.features);
         assert_eq!(app.persisted().syntax_theme, settings.syntax_theme);
@@ -402,7 +402,7 @@ fn watch_rerender_replaces_the_gui_snapshot_and_copyable_patch() {
     std::fs::write(&path, "original\n").unwrap();
     let mut app = test_app();
     app.delta = Delta::discover().unwrap();
-    app.preferences.opts.inherit_gitconfig = false;
+    app.preferences.settings.inherit_gitconfig = false;
     app.panels[0].replace("before\n".into());
     app.panels[1].bind(path.clone()).unwrap();
     app.panels[1].watch = true;
@@ -456,8 +456,8 @@ fn retrying_catalogs_uses_current_preferences_and_keeps_unfinished_input() {
     let ctx = egui::Context::default();
     let delta = Delta::discover().unwrap();
     prefs.retry_catalogs(&delta, &ctx);
-    prefs.opts.line_numbers = !prefs.opts.line_numbers;
-    let numbers = prefs.opts.line_numbers;
+    prefs.settings.line_numbers = !prefs.settings.line_numbers;
+    let numbers = prefs.settings.line_numbers;
     prefs.ignore_draft = "[".into();
     let deadline = Instant::now() + Duration::from_secs(5);
     while prefs.poll_retry().is_none() {
@@ -467,7 +467,7 @@ fn retrying_catalogs_uses_current_preferences_and_keeps_unfinished_input() {
     assert!(prefs.themes_available && prefs.config_available);
     assert!(!prefs.themes.is_empty());
     assert_eq!(prefs.ignore_draft, "[");
-    assert_eq!(prefs.opts.line_numbers, numbers);
+    assert_eq!(prefs.settings.line_numbers, numbers);
     assert!(prefs.settings.ignore_matching.is_empty());
 }
 
@@ -531,7 +531,7 @@ fn the_quit_prompt_can_preserve_a_previous_save_after_more_typing() {
     output.textures_delta.clear();
     let tree = output.platform_output.accesskit_update.unwrap();
     assert!(labelled_bounds(&tree, "Save disk copy…").is_some());
-    assert!(app.quit_guard);
+    assert!(asks_to_quit(&app));
     assert_eq!(std::fs::read(target).unwrap(), b"first");
     assert_eq!(app.panels[app.reference].text, "unsaved");
 }
@@ -560,7 +560,7 @@ fn a_link_to_git_is_an_export_but_a_link_to_an_input_is_protected() {
 #[test]
 fn whole_file_includes_a_sentinel_over_a_million_lines_from_the_change() {
     let mut app = test_app();
-    app.preferences.opts.inherit_gitconfig = false;
+    app.preferences.settings.inherit_gitconfig = false;
     app.preferences.settings.context = Context::Whole;
     let prefix = format!("far-away sentinel\n{}", "\n".repeat(1_000_005));
     app.panels[0].replace(format!("{prefix}old\n"));

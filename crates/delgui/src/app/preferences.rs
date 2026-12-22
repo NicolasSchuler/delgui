@@ -4,29 +4,36 @@
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use delgui_core::config::{self, DeltaConfig};
-use delgui_core::delta::{Delta, DeltaError, Options};
+use delgui_core::delta::{Appearance, Delta, DeltaError, Options};
 use crate::settings::{Context, Settings};
 use super::{comparison_mode, features_gone_notice};
 
-/// The options a set of saved preferences asks for, before anything a single
-/// render decides.
+/// The options a set of preferences asks for, before anything a single render
+/// decides.
 ///
-/// `App::new` seeds the toolbar's live state from this, and `docs::reference`
-/// prints the pipeline it leads to. The reference used to start from
-/// `Options::default()` instead -- core's default, with side-by-side off and
-/// hunk headers on -- and so documented a pipeline the app never ran.
-pub(crate) fn preferred_options(settings: &Settings) -> Options {
+/// Named in full rather than with `..`: a new setting does not compile until
+/// it is either handed to delta here or listed as something else.
+fn preferred_options(settings: &Settings) -> Options {
+    let Settings {
+        side_by_side, line_numbers, wrap, hunk_headers, whitespace, granularity,
+        ignore_blank_lines, ignore_cr_at_eol, syntax_theme, inherit_gitconfig,
+        // Decided per render, in `render_options` and `App::effective_options`.
+        context: _, ignore_matching: _, features: _,
+        // Nothing delta or git is told.
+        theme: _, ui_font: _, ui_font_strong: _, mono_font: _, ui_pt: _, mono_pt: _,
+        settings_open: _, result_placement: _,
+    } = settings;
     Options {
-        side_by_side: settings.side_by_side,
-        line_numbers: settings.line_numbers,
-        wrap: settings.wrap,
-        hunk_headers: settings.hunk_headers,
-        whitespace: settings.whitespace,
-        granularity: settings.granularity,
-        ignore_blank_lines: settings.ignore_blank_lines,
-        ignore_cr_at_eol: settings.ignore_cr_at_eol,
-        syntax_theme: settings.syntax_theme.clone(),
-        inherit_gitconfig: settings.inherit_gitconfig,
+        side_by_side: *side_by_side,
+        line_numbers: *line_numbers,
+        wrap: *wrap,
+        hunk_headers: *hunk_headers,
+        whitespace: *whitespace,
+        granularity: *granularity,
+        ignore_blank_lines: *ignore_blank_lines,
+        ignore_cr_at_eol: *ignore_cr_at_eol,
+        syntax_theme: syntax_theme.clone(),
+        inherit_gitconfig: *inherit_gitconfig,
         ..Options::default()
     }
 }
@@ -40,15 +47,15 @@ pub(super) fn render_context(chosen: Context, merging: bool) -> Context {
     if merging { Context::Tight } else { chosen }
 }
 
-/// What one render passes: `opts` as the toolbar has it, plus the settings that
-/// live outside it and everything building a result forces.
-///
-/// Forced here rather than on `opts`, which `App::save` persists verbatim:
-/// building a result once would otherwise rewrite the user's own toolbar
-/// defaults for good. What only a running window knows -- the column count,
+/// What one render passes: the preferences, plus everything building a result
+/// forces. Forced here rather than on `settings`, which are saved verbatim:
+/// building a result once would otherwise rewrite the user's own defaults for
+/// good. What only a running window knows -- the column count, the appearance,
 /// the language hint, the ticked presets -- is the caller's to fill in.
-pub(crate) fn render_options(opts: &Options, settings: &Settings, merging: bool) -> Options {
-    let mut options = comparison_mode(merging).options(opts);
+///
+/// `docs::reference` prints the pipeline this leads to.
+pub(crate) fn render_options(settings: &Settings, merging: bool) -> Options {
+    let mut options = comparison_mode(merging).options(&preferred_options(settings));
     if !merging {
         options.context = settings.context.lines();
         let pattern = settings.ignore_matching.trim();
@@ -96,8 +103,10 @@ struct Catalogs {
 }
 
 pub(super) struct Preferences {
-    pub(super) opts: Options,
+    /// The choices as they are now, which is also what gets saved.
     pub(super) settings: Settings,
+    /// Light or dark, as the window is drawn. Follows `settings.theme`.
+    pub(super) appearance: Option<Appearance>,
     pub(super) themes: Vec<(String, bool)>,
     pub(super) gitconfig: DeltaConfig,
     // Later delta features take precedence. Sorting the selection for display
@@ -151,7 +160,7 @@ impl Preferences {
             }
         }
         Self {
-            opts: preferred_options(&settings),
+            appearance: None,
             ignore_draft: settings.ignore_matching.clone(),
             themes,
             settings,
@@ -200,7 +209,7 @@ impl Preferences {
             self.persisted(self.settings.settings_open), catalogs.themes, catalogs.config, &mut notices,
         );
         updated.ignore_draft = std::mem::take(&mut self.ignore_draft);
-        updated.opts.appearance = self.opts.appearance;
+        updated.appearance = self.appearance;
         *self = updated;
         Some(if notices.is_empty() {
             "Updated delta themes and Git configuration.".into()
@@ -237,17 +246,7 @@ impl Preferences {
 
     pub(super) fn persisted(&self, settings_open: bool) -> Settings {
         Settings {
-            side_by_side: self.opts.side_by_side,
-            line_numbers: self.opts.line_numbers,
-            wrap: self.opts.wrap,
-            hunk_headers: self.opts.hunk_headers,
-            whitespace: self.opts.whitespace,
-            granularity: self.opts.granularity,
-            ignore_blank_lines: self.opts.ignore_blank_lines,
-            ignore_cr_at_eol: self.opts.ignore_cr_at_eol,
-            syntax_theme: self.opts.syntax_theme.clone(),
-            inherit_gitconfig: self.opts.inherit_gitconfig,
-            features: if self.opts.inherit_gitconfig && self.config_available {
+            features: if self.settings.inherit_gitconfig && self.config_available {
                 Some(self.features.clone())
             } else {
                 self.settings.features.clone()

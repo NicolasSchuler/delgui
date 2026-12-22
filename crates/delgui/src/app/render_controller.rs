@@ -132,6 +132,8 @@ pub(super) struct RenderController {
     pub(super) cache: HashMap<usize, Cached>,
     running: Option<Running>,
     pub(super) failed: Option<RenderKey>,
+    /// Why, until the next render starts or the reader has dismissed it.
+    pub(super) failure: Option<String>,
     pub(super) requested: bool,
     tx: Sender<(Cancel, Job)>,
     rx: Receiver<(Cancel, Job)>,
@@ -140,7 +142,7 @@ pub(super) struct RenderController {
 impl RenderController {
     pub(super) fn new() -> Self {
         let (tx, rx) = channel();
-        Self { cache: HashMap::new(), running: None, failed: None, requested: false, tx, rx }
+        Self { cache: HashMap::new(), running: None, failed: None, failure: None, requested: false, tx, rx }
     }
 
     pub(super) fn in_flight(&self) -> Option<&RenderKey> {
@@ -207,6 +209,7 @@ impl RenderController {
             title(shown), title(reference), panels[reference].text.len() + panels[shown].text.len(), opts.width,
         );
         self.running = Some(running);
+        self.failure = None;
         self.requested = false;
         std::thread::spawn(move || {
             let started = Instant::now();

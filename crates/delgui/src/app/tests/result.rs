@@ -267,8 +267,7 @@ fn destructive_requests_leave_unsaved_text_in_place_until_confirmed() {
     app.request_destructive(DestructiveAction::Clear(2));
 
     assert_eq!(app.panels[2].text, "pasted work\n");
-    assert!(matches!(app.destructive, Some(DestructiveAction::Clear(2))));
-    let action = app.destructive.take().unwrap();
+    let Some(Dialog::Discard { action: action @ DestructiveAction::Clear(2), .. }) = app.dialog.take() else { panic!("not asked") };
     app.apply_destructive(action);
     assert!(app.panels[2].text.is_empty());
 }
@@ -394,7 +393,7 @@ fn an_externally_replaced_result_is_not_reported_saved_and_guards_close() {
         .events
         .push(egui::ViewportEvent::Close);
     let mut output = ctx.run_ui(input, |ctx| app.quit_guard(ctx));
-    assert!(app.quit_guard);
+    assert!(asks_to_quit(&app));
     assert!(
         output.viewport_output[&egui::ViewportId::ROOT]
             .commands
@@ -436,7 +435,7 @@ fn a_deleted_result_destination_is_unsaved_and_guards_close() {
         .events
         .push(egui::ViewportEvent::Close);
     let mut output = ctx.run_ui(input, |ctx| app.quit_guard(ctx));
-    assert!(app.quit_guard);
+    assert!(asks_to_quit(&app));
     assert!(
         output.viewport_output[&egui::ViewportId::ROOT]
             .commands
@@ -565,7 +564,7 @@ fn a_take_over_a_real_render_lands_on_the_candidates_lines() {
     let delta = Delta::discover().expect("this test requires `delta` on PATH");
     let ctx = egui::Context::default();
     let mut app = test_app_with_launch(delta, Settings::default(), Launch::default());
-    app.preferences.opts.inherit_gitconfig = false;
+    app.preferences.settings.inherit_gitconfig = false;
     app.panels[0].text = "fn one() {}\nfn two() {}\nfn three() {}\n".into();
     app.panels[1].text = "fn one() {}\nfn TWO() {}\nfn three() {}\n".into();
     app.start_result(Some(0));

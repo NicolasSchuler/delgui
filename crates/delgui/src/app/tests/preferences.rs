@@ -13,19 +13,19 @@ fn resuming_the_gitconfig_brings_the_toolbar_notice_and_presets_with_it() {
         app.preferences.gitconfig.features.insert(preset.into(), Default::default());
     }
     app.preferences.gitconfig.active = vec!["plain".into()];
-    app.preferences.opts.inherit_gitconfig = true;
-    app.preferences.opts.side_by_side = true;
+    app.preferences.settings.inherit_gitconfig = true;
+    app.preferences.settings.side_by_side = true;
     // The user's own choice of presets, not the gitconfig's.
     app.preferences.features = ["blue-additions".to_string()].into_iter().collect();
 
     app.handle_keys(&ctx, vec![Action::ToggleSideBySide]);
-    assert!(!app.preferences.opts.inherit_gitconfig && !app.preferences.opts.side_by_side);
+    assert!(!app.preferences.settings.inherit_gitconfig && !app.preferences.settings.side_by_side);
     assert!(app.preferences.features.is_empty(), "no preset applies without the gitconfig");
     assert_eq!(app.notice.as_deref(), Some(VIEW_OVERRIDES_GITCONFIG));
 
-    app.preferences.opts.inherit_gitconfig = true;
+    app.preferences.settings.inherit_gitconfig = true;
     app.resume_gitconfig();
-    assert!(app.preferences.opts.side_by_side, "the toolbar must show the two columns delta will draw");
+    assert!(app.preferences.settings.side_by_side, "the toolbar must show the two columns delta will draw");
     assert!(app.effective_options().to_args().contains(&"--side-by-side".into()));
     assert_eq!(app.notice, None, "the override notice is no longer true");
     assert_eq!(app.preferences.features.iter().collect::<Vec<_>>(), ["blue-additions"]);
@@ -48,45 +48,45 @@ fn view_toggles_preserve_unrelated_gitconfig_settings() {
         app.preferences.gitconfig.settings.insert("syntax-theme".into(), "GitHub".into());
         app.preferences.features.push("decorations".into());
         app.handle_keys(&ctx, vec![action]);
-        assert!(app.preferences.opts.inherit_gitconfig, "{action:?} dropped unrelated settings");
+        assert!(app.preferences.settings.inherit_gitconfig, "{action:?} dropped unrelated settings");
         assert!(app.preferences.features.iter().any(|name| name == "decorations"));
     }
     let mut app = test_app();
     app.preferences.gitconfig = DeltaConfig::default();
     app.preferences.gitconfig.settings.insert("side-by-side".into(), "true".into());
-    app.preferences.opts.side_by_side = true;
+    app.preferences.settings.side_by_side = true;
     app.handle_keys(&ctx, vec![Action::ToggleSideBySide]);
-    assert!(!app.preferences.opts.inherit_gitconfig, "delta cannot negate inherited side-by-side");
+    assert!(!app.preferences.settings.inherit_gitconfig, "delta cannot negate inherited side-by-side");
 
     let mut app = test_app();
     app.preferences.gitconfig = DeltaConfig::default();
     app.preferences.gitconfig.settings.insert("line-numbers".into(), "true".into());
-    app.preferences.opts.line_numbers = true;
-    app.preferences.opts.side_by_side = true;
+    app.preferences.settings.line_numbers = true;
+    app.preferences.settings.side_by_side = true;
     app.handle_keys(&ctx, vec![Action::ToggleLineNumbers]);
-    assert!(app.preferences.opts.inherit_gitconfig, "empty side-by-side number formats suffice");
-    app.preferences.opts.side_by_side = false;
-    app.preferences.opts.line_numbers = true;
+    assert!(app.preferences.settings.inherit_gitconfig, "empty side-by-side number formats suffice");
+    app.preferences.settings.side_by_side = false;
+    app.preferences.settings.line_numbers = true;
     app.handle_keys(&ctx, vec![Action::ToggleLineNumbers]);
-    assert!(!app.preferences.opts.inherit_gitconfig, "unified numbers have no negative flag");
+    assert!(!app.preferences.settings.inherit_gitconfig, "unified numbers have no negative flag");
 
     let mut app = test_app();
     app.preferences.gitconfig = DeltaConfig::default();
     app.preferences.gitconfig.settings.insert("line-numbers".into(), "true".into());
-    app.preferences.opts.side_by_side = true;
-    app.preferences.opts.line_numbers = false;
+    app.preferences.settings.side_by_side = true;
+    app.preferences.settings.line_numbers = false;
     app.handle_keys(&ctx, vec![Action::ToggleSideBySide]);
-    assert!(!app.preferences.opts.inherit_gitconfig, "unified mode must preserve Numbers off");
+    assert!(!app.preferences.settings.inherit_gitconfig, "unified mode must preserve Numbers off");
 
     for limit in ["0", "5"] {
         let mut app = test_app();
         app.preferences.gitconfig = DeltaConfig::default();
         app.preferences.gitconfig.settings.insert("wrap-max-lines".into(), limit.into());
-        app.preferences.opts.wrap = false;
+        app.preferences.settings.wrap = false;
         let off = app.effective_options();
         assert!(off.to_args().contains(&"--wrap-max-lines=0".into()));
         app.handle_keys(&ctx, vec![Action::ToggleWrap]);
-        assert!(app.preferences.opts.inherit_gitconfig);
+        assert!(app.preferences.settings.inherit_gitconfig);
         let on = app.effective_options();
         assert!(on.to_args().contains(&format!("--wrap-max-lines={}", delgui_core::delta::WRAP_MAX_LINES)));
         assert_ne!(on.fingerprint(), off.fingerprint());
@@ -103,7 +103,7 @@ fn disabled_gitconfig_never_reactivates_saved_features() {
         ..Settings::default()
     });
     assert!(app.preferences.features.is_empty());
-    assert!(!app.preferences.opts.inherit_gitconfig);
+    assert!(!app.preferences.settings.inherit_gitconfig);
     assert!(
         !app.effective_options()
             .to_args()

@@ -21,6 +21,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 
 use super::*;
+use crate::settings::ThemeChoice;
 
 /// Retina density, so the text survives GitHub scaling the image down to the
 /// ~880 CSS px of a README column.

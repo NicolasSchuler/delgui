@@ -99,7 +99,7 @@ fn untouched_mergetool_save_requires_an_explicit_choice() {
         let result = app.result_panel().unwrap();
         assert!(app.result_identity_view(result).state.contains("Nothing taken yet"));
         assert!(app.save_result_to(result, dir.join("export.txt"), SaveAction::SaveAs));
-        assert!(app.seed_save.is_none());
+        assert!(!asks_about_unchanged(&app));
         assert!(!resolved.load(Ordering::Relaxed));
         assert!(!app.save_result(SaveAction::Save));
         assert!(!resolved.load(Ordering::Relaxed));
@@ -116,7 +116,7 @@ fn untouched_mergetool_save_requires_an_explicit_choice() {
         cancel.events.push(egui::Event::Key { key: Key::Escape, physical_key: None,
             pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
         ctx.run_ui(cancel, |_ui| app.seed_save_modal(&ctx)).textures_delta.clear();
-        assert!(app.seed_save.is_none());
+        assert!(!asks_about_unchanged(&app));
         assert_eq!(std::fs::read_to_string(&merged).unwrap(), "conflict markers\n");
         assert!(!resolved.load(Ordering::Relaxed));
 
@@ -125,8 +125,7 @@ fn untouched_mergetool_save_requires_an_explicit_choice() {
         let update = output.platform_output.accesskit_update.take().unwrap();
         output.textures_delta.clear();
         let save_id = update.nodes.iter().find(|(_, node)| node.label() == Some("Save unchanged result")).unwrap().0;
-        app.quit_guard = true;
-        app.quit_after_seed_save = true;
+        if let Some(Dialog::SaveUnchanged { then, .. }) = &mut app.dialog { *then = Then::Quit; }
         let mut confirm = screen_input(screen);
         confirm.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
             action: egui::accesskit::Action::Click, target_tree: egui::accesskit::TreeId::ROOT,
@@ -136,10 +135,10 @@ fn untouched_mergetool_save_requires_an_explicit_choice() {
         assert!(saved.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::Close));
         saved.textures_delta.clear();
         assert!(app.closing);
-        assert!(!app.quit_guard);
+        assert!(!asks_to_quit(&app));
         assert_eq!(std::fs::read_to_string(&merged).unwrap(), seed);
         assert!(resolved.load(Ordering::Relaxed));
-        assert!(app.seed_save.is_none());
+        assert!(!asks_about_unchanged(&app));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
@@ -148,7 +147,7 @@ fn untouched_mergetool_save_requires_an_explicit_choice() {
 fn a_native_close_during_seed_confirmation_keeps_unsaved_panels_open() {
     let mut app = test_app();
     app.panels[0].text = "unsaved source text\n".into();
-    app.seed_save = Some((temp_path("seed-confirmation-close"), SaveAction::Save));
+    app.dialog = Some(Dialog::SaveUnchanged { path: temp_path("seed-confirmation-close"), action: SaveAction::Save, then: Then::Stay });
     let (ctx, screen) = modal_test_context();
     let mut input = screen_input(screen);
     input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap()
@@ -346,7 +345,7 @@ fn an_unwritten_empty_mergetool_result_cancels_close() {
         .push(egui::ViewportEvent::Close);
     let mut output = ctx.run_ui(input, |ctx| app.quit_guard(ctx));
 
-    assert!(app.quit_guard);
+    assert!(asks_to_quit(&app));
     assert!(
         output.viewport_output[&egui::ViewportId::ROOT]
             .commands
@@ -399,7 +398,7 @@ fn an_unresolved_mergetool_without_a_result_offers_no_impossible_save() {
         .take()
         .expect("AccessKit tree update");
 
-    assert!(app.quit_guard);
+    assert!(asks_to_quit(&app));
     assert!(
         !update.nodes.iter().any(|(_, node)| {
             node.label()
@@ -428,7 +427,7 @@ fn an_unresolved_mergetool_without_a_result_offers_no_impossible_save() {
         modifiers: egui::Modifiers::COMMAND,
     });
     let mut save_output = ctx.run_ui(save_input, |ctx| app.quit_guard(ctx));
-    assert!(app.quit_guard);
+    assert!(asks_to_quit(&app));
     assert!(!app.closing);
     assert_eq!(app.notice, notice, "the hidden Save action was not dispatched");
     assert!(
@@ -512,7 +511,7 @@ fn an_external_git_target_replacement_withdraws_resolution_and_guards_close() {
         .events
         .push(egui::ViewportEvent::Close);
     let mut output = ctx.run_ui(input, |ctx| app.quit_guard(ctx));
-    assert!(app.quit_guard);
+    assert!(asks_to_quit(&app));
     assert!(
         output.viewport_output[&egui::ViewportId::ROOT]
             .commands
@@ -544,7 +543,7 @@ fn the_quit_prompt_offers_no_save_after_gits_target_changed_on_disk() {
     let (ctx, screen) = modal_test_context();
     let mut output = ctx.run_ui(close_request(screen), |_| app.quit_guard(&ctx));
     output.textures_delta.clear();
-    assert!(app.quit_guard && app.quit_target_changed);
+    assert!(matches!(app.dialog, Some(Dialog::Quit { target_changed: true })));
     assert!(!resolved.load(Ordering::Relaxed));
     let update = output.platform_output.accesskit_update.expect("AccessKit tree update");
     let texts = node_texts(&update);
@@ -570,7 +569,7 @@ fn the_quit_prompt_offers_no_save_after_gits_target_changed_on_disk() {
     });
     let mut output = ctx.run_ui(input, |_| app.quit_guard(&ctx));
     output.textures_delta.clear();
-    assert!(app.quit_guard && !app.closing);
+    assert!(asks_to_quit(&app) && !app.closing);
     assert!(app.error.is_none(), "nothing was attempted, so nothing is reported behind the prompt");
     assert_eq!(std::fs::read_to_string(&merged).unwrap(), "resolved text\n# edited elsewhere\n");
     std::fs::remove_dir_all(dir).ok();
@@ -593,7 +592,7 @@ fn an_unusable_merge_window_closes_without_asking() {
     let (ctx, screen) = modal_test_context();
     let mut output = ctx.run_ui(close_request(screen), |_| app.quit_guard(&ctx));
     output.textures_delta.clear();
-    assert!(!app.quit_guard, "nothing can be saved here, so there is nothing to ask");
+    assert!(!asks_to_quit(&app), "nothing can be saved here, so there is nothing to ask");
     assert!(!output.viewport_output[&egui::ViewportId::ROOT].commands
         .contains(&egui::ViewportCommand::CancelClose));
     assert!(!resolved.load(Ordering::Relaxed), "the exit status must still say unresolved");
@@ -603,7 +602,7 @@ fn an_unusable_merge_window_closes_without_asking() {
     app.panels[1].edited = true;
     let mut output = ctx.run_ui(close_request(screen), |_| app.quit_guard(&ctx));
     output.textures_delta.clear();
-    assert!(app.quit_guard);
+    assert!(asks_to_quit(&app));
     let texts = node_texts(&output.platform_output.accesskit_update.unwrap());
     assert!(texts.iter().any(|text| text == "Unsaved panel contents"), "{texts:?}");
     assert!(!texts.iter().any(|text| text.contains("Git merge is not saved")), "{texts:?}");

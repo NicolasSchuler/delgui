@@ -10,9 +10,9 @@ fn navigation_clamps_a_cursor_left_over_from_a_longer_render() {
 fn clipboard_diff_labels_the_pair_and_preserves_the_filtered_signed_hunks() {
     let mut app = test_app();
     let delta = Delta::discover().expect("the test suite needs delta");
-    app.preferences.opts.inherit_gitconfig = false;
+    app.preferences.settings.inherit_gitconfig = false;
     app.preferences.settings.context = Context::Tight;
-    app.preferences.opts.whitespace = Whitespace::All;
+    app.preferences.settings.whitespace = Whitespace::All;
     app.reference = 1;
     app.shown = 0;
     app.panels[1].text = "x = 1\nunchanged\nMeet Tuesday".into();
@@ -35,8 +35,8 @@ fn clipboard_diff_labels_the_pair_and_preserves_the_filtered_signed_hunks() {
 #[test]
 fn find_can_expand_a_miss_to_whole_file_without_retyping() {
     let mut app = test_app();
-    app.preferences.opts.inherit_gitconfig = false;
-    app.preferences.opts.side_by_side = true;
+    app.preferences.settings.inherit_gitconfig = false;
+    app.preferences.settings.side_by_side = true;
     app.preferences.settings.context = Context::Tight;
     app.panels[0].text = "retry_delay=20\nretry_limit=3\n".into();
     app.panels[1].text = "retry_delay=20\nretry_limit=5\n".into();

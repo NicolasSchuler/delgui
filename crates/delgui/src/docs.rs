@@ -278,7 +278,7 @@ fn both(action: Action) -> String {
 fn documented_options(settings: &Settings) -> Options {
     Options {
         appearance: Some(Appearance::Dark),
-        ..app::render_options(&app::preferred_options(settings), settings, false)
+        ..app::render_options(settings, false)
     }
 }
 

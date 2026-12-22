@@ -8,9 +8,9 @@ use super::*;
 #[test]
 fn building_a_result_ignores_nothing_and_keeps_the_settings() {
     let mut app = test_app();
-    app.preferences.opts.whitespace = Whitespace::All;
-    app.preferences.opts.ignore_blank_lines = true;
-    app.preferences.opts.ignore_cr_at_eol = true;
+    app.preferences.settings.whitespace = Whitespace::All;
+    app.preferences.settings.ignore_blank_lines = true;
+    app.preferences.settings.ignore_cr_at_eol = true;
     app.preferences.settings.ignore_matching = "  ^build   ".into();
     app.preferences.settings.context = Context::Whole;
 
@@ -37,8 +37,8 @@ fn building_a_result_ignores_nothing_and_keeps_the_settings() {
     // Forced in `effective_options`, never on `opts`: `save` persists `opts`
     // verbatim, so building a result once would otherwise rewrite the
     // user's own settings for good.
-    assert_eq!(app.preferences.opts.whitespace, Whitespace::All);
-    assert!(app.preferences.opts.ignore_blank_lines);
+    assert_eq!(app.preferences.settings.whitespace, Whitespace::All);
+    assert!(app.preferences.settings.ignore_blank_lines);
     assert_eq!(app.preferences.settings.context, Context::Whole);
 }
 
@@ -92,7 +92,7 @@ fn empty_previews_explain_equality_filters_and_staleness() {
     ] {
         app.panels[0].replace(left.into());
         app.panels[1].replace(right.into());
-        app.preferences.opts.whitespace = whitespace;
+        app.preferences.settings.whitespace = whitespace;
         let mut cached = rendered_for(app.current_key());
         cached.lines = Vec::new().into();
         app.renders.cache.insert(app.shown, cached);
@@ -276,7 +276,7 @@ fn a_failure_of_the_current_panels_is_still_attributed() {
     app.poll();
 
     assert_eq!(app.renders.failed.as_ref(), Some(&current));
-    assert!(app.error.is_some());
+    assert!(app.renders.failure.is_some());
     app.schedule(&ctx);
     assert!(app.renders.in_flight().is_none(), "a failed render was started again unasked");
 }
@@ -398,8 +398,8 @@ fn auto_render_waits_for_both_debounces_and_respects_the_size_limit() {
 fn a_warning_from_a_successful_render_is_shown_once() {
     let delta = Delta::discover().expect("these tests require `delta` on PATH");
     let mut app = test_app();
-    app.preferences.opts.inherit_gitconfig = false;
-    app.preferences.opts.syntax_theme = Some("no-such-theme".into());
+    app.preferences.settings.inherit_gitconfig = false;
+    app.preferences.settings.syntax_theme = Some("no-such-theme".into());
     app.panels[0].text = "let greeting = \"hi\";\n".into();
     app.panels[1].text = "let greeting = \"hello\";\n".into();
     app.compared = true;
@@ -609,7 +609,7 @@ fn large_diff_frame_cost() {
     let merging = std::env::var_os("DELGUI_MEASURE_MERGE").is_some();
     let delta = Delta::discover().expect("this measurement requires `delta` on PATH");
     let mut app = test_app_with_launch(delta, Settings::default(), Launch::default());
-    app.preferences.opts.inherit_gitconfig = false;
+    app.preferences.settings.inherit_gitconfig = false;
     let (left, right) = repeated_example_pair(kilobytes * 1000);
     app.panels[0].text = left;
     app.panels[1].text = right;

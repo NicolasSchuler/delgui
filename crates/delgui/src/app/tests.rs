@@ -13,7 +13,11 @@ mod preferences;
 mod result;
 mod transitions;
 
+use super::dialogs::Then;
+use super::settings_view::shell_quote;
 use super::*;
+use crate::settings::ThemeChoice;
+use delgui_core::delta::Whitespace;
 use std::collections::HashMap;
 
 fn test_delta() -> Delta {
@@ -43,7 +47,7 @@ fn test_app() -> App {
 #[test]
 fn a_fresh_window_renders_with_the_documented_options() {
     let settings = Settings::default();
-    let documented = render_options(&preferred_options(&settings), &settings, false);
+    let documented = render_options(&settings, false);
     assert_eq!(test_app().effective_options().fingerprint(), documented.fingerprint());
 }
 
@@ -80,6 +84,14 @@ fn drawn_frame(app: &mut App, ctx: &egui::Context, input: egui::RawInput) -> egu
     });
     output.textures_delta.clear();
     output
+}
+
+fn asks_to_quit(app: &App) -> bool {
+    matches!(app.dialog, Some(Dialog::Quit { .. }))
+}
+
+fn asks_about_unchanged(app: &App) -> bool {
+    matches!(app.dialog, Some(Dialog::SaveUnchanged { .. }))
 }
 
 fn modal_test_context() -> (egui::Context, egui::Rect) {
