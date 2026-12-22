@@ -5,7 +5,16 @@ use std::collections::VecDeque;
 
 use delgui_core::merge::{self, Hunk};
 
-use super::{DocumentId, MAX_PANEL_BYTES, Panel, UNDO_BYTES, UNDO_DEPTH, panel_limit_notice};
+use super::{DocumentId, MAX_PANEL_BYTES, Panel, UNDO_BYTES, UNDO_DEPTH};
+
+/// Why a difference was not written into the result.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum NotTaken {
+    /// It no longer describes what the panels hold.
+    Outdated,
+    /// The result would be larger than a panel may be.
+    TooLarge,
+}
 
 struct Take {
     document: DocumentId,
@@ -84,14 +93,10 @@ impl ResultState {
         self.cleared_by_edit = false;
     }
 
-    pub(super) fn take(&mut self, panel: &Panel, candidate: &Panel, hunk: &Hunk) -> Result<String, String> {
-        let Some(text) = merge::take(&panel.text, &candidate.text, hunk) else {
-            return Err(
-                "That difference no longer describes what these panels hold. Comparing again brings the list up to date.".into()
-            );
-        };
+    pub(super) fn take(&mut self, panel: &Panel, candidate: &Panel, hunk: &Hunk) -> Result<String, NotTaken> {
+        let text = merge::take(&panel.text, &candidate.text, hunk).ok_or(NotTaken::Outdated)?;
         if text.len() > MAX_PANEL_BYTES {
-            return Err(panel_limit_notice());
+            return Err(NotTaken::TooLarge);
         }
         let entry = Take { document: panel.id(), before: panel.text.clone(), after: text.clone() };
         self.undo_bytes += entry.bytes();

@@ -57,7 +57,8 @@ to redo. In a text field these shortcuts affect your typing.
 The header tracks whether you’ve saved and whether the file still matches. If it says
 **saved file missing or changed**, check the file before using **Save as…** to pick or
 confirm a destination. A normal save stops if another program changed the file.
-delgui also protects files open in other panels.
+delgui also protects files open in other panels. If a save fails, the message above the diff
+says why and offers **Save as…**. It stays until a save works or you dismiss it.
 
 **Resolving a Git conflict?** Git supplies the save destination. A separate export leaves
 the conflict unresolved. Follow [the Git merge instructions](git.md#resolve-conflicts-with-git-mergetool)

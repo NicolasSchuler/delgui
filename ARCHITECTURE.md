@@ -33,7 +33,8 @@ crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
     app/merge_session    Git MERGED destination, expected bytes, exit resolution [-> files]
     app/files            bounded reads, inode/entry checks, atomic writes
     app/follow           watcher subscriptions and per-path reload deadlines [-> delgui-core::watch]
-    app/render_controller single-flight worker, Cancel, RenderKey cache [-> delgui-core::comparison]
+    app/render_controller single-flight worker, Cancel, RenderKey cache and last failure [-> delgui-core::comparison]
+    app/messages         what went wrong or is left to do, and the button for it [-> desktop, render, ui::Tone]
     app/navigation       per-pair hunk, Find, and scroll positions
     app/preferences      committed settings, drafts, discovery, effective Options [-> settings, core]
     app/reader_tree      frames that go without an accessibility tree

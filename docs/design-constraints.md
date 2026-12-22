@@ -88,9 +88,20 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   over `AUTO_RENDER_BYTES` waits to be asked. The delta timeout is `ProcessLimits::for_input`, a
   base plus `TIMEOUT_PER_MEGABYTE`, because dense diffs are not "a second per megabyte";
   `research.md` §20 has the measurements.
-- **A failed render must be attributable.** `Job::Failed` carries the `RenderKey` and `RenderController::failed`
-  remembers it. Without that, a failure caches nothing, so the key never matches, so the next frame
-  re-spawns — measured at ~7,500 subprocesses a second, forever.
+- **A failed render must be attributable.** `RenderController` keeps the last failure under the
+  `RenderKey` it is about. Without that, a failure caches nothing, so the key never matches, so the
+  next frame re-spawns — measured at ~7,500 subprocesses a second, forever. Each job answers on a
+  channel of its own, and one that closes without an answer is a failure too: a worker that died
+  would otherwise leave the window waiting for good.
+- **A message belongs to what it is about.** With one slot for all of them, a failed save was gone as
+  soon as the next render started. What lasts stays where it happened: a comparison that cannot be
+  drawn, a file that cannot be read, what delta said about the diff on screen. `App::standing` reads
+  it from there in every frame, so it is shown for as long as it is true. What is over at once, such
+  as a save, an open or a paste, goes to `Messages` under its `About`, and only success at the same
+  thing takes it back. The diff gives up its height for one strip, never for a stack of them.
+- **A file that cannot be read again blocks Take and Copy, not the view.** `Panel::disk_stale` makes
+  `is_fresh` false, and `schedule` goes on drawing the text that was read last. Otherwise every view
+  control would be dead until the file is back.
 - **Keep render identity cheap.** `RenderKey` uses stable document IDs and per-document
   revisions, the display positions, a configuration generation and the option fingerprint.
   Replace the document identity when discarding text. Use `touch_panel` for a content edit
@@ -273,6 +284,10 @@ Saving a result refuses a path another panel is bound
 to, reports a failed write the way `Panel::bind` reports a failed read, and does not bind the path
 as `Panel::path` — that would switch on *Reload from disk*, *Discard my edits* and *Follow changes
 on disk* in the result's own menu, three one-click ways to destroy the merge.
+
+A save answers with a `SaveOutcome`, and a question that waits for one goes on only after `Saved`.
+After `Refused` it stays open and shows the reason. The question covers the window, so a reason
+that only appeared behind it would make **Save and quit** look like a dead button.
 
 ## Panels
 

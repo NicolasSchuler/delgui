@@ -10,6 +10,7 @@ mod journeys;
 mod layout;
 mod lifecycle;
 mod look;
+mod messages;
 mod navigation;
 mod painter;
 mod panels;
@@ -91,6 +92,19 @@ fn drawn_frame(app: &mut App, ctx: &egui::Context, mut input: egui::RawInput) ->
     });
     output.textures_delta.clear();
     output
+}
+
+/// What the window would say now, the most important first.
+fn said(app: &mut App) -> Vec<String> {
+    app.current_messages().into_iter().map(|message| message.text).collect()
+}
+
+/// The message with `words` in it, or a failed test that lists what is said instead.
+#[track_caller]
+fn message(app: &mut App, words: &str) -> Message {
+    let listed = app.current_messages();
+    listed.iter().find(|message| message.text.contains(words)).cloned()
+        .unwrap_or_else(|| panic!("no message says {words:?}: {listed:#?}"))
 }
 
 fn asks_to_quit(app: &App) -> bool {

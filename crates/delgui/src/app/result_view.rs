@@ -232,7 +232,7 @@ impl App {
             .max_height(whole_rows(ui, EDITOR_PAD))
             .show(ui, |ui| {
                 let editor_name = format!("Result editor, {}", self.panel_label(i));
-                let (response, changed) = self.panels[i].edit(ui, &mut self.notice, |text, id| {
+                let (response, edit) = self.panels[i].edit(ui, |text, id| {
                     egui::TextEdit::multiline(text)
                         // Addressable, so a take can clear the field's own undo
                         // history rather than leave it describing a text that no
@@ -261,8 +261,10 @@ impl App {
                         egui::StrokeKind::Inside,
                     );
                 }
-                if changed {
-                    self.result_edited(i);
+                match edit {
+                    Edit::Unchanged => {}
+                    Edit::Accepted => self.result_edited(i),
+                    Edit::TooLarge => self.messages.too_large(),
                 }
             });
         if let Some(action) = act.save {

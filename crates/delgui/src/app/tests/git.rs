@@ -27,7 +27,7 @@ fn git_s_files_keep_their_positions_even_when_the_ancestor_is_empty() {
     // changes are differences to take, rather than a diff against git's own
     // half-merged file and its conflict markers.
     let result = app.result_panel().expect("a result to merge into");
-    assert!(app.merge_status().unwrap().starts_with("Resolving "));
+    assert!(app.merge_status().unwrap().text.starts_with("Resolving "));
     assert_eq!(app.reference, result);
     assert!(app.merging());
     assert!(
@@ -54,10 +54,10 @@ fn missing_git_input_cannot_seed_or_save_a_result() {
         }
         let (mut app, resolved) = test_mergetool_app(&files, merged.clone());
         assert!(app.mergetool_load_failed);
-        assert!(app.startup_error.as_deref().is_some_and(|error| error.contains("Could not")));
+        message(&mut app, &format!("Could not read {}", files[missing].display()));
         assert!(!app.compared, "a partial Git triple must not auto-render");
         assert!(app.result_panel().is_none(), "missing input {missing} seeded a result");
-        assert!(!app.save_result(SaveAction::Save));
+        assert!(matches!(app.save_result(SaveAction::Save), SaveOutcome::Refused(_)));
         assert!(!resolved.load(Ordering::Relaxed));
         assert_eq!(std::fs::read_to_string(&merged).unwrap(), "conflict markers\n");
     }
@@ -71,14 +71,14 @@ fn failed_positional_open_keeps_the_following_file_in_its_requested_panel() {
     let missing = dir.join("missing.txt");
     let second = dir.join("second.txt");
     std::fs::write(&second, "second\n").unwrap();
-    let app = test_app_with_launch(test_delta(), Settings::default(), Launch {
-        files: vec![missing, second.clone()], watch: true, ..Launch::default()
+    let mut app = test_app_with_launch(test_delta(), Settings::default(), Launch {
+        files: vec![missing.clone(), second.clone()], watch: true, ..Launch::default()
     });
     assert!(app.panels[0].path.is_none());
     assert!(!app.panels[0].watch, "a missing file cannot be followed");
     assert_eq!(app.panels[1].path.as_ref(), Some(&second));
     assert!(app.panels[1].watch, "the readable sibling should still be followed");
-    assert!(app.startup_error.is_some());
+    message(&mut app, &format!("Could not read {}", missing.display()));
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -98,10 +98,10 @@ fn untouched_mergetool_save_requires_an_explicit_choice() {
         let (mut app, resolved) = test_mergetool_app(&[base, local, remote], merged.clone());
         let result = app.result_panel().unwrap();
         assert!(app.result_identity_view(result).state.contains("Nothing taken yet"));
-        assert!(app.save_result_to(result, dir.join("export.txt"), SaveAction::SaveAs));
+        assert_eq!(app.save_result_to(result, dir.join("export.txt"), SaveAction::SaveAs), SaveOutcome::Saved);
         assert!(!asks_about_unchanged(&app));
         assert!(!resolved.load(Ordering::Relaxed));
-        assert!(!app.save_result(SaveAction::Save));
+        assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::NeedsConfirmation);
         assert!(!resolved.load(Ordering::Relaxed));
         assert_eq!(std::fs::read_to_string(&merged).unwrap(), "conflict markers\n");
         let (ctx, screen) = modal_test_context();
@@ -120,7 +120,7 @@ fn untouched_mergetool_save_requires_an_explicit_choice() {
         assert_eq!(std::fs::read_to_string(&merged).unwrap(), "conflict markers\n");
         assert!(!resolved.load(Ordering::Relaxed));
 
-        assert!(!app.save_result(SaveAction::Save));
+        assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::NeedsConfirmation);
         let mut output = ctx.run_ui(screen_input(screen), |_ui| app.seed_save_modal(&ctx));
         let update = output.platform_output.accesskit_update.take().unwrap();
         output.textures_delta.clear();
@@ -172,7 +172,7 @@ fn a_saved_merge_requests_an_idle_repaint_and_reports_an_external_write() {
     let result = app.result_panel().unwrap();
     app.panels[result].text = "resolved\n".into();
     app.panels[result].dirty = true;
-    assert!(app.save_result(SaveAction::Save));
+    assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
 
     let ctx = egui::Context::default();
     let frame = |time| {
@@ -192,7 +192,7 @@ fn a_saved_merge_requests_an_idle_repaint_and_reports_an_external_write() {
     std::fs::write(&merged, "externally replaced\n").unwrap();
     frame(0.3 + MERGE_STATUS_REFRESH.as_secs_f64());
     assert!(!resolved.load(Ordering::Relaxed));
-    assert!(app.merge_status().unwrap().contains("changed on disk"));
+    assert!(app.merge_status().unwrap().text.contains("changed on disk"));
 }
 
 /// Git's destination is already the primary Save target on the first frame,
@@ -218,28 +218,28 @@ fn mergetool_first_save_uses_git_s_target_and_resolves_immediately() {
         Some(merged.as_path()),
         "the primary Save control must not ask for another path",
     );
-    assert!(app.save_result(SaveAction::Save));
+    assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
     assert_eq!(std::fs::read_to_string(&merged).unwrap(), "resolved\n");
     assert!(
         resolved.load(Ordering::Relaxed),
         "save-and-quit can close before the next frame",
     );
-    assert!(app.merge_status().unwrap().contains("Close this window to return to Git"));
+    assert!(app.merge_status().unwrap().text.contains("Close this window to return to Git"));
     app.write_result(result, "another edit".into(), &egui::Context::default());
-    assert!(app.merge_status().unwrap().starts_with("Unsaved changes"));
+    assert!(app.merge_status().unwrap().text.starts_with("Unsaved changes"));
     app.publish_resolution();
     assert!(!resolved.load(Ordering::Relaxed));
 
-    assert!(app.save_result(SaveAction::Save));
+    assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
     std::fs::remove_file(&merged).unwrap();
     // The banner uses the frame's published check. A missing target is
     // observed on the next check, without a second stat in the same frame.
-    assert!(app.merge_status().unwrap().starts_with("Saved "));
+    assert!(app.merge_status().unwrap().text.starts_with("Saved "));
     app.publish_resolution();
-    assert!(app.merge_status().unwrap().contains("changed on disk"));
+    assert!(app.merge_status().unwrap().text.contains("changed on disk"));
     for seed in [Some(1), Some(2), None] {
         app.start_result(seed);
-        let status = app.merge_status().unwrap();
+        let status = app.merge_status().unwrap().text;
         assert!(status.starts_with("Resolving "));
         assert!(!status.contains("ancestor"));
     }
@@ -263,12 +263,12 @@ fn first_plain_mergetool_save_refuses_a_changed_or_newly_created_target() {
         app.panels[result].text = "my resolution\n".into();
         app.panels[result].dirty = true;
         std::fs::write(&merged, "external edit\n").unwrap();
-        assert!(!app.save_result(SaveAction::Save));
-        assert!(app.error.as_deref().is_some_and(|error| error.contains("changed outside")));
+        assert!(matches!(app.save_result(SaveAction::Save), SaveOutcome::Refused(_)));
+        message(&mut app, "changed outside");
         assert_eq!(std::fs::read_to_string(&merged).unwrap(), "external edit\n");
         assert!(!resolved.load(Ordering::Relaxed));
         // An explicit Save As selection can still replace Git's target.
-        assert!(app.write_result_to(result, merged.clone(), SaveAction::SaveAs));
+        assert_eq!(app.write_result_to(result, merged.clone(), SaveAction::SaveAs), SaveOutcome::Saved);
         assert_eq!(std::fs::read_to_string(&merged).unwrap(), "my resolution\n");
         std::fs::remove_dir_all(dir).ok();
     }
@@ -292,7 +292,7 @@ fn mergetool_export_does_not_retarget_plain_save_or_resolve_git() {
     app.panels[result].text = "resolved text\n".into();
     app.panels[result].dirty = true;
 
-    assert!(app.save_result_to(result, exported.clone(), SaveAction::SaveAs));
+    assert_eq!(app.save_result_to(result, exported.clone(), SaveAction::SaveAs), SaveOutcome::Saved);
     assert_eq!(
         std::fs::read_to_string(&exported).unwrap(),
         "resolved text\n"
@@ -307,7 +307,7 @@ fn mergetool_export_does_not_retarget_plain_save_or_resolve_git() {
     assert!(app.unsaved_panels().contains(&result));
     assert!(!resolved.load(Ordering::Relaxed));
 
-    assert!(app.save_result(SaveAction::Save));
+    assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
     assert_eq!(
         std::fs::read_to_string(&merged).unwrap(),
         "resolved text\n"
@@ -414,7 +414,7 @@ fn an_unresolved_mergetool_without_a_result_offers_no_impossible_save() {
     );
     output.textures_delta.clear();
 
-    let notice = app.notice.clone();
+    let before = app.current_messages();
     let mut save_input = egui::RawInput::default();
     save_input
         .events
@@ -429,7 +429,7 @@ fn an_unresolved_mergetool_without_a_result_offers_no_impossible_save() {
     let mut save_output = ctx.run_ui(save_input, |ctx| app.quit_guard(ctx));
     assert!(asks_to_quit(&app));
     assert!(!app.closing);
-    assert_eq!(app.notice, notice, "the hidden Save action was not dispatched");
+    assert_eq!(app.current_messages(), before, "the hidden Save action was not dispatched");
     assert!(
         !save_output.viewport_output[&egui::ViewportId::ROOT]
             .commands
@@ -460,7 +460,7 @@ fn git_is_told_the_conflict_is_resolved_only_while_it_actually_is() {
 
     app.panels[result].text = "merged\n".into();
     app.panels[result].dirty = true;
-    assert!(app.save_result(SaveAction::Save));
+    assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
     assert!(resolved.load(Ordering::Relaxed), "written where git asked");
 
     app.panels[result].dirty = true;
@@ -490,7 +490,7 @@ fn an_external_git_target_replacement_withdraws_resolution_and_guards_close() {
     let result = app.result_panel().unwrap();
     app.panels[result].text = "resolved text\n".into();
     app.panels[result].dirty = true;
-    assert!(app.save_result(SaveAction::Save));
+    assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
     assert!(resolved.load(Ordering::Relaxed));
 
     std::fs::write(&merged, "external replacement\n").unwrap();
@@ -537,13 +537,13 @@ fn the_quit_prompt_offers_no_save_after_gits_target_changed_on_disk() {
     let result = app.result_panel().unwrap();
     app.panels[result].text = "resolved text\n".into();
     app.panels[result].dirty = true;
-    assert!(app.save_result(SaveAction::Save));
+    assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
     std::fs::write(&merged, "resolved text\n# edited elsewhere\n").unwrap();
 
     let (ctx, screen) = modal_test_context();
     let mut output = ctx.run_ui(close_request(screen), |_| app.quit_guard(&ctx));
     output.textures_delta.clear();
-    assert!(matches!(app.dialog, Some(Dialog::Quit { target_changed: true })));
+    assert!(matches!(app.dialog, Some(Dialog::Quit { target_changed: true, refused: None })));
     assert!(!resolved.load(Ordering::Relaxed));
     let update = output.platform_output.accesskit_update.expect("AccessKit tree update");
     let texts = node_texts(&update);
@@ -570,7 +570,8 @@ fn the_quit_prompt_offers_no_save_after_gits_target_changed_on_disk() {
     let mut output = ctx.run_ui(input, |_| app.quit_guard(&ctx));
     output.textures_delta.clear();
     assert!(asks_to_quit(&app) && !app.closing);
-    assert!(app.error.is_none(), "nothing was attempted, so nothing is reported behind the prompt");
+    let attempts: Vec<_> = said(&mut app).into_iter().filter(|text| text.contains("overwritten")).collect();
+    assert_eq!(attempts, [""; 0], "nothing was attempted, so nothing is reported behind the prompt");
     assert_eq!(std::fs::read_to_string(&merged).unwrap(), "resolved text\n# edited elsewhere\n");
     std::fs::remove_dir_all(dir).ok();
 }
@@ -626,5 +627,5 @@ fn compare_does_nothing_when_gits_inputs_did_not_load() {
     let mut app = test_app();
     app.mergetool_load_failed = true;
     app.compare_now(&ctx);
-    assert!(app.notice.as_deref().is_some_and(|notice| notice.contains("did not load")), "{:?}", app.notice);
+    assert!(app.renders.in_flight().is_none() && !app.compared);
 }

@@ -239,7 +239,7 @@ delgui --mergetool BASE LOCAL REMOTE MERGED
 | `--help` | Print usage to stdout and exit 0. |
 | `-h` | Same as `--help`. |
 
-Options may appear between files until `--`. An unknown option such as `--wach`, including a `--flag=value` spelling, prints usage to stderr and exits with status 2. `--mergetool` takes exactly four paths and cannot follow other files or `--paste`.
+Options may appear between files until `--`. An unknown option such as `--wach`, including a `--flag=value` spelling, is named on stderr and delgui exits with status 2. `--mergetool` takes exactly four paths and cannot follow other files or `--paste`.
 
 In an ordinary comparison, files fill panels from the first empty one, adding panels as needed up to the limit of 6; files beyond it are not loaded and the window names them. Each FILE must be a regular file of up to 4 MB. A folder or a `<(command)` is refused.
 
@@ -323,21 +323,21 @@ delgui looks for both on `PATH` when it starts. An app started from Finder or th
 
 There is no setting or environment variable for another location and no bundled copy, and delgui never substitutes a renderer of its own. Git is needed because delgui runs `git diff` itself before every render. See [install.md](install.md#install-delta) to install delta, and [what to do if it is in another folder](install.md#start-delgui-from-a-terminal-on-macos).
 
-If either is missing or unsupported, delgui prints why to stderr and exits 1. Started without a terminal, it shows the same message in a dialog.
+If either is missing or unsupported, delgui prints why to stderr and exits 1. Started without a terminal, it shows the same message in a dialog. While the window is open, a failed comparison, open or save adds one line to stderr that starts with `delgui:`. Normal use prints nothing.
 
 | condition | what happens |
 | --- | --- |
 | `delta` is neither on `PATH` nor in the folders above | delgui names two ways to install it, `brew install git-delta` and `cargo install git-delta`, and exits. |
 | delta is older than the version above | delgui names the version it found and where, and exits. |
 | `delta --version` prints something delgui cannot read | delgui exits. |
-| delta refuses the patch | Reported in a banner; the previous diff stays on screen. |
+| delta refuses the patch | The window gives the reason and offers **Try again**. A previous diff stays on screen. |
 | `git` is neither on `PATH` nor in the folders above | delgui says so and exits. Every comparison runs `git diff` first, so Git is required, not optional. |
 | Git cannot read panel buffers and is older than the version above | delgui names the version it found and where, and exits. |
-| `git` fails | delgui compares two short texts when it starts. If that fails, it quotes Git's complaint and exits. A later failure is reported in a banner. |
+| `git` fails | delgui compares two short texts when it starts. If that fails, it quotes Git's complaint and exits. A later failure is reported in the window. |
 | delta or Git takes longer than its [timeout](#limits) | The render is stopped and reported, suggesting Differences only or smaller inputs. |
 | delta or Git produces more output than its [cap](#limits) | Reported, rather than read into memory. |
 | the panels change while a render runs | Nothing is reported: that render is abandoned, and a render of the panels as they are now takes its place. |
-| delta or Git cannot be started, or its output cannot be read | Fatal at startup; reported in a banner during a render. |
+| delta or Git cannot be started, or its output cannot be read | Fatal at startup; reported in the window during a render. |
 
 ## Limits
 

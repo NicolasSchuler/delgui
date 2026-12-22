@@ -6,10 +6,13 @@ use std::time::Instant;
 
 use delgui_core::watch::FileWatcher;
 
+use super::document::Reload;
 use super::{Panel, WATCH_DEBOUNCE, WATCH_LIVENESS, saved_file_stamp};
 
 pub(super) struct Reloads {
-    pub(super) outcomes: Vec<(usize, Result<(), String>)>,
+    /// The panels whose comparisons need refreshing. A file that could not be
+    /// read is not among them: its panel says so.
+    pub(super) changed: Vec<usize>,
     pub(super) watch_error: Option<(String, Vec<PathBuf>)>,
 }
 
@@ -100,7 +103,7 @@ impl Following {
             // liveness interval.
             backend_error = self.poll();
         }
-        for path in panels.iter().filter(|p| p.watch && !p.edited && !p.disk_stale).filter_map(|p| p.path.as_ref()) {
+        for path in panels.iter().filter(|p| p.watch && !p.edited && p.disk_stale.is_none()).filter_map(|p| p.path.as_ref()) {
             let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
             if !parent.is_dir() {
                 self.pending.entry(path.clone()).or_insert(self.checked);
@@ -114,9 +117,9 @@ impl Following {
     pub(super) fn reload_due(&mut self, panels: &mut [Panel], ctx: &egui::Context) -> Reloads {
         let watch_error = self.check_directories(panels, ctx);
         let due = self.take_due(ctx);
-        let mut outcomes = Vec::new();
+        let mut changed = Vec::new();
         if due.is_empty() {
-            return Reloads { outcomes, watch_error };
+            return Reloads { changed, watch_error };
         }
         for (i, panel) in panels.iter_mut().enumerate() {
             let Some(path) = panel.path.as_ref() else { continue };
@@ -125,20 +128,13 @@ impl Following {
             }
             if panel.edited {
                 panel.changed_on_disk = saved_file_stamp(path) != panel.loaded;
-            } else {
-                match panel.reload() {
-                    Ok(false) => {} // The current patch still describes both snapshots.
-                    Ok(true) => outcomes.push((i, Ok(()))),
-                    Err(error) => {
-                        panel.disk_stale = true;
-                        outcomes.push((i, Err(error)));
-                    }
-                }
+            } else if panel.reload() == Reload::Changed {
+                changed.push(i);
             }
         }
         // A failed or paused reload has no render worker to repaint its warning.
         ctx.request_repaint();
-        Reloads { outcomes, watch_error }
+        Reloads { changed, watch_error }
     }
 
     fn take_due(&mut self, ctx: &egui::Context) -> Vec<PathBuf> {

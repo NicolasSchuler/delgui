@@ -139,7 +139,7 @@ impl End {
     fn explain(&self) {
         match self {
             Self::Done { .. } => {}
-            Self::Misused(message) => eprint!("delgui: {message}\n\n{}", usage()),
+            Self::Misused(message) => eprintln!("delgui: {message}\nRun `delgui --help` for usage."),
             Self::CannotStart(error) => explain_failed_start(error),
             Self::NoWindow(error) => eprintln!("delgui: {error}"),
         }

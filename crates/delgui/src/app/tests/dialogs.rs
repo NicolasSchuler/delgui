@@ -245,7 +245,7 @@ fn quit_alert_keeps_actions_visible_with_a_long_git_target_at_max_font() {
     let result = app.result_panel().unwrap();
     app.panels[result].text = "unwritten result\n".into();
     app.panels[result].dirty = true;
-    app.dialog = Some(Dialog::Quit { target_changed: false });
+    app.dialog = Some(Dialog::Quit { target_changed: false, refused: None });
 
     let (ctx, screen) = modal_test_context();
     let mut output = ctx.run_ui(screen_input(screen), |_ui| app.quit_guard(&ctx));
@@ -323,7 +323,7 @@ fn quit_alert_honors_its_displayed_save_shortcut() {
     let result = app.result_panel().unwrap();
     app.panels[result].text = "saved by shortcut\n".into();
     app.panels[result].dirty = true;
-    app.dialog = Some(Dialog::Quit { target_changed: false });
+    app.dialog = Some(Dialog::Quit { target_changed: false, refused: None });
 
     let (ctx, screen) = modal_test_context();
     let mut first = ctx.run_ui(screen_input(screen), |_ui| app.quit_guard(&ctx));
@@ -683,7 +683,7 @@ fn a_dialog_stays_on_screen_and_in_place_from_its_first_frame() {
         app.panels[result].text = text.into();
         app.panels[result].dirty = true;
         if text == "saved\n" {
-            assert!(app.save_result(SaveAction::Save));
+            assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
         }
     }
     app.panels[1].text.push_str("typed\n");
@@ -715,7 +715,7 @@ fn a_dialog_stays_on_screen_and_in_place_from_its_first_frame() {
     };
     for size in [Vec2::new(720.0, 480.0), Vec2::new(1240.0, 860.0)] {
         for ui_pt in [10.0, 13.0, 20.0] {
-            stays(size, ui_pt, Dialog::Quit { target_changed: false }, "Unresolved Git merge", &answers);
+            stays(size, ui_pt, Dialog::Quit { target_changed: false, refused: None }, "Unresolved Git merge", &answers);
             stays(size, ui_pt, Dialog::Help, "Keyboard and gestures", &["Close"]);
         }
     }

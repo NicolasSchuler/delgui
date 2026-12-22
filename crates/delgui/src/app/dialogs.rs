@@ -8,7 +8,8 @@ use egui::{Align, Frame, Layout, Margin, RichText, Stroke, TextStyle, Vec2};
 
 use super::document::Panel;
 use super::files::paths_refer_to_same_file;
-use super::merge_session::{MergeSession, SaveAction};
+use super::merge_session::{MergeSession, SaveAction, SaveOutcome};
+use super::messages::About;
 use super::{App, DestructiveAction, MAX_PANELS, tagged_file_name, title};
 use crate::desktop;
 use crate::keys::{self, Action};
@@ -25,11 +26,14 @@ pub(super) enum Dialog {
         /// disappear before it is drawn, so the currently focused id is not
         /// necessarily a valid restoration target.
         restore_focus: Option<egui::Id>,
+        /// Why the save it offered did not happen.
+        refused: Option<String>,
     },
     /// A close request held back while work is unsaved.
     Quit {
         /// Another program changed Git's target, so a save there would be refused.
         target_changed: bool,
+        refused: Option<String>,
     },
     /// A save of the untouched Git seed needs an explicit decision first.
     SaveUnchanged { path: PathBuf, action: SaveAction, then: Then },
@@ -198,6 +202,14 @@ impl Card<'_> {
     }
 }
 
+/// Why the save a question offered did not happen, above the question: it covers
+/// the messages, and a button without a visible effect looks broken.
+fn refusal(ui: &mut egui::Ui, t: &Tokens, reason: Option<&str>) {
+    let Some(reason) = reason else { return };
+    ui::announce(&ui.label(RichText::new(reason).color(t.danger)), reason, ui::Tone::Error);
+    ui.add_space(8.0);
+}
+
 impl App {
     fn affected_panels(&self, action: &DestructiveAction) -> Vec<usize> {
         let mut affected = match action {
@@ -229,7 +241,7 @@ impl App {
                 DestructiveAction::Remove(_) => Some(self.panels[0].editor_id()),
                 _ => affected.first().map(|&i| self.panels[i].editor_id()),
             };
-            self.dialog = Some(Dialog::Discard { action, restore_focus });
+            self.dialog = Some(Dialog::Discard { action, restore_focus, refused: None });
         } else {
             self.apply_destructive(action);
         }
@@ -277,12 +289,18 @@ impl App {
         self.dialog = Some(Dialog::SaveUnchanged { path, action, then });
     }
 
-    fn ask_to_quit(&mut self) {
+    /// Open the quit prompt. `refused` is why a save it offered did not happen,
+    /// and stays when the window is asked to close once more.
+    fn ask_to_quit(&mut self, refused: Option<String>) {
         // Asked as the prompt opens rather than on every frame it is up:
         // answering reads Git's file.
         let merge_unresolved = self.merge_unresolved() && !self.mergetool_load_failed;
         let target_changed = merge_unresolved && self.merge_target_changed_outside();
-        self.dialog = Some(Dialog::Quit { target_changed });
+        let before = match self.dialog.take() {
+            Some(Dialog::Quit { refused, .. }) => refused,
+            _ => None,
+        };
+        self.dialog = Some(Dialog::Quit { target_changed, refused: refused.or(before) });
     }
 
     fn enter_modal_focus(
@@ -391,19 +409,26 @@ impl App {
         if confirm || shown.dismissed {
             let Some(Dialog::SaveUnchanged { then, .. }) = self.dialog.take() else { return };
             self.leave_modal_focus(ctx, modal_id);
-            let saved = confirm && self.result_panel().is_some_and(|i| self.write_result_to(i, path, action));
+            let outcome = match self.result_panel() {
+                Some(i) if confirm => self.write_result_to(i, path, action),
+                _ => SaveOutcome::Cancelled,
+            };
+            let saved = outcome == SaveOutcome::Saved;
+            let refused = if let SaveOutcome::Refused(reason) = outcome { Some(reason) } else { None };
             match then {
                 Then::Stay => {}
                 Then::Discard(action) if saved => self.apply_destructive(action),
-                Then::Discard(action) => self.dialog = Some(Dialog::Discard { action, restore_focus: None }),
+                Then::Discard(action) => {
+                    self.dialog = Some(Dialog::Discard { action, restore_focus: None, refused });
+                }
                 Then::Quit if saved => self.close(ctx),
-                Then::Quit | Then::AskToQuit => self.ask_to_quit(),
+                Then::Quit | Then::AskToQuit => self.ask_to_quit(refused),
             }
         }
     }
 
     pub(super) fn destructive_modal(&mut self, ctx: &egui::Context) {
-        let Some(Dialog::Discard { action, restore_focus }) = &self.dialog else {
+        let Some(Dialog::Discard { action, restore_focus, refused }) = &self.dialog else {
             self.restore_pending_modal_focus(ctx);
             return;
         };
@@ -461,6 +486,7 @@ impl App {
             id: modal_id, role: egui::accesskit::Role::AlertDialog, name: heading, heading,
             body_name: "Destructive action details", tall: false, way_out: "Cancel",
         }.show(ctx, |ui, t| {
+            refusal(ui, t, refused.as_deref());
             ui.label(RichText::new(explanation).color(t.text_secondary));
             if !names.is_empty() {
                 ui.add_space(6.0);
@@ -469,7 +495,16 @@ impl App {
         }, &answers);
         self.enter_modal_focus(ctx, modal_id, shown.way_out, restore_focus);
         let confirm = match shown.choice {
-            Some(Choice::SaveFirst) => self.save_result(SaveAction::Save),
+            Some(Choice::SaveFirst) => match self.save_result(SaveAction::Save) {
+                SaveOutcome::Saved => true,
+                SaveOutcome::Cancelled | SaveOutcome::NeedsConfirmation => false,
+                SaveOutcome::Refused(reason) => {
+                    if let Some(Dialog::Discard { refused, .. }) = &mut self.dialog {
+                        *refused = Some(reason);
+                    }
+                    false
+                }
+            },
             Some(Choice::Discard) => true,
             None => false,
         };
@@ -513,7 +548,7 @@ impl App {
         }
         self.close_allowed = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        self.ask_to_quit();
+        self.ask_to_quit(None);
         true
     }
 
@@ -537,7 +572,7 @@ impl App {
         let unsaved = self.unsaved_panels();
         // As `hold_close_request` decides it.
         let merge_unresolved = self.merge_unresolved() && !self.mergetool_load_failed;
-        let Some(Dialog::Quit { target_changed }) = self.dialog else {
+        let Some(Dialog::Quit { target_changed, refused }) = &self.dialog else {
             self.restore_pending_modal_focus(ctx);
             return;
         };
@@ -550,11 +585,12 @@ impl App {
             .result_panel()
             .filter(|i| unsaved.contains(i));
         let has_result = self.result_panel().is_some();
-        let other_unsaved = unsaved.iter().any(|i| Some(*i) != result);
+        let others = unsaved.iter().filter(|&&i| Some(i) != result).count();
+        let other_unsaved = others > 0;
         // Saving to Git's target would be refused, so it is not offered: the
         // button used to be the highlighted choice and do nothing, with the
         // refusal in a banner behind this prompt.
-        let target_changed = merge_unresolved && target_changed;
+        let target_changed = merge_unresolved && *target_changed;
         let offer_disk_copy = merge_unresolved && (target_changed
             || self.mergetool.as_ref().is_some_and(MergeSession::has_written));
         #[derive(Clone, Copy, PartialEq, Eq)]
@@ -600,6 +636,7 @@ impl App {
             id: modal_id, role: egui::accesskit::Role::AlertDialog, name, heading,
             body_name: "Unsaved work details", tall: false, way_out: "Keep working",
         }.show(ctx, |ui, t| {
+            refusal(ui, t, refused.as_deref());
             if merge_unresolved {
                 let target = self
                     .mergetool
@@ -621,15 +658,11 @@ impl App {
                 if other_unsaved {
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new(format!(
-                            "{} other panel{} also contain unsaved text or edits.",
-                            unsaved.len().saturating_sub(usize::from(result.is_some())),
-                            if unsaved.len().saturating_sub(usize::from(result.is_some())) == 1 {
-                                ""
-                            } else {
-                                "s"
-                            },
-                        ))
+                        RichText::new(if others == 1 {
+                            "1 other panel also contains unsaved text or edits.".to_owned()
+                        } else {
+                            format!("{others} other panels also contain unsaved text or edits.")
+                        })
                         .color(t.warning),
                     );
                 }
@@ -669,28 +702,47 @@ impl App {
             if let Some(path) = desktop::choose_destination(name, folder.ok()) {
                 let input = self.panels.iter().filter_map(|panel| panel.path.as_ref())
                     .any(|source| paths_refer_to_same_file(source, &path));
-                if input {
-                    self.error = Some("Choose a disk copy destination outside the open inputs.".into());
+                let failed = if input {
+                    Some("Choose a disk copy destination outside the open inputs.".to_owned())
                 } else {
-                    match session.preserve_disk_copy(&path) {
-                        Ok(()) => self.notice = Some(format!("Saved the version on disk to {}", path.display())),
-                        Err(error) => self.error = Some(format!("Could not preserve Git's file. {error}")),
-                    }
+                    session.preserve_disk_copy(&path).err().map(|error| format!("Could not preserve Git's file. {error}"))
+                };
+                if let Some(reason) = failed {
+                    self.messages.report(About::DiskCopy, ui::Tone::Error, reason.clone(), None);
+                    self.ask_to_quit(Some(reason));
+                } else {
+                    let text = format!("Saved the version on disk to {}", path.display());
+                    self.messages.report(About::DiskCopy, ui::Tone::Info, text, None);
+                    // Show the outcome in the window and require another close
+                    // request before Git can restore its backup.
+                    keep = true;
                 }
-                // Show the outcome in the window and require another close
-                // request before Git can restore its backup.
-                keep = true;
             }
         }
         let save_and_quit = choice == Some(Choice::SaveAndQuit);
-        if (save_and_quit || choice == Some(Choice::Save)) && !self.save_result(SaveAction::Save) {
-            match &mut self.dialog {
-                Some(Dialog::SaveUnchanged { then, .. }) if save_and_quit => *then = Then::Quit,
-                Some(Dialog::SaveUnchanged { .. }) => {}
-                // The file can change while the prompt is up, too.
-                _ => self.ask_to_quit(),
+        let mut leave = save_and_quit || choice == Some(Choice::Discard);
+        if save_and_quit || choice == Some(Choice::Save) {
+            match self.save_result(SaveAction::Save) {
+                SaveOutcome::Saved => {
+                    if let Some(Dialog::Quit { refused, .. }) = &mut self.dialog {
+                        *refused = None;
+                    }
+                }
+                SaveOutcome::Cancelled => leave = false,
+                SaveOutcome::NeedsConfirmation => {
+                    if save_and_quit && let Some(Dialog::SaveUnchanged { then, .. }) = &mut self.dialog {
+                        *then = Then::Quit;
+                    }
+                    leave = false;
+                }
+                SaveOutcome::Refused(reason) => {
+                    // The file can change while the prompt is up, too.
+                    self.ask_to_quit(Some(reason));
+                    leave = false;
+                }
             }
-        } else if save_and_quit || choice == Some(Choice::Discard) {
+        }
+        if leave {
             self.dialog = None;
             self.close(ctx);
         }

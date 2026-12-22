@@ -2,6 +2,11 @@
 
 use super::*;
 
+/// The height of the row with Previous, Next and Copy diff.
+fn navigation_height(ui: &egui::Ui) -> f32 {
+    ui.spacing().interact_size.y.max(ui.text_style_height(&TextStyle::Body) + 12.0)
+}
+
 impl App {
     /// Make sure `prepared` describes the comparison on screen, and refresh
     /// where every hunk is drawn.
@@ -94,6 +99,46 @@ impl App {
         self.find_matches = None;
     }
 
+    /// What there is to say, above the diff and at its expense: at most
+    /// `MESSAGE_ROWS` rows of it, and fewer if that leaves fewer than
+    /// `ROWS_UNDER_A_MESSAGE` rows of the diff in view.
+    fn message_strip(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, t: &Tokens, line_height: f32) {
+        const MESSAGE_ROWS: usize = 3;
+        const ROWS_UNDER_A_MESSAGE: f32 = 3.0;
+        // Both of the strip's margins and the gap below it, then the navigation
+        // row with its gaps, then both margins of the card.
+        let chrome = 16.0 + 8.0 + navigation_height(ui) + 12.0 + 20.0;
+        let spare = ui.available_height() - chrome - ROWS_UNDER_A_MESSAGE * line_height;
+        let row = ui.text_style_height(&TextStyle::Body);
+        let mut messages = self.current_messages();
+        let alone = messages.len() == 1;
+        messages.retain(|message| match message.about {
+            // Without rows there is nothing to put it above: the card says it.
+            About::Comparison => self.shown_diff().is_some_and(|cached| !render::is_empty(&cached.lines)),
+            // The result band says as much. So this gives way to any other
+            // message, and to a diff that would otherwise not be in view.
+            About::Merge => message.tone != Tone::Info || message.remedy.is_some() || (alone && spare >= row),
+            _ => true,
+        });
+        let banners: Vec<_> = messages.iter().map(|message| ui::Banner {
+            tone: message.tone,
+            text: &message.text,
+            action: message.remedy.map(|remedy| self.remedy_label(remedy)),
+        }).collect();
+        let rows = ((spare / row) as usize).clamp(1, MESSAGE_ROWS);
+        let pressed = ui::banners(ui, t, &banners, rows);
+        if !banners.is_empty() {
+            ui.add_space(8.0);
+        }
+        if let Some((n, pressed)) = pressed {
+            let message = &messages[n];
+            match (pressed, message.remedy) {
+                (ui::Pressed::Action, Some(remedy)) => self.apply_remedy(remedy, ctx),
+                (ui::Pressed::Action, None) | (ui::Pressed::Dismiss, _) => self.messages.close(message),
+            }
+        }
+    }
+
     pub(super) fn diff_area(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, glyph: f32) {
         let t = ui::tokens(ui);
         // The scrollbar floats, so the only width the diff loses is this pad --
@@ -106,57 +151,12 @@ impl App {
             self.pending_resize = Some(Instant::now());
         }
 
-        if let Some(text) = self.startup_error.clone() {
-            let dismissed = ui.push_id("startup-error", |ui| {
-                ui::banner(ui, &t, ui::Tone::Error, &text)
-            }).inner;
-            if dismissed {
-                self.startup_error = None;
-            }
-            ui.add_space(8.0);
-        }
-        if let Some(text) = self.merge_status()
-            && self.dismissed_merge_status.as_ref() != Some(&text)
-        {
-            let dismissed = ui.push_id("git-merge-status", |ui| {
-                ui::banner(ui, &t, ui::Tone::Info, &text)
-            }).inner;
-            self.dismissed_merge_status = dismissed.then_some(text);
-            ui.add_space(8.0);
-        }
-        if let Some(text) = self.notice.clone() {
-            let dismissed = ui.push_id("notice", |ui| {
-                ui::banner(ui, &t, ui::Tone::Warning, &text)
-            }).inner;
-            if dismissed {
-                self.notice = None;
-            }
-            ui.add_space(8.0);
-        }
-        if let Some(text) = self.renders.failure.clone() {
-            let dismissed = ui.push_id("render-failure", |ui| {
-                ui::banner(ui, &t, ui::Tone::Error, &text)
-            }).inner;
-            if dismissed {
-                self.renders.failure = None;
-            }
-            ui.add_space(8.0);
-        }
-        if let Some(text) = self.error.clone() {
-            let dismissed = ui.push_id("error", |ui| {
-                ui::banner(ui, &t, ui::Tone::Error, &text)
-            }).inner;
-            if dismissed {
-                self.error = None;
-            }
-            ui.add_space(8.0);
-        }
-
         let font = self.mono_font();
         let palette = Palette::from_tokens(&t);
         // On the pixel grid, because every position in the diff is a multiple
         // of it -- see `render::row_height`.
         let line_height = render::row_height(self.preferences.settings.mono_pt * 1.36, ctx.pixels_per_point());
+        self.message_strip(ui, ctx, &t, line_height);
         let control_height = self
             .hunk_control_height
             .unwrap_or_else(|| estimated_hunk_control_height(ui));
@@ -206,14 +206,9 @@ impl App {
             let mut copy = false;
             let hunk_cursor = self.navigation.hunk_cursor;
             let ignoring = self.effective_options().ignoring();
-            let control_height = ui
-                .spacing()
-                .interact_size
-                .y
-                .max(ui.text_style_height(&TextStyle::Body) + 12.0);
             egui::containers::Sides::new()
                 .shrink_left()
-                .height(control_height)
+                .height(navigation_height(ui))
                 .show(
                     ui,
                     |ui| {
@@ -436,6 +431,7 @@ impl App {
         }
 
         let restore = self.navigation.restore_offset.take();
+        let failure = self.renders.failure(&self.current_key()).map(str::to_owned);
         let mut copy_empty = false;
         ui::card(&t, t.surface_sunken, false)
             .inner_margin(Margin::symmetric(PAD as i8, 10))
@@ -498,6 +494,9 @@ impl App {
                             self.stale_pill(ui, &t);
                         }
                     }
+                    _ if failure.is_some() && self.pair_not_text().is_none() => {
+                        self.failed_comparison(ui, ctx, &t, failure.as_deref().unwrap_or_default());
+                    }
                     Some(_) if self.reports_no_differences() => self.no_difference(ui, &t),
                     Some(c) if fresh => {
                         ui.label(c.problem.as_deref().unwrap_or("Git found differences that delta could not display."));
@@ -518,7 +517,7 @@ impl App {
                         self.stale_empty_diff(ui, &t);
                         self.stale_pill(ui, &t);
                     }
-                    None => self.nothing_yet(ui, &t),
+                    None => self.nothing_yet(ui, ctx, &t),
                 }
             });
         if copy_empty && let Some(patch) = self.clipboard_diff() {
@@ -606,9 +605,17 @@ impl App {
 
     pub(super) fn stale_pill(&self, ui: &mut egui::Ui, t: &Tokens) {
         let (reference, shown) = self.pair();
-        let text = if self.panels[reference].disk_stale || self.panels[shown].disk_stale {
+        let unreadable = self.panels[reference].disk_stale.is_some() || self.panels[shown].disk_stale.is_some();
+        let failed = self.renders.failure(&self.current_key()).is_some();
+        // Unless it was closed, a message above the diff says why and has a
+        // button. Then this only marks the diff, and hides less of it.
+        let explained = self.messages.listed().iter()
+            .any(|message| matches!(message.about, About::File(_) | About::Comparison));
+        let text = if (unreadable || failed) && explained {
+            "Out of date".to_string()
+        } else if unreadable {
             format!("Reload failed — {} to retry", keys::compare_label())
-        } else if self.renders.failed.as_ref() == Some(&self.current_key()) {
+        } else if failed {
             format!("Render failed — {} to retry", keys::compare_label())
         } else if self.renders.in_flight().is_some() {
             "Re-rendering…".to_string()
@@ -701,24 +708,29 @@ impl App {
     }
 
     pub(super) fn stale_empty_diff(&self, ui: &mut egui::Ui, t: &Tokens) {
-        ui::empty_state(
-            ui,
-            t,
-            "Comparison out of date",
-            "The panels changed after the last comparison.",
-            &[],
-        );
+        // Unlike a changed panel, a file that cannot be read again leaves the
+        // comparison true of everything that is on screen.
+        let body = if self.renders.current(&self.current_key()).is_some() {
+            "The panels hold the same text, but a file could not be read again and may have changed."
+        } else {
+            "The panels changed after the last comparison."
+        };
+        ui::empty_state(ui, t, "Comparison out of date", body, &[]);
     }
 
-    pub(super) fn nothing_yet(&mut self, ui: &mut egui::Ui, t: &Tokens) {
+    fn failed_comparison(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, t: &Tokens, reason: &str) {
+        let retry = ("Try again", keys::compare_label());
+        if ui::failed_state(ui, t, "Could not draw this comparison", reason, retry) {
+            self.apply_remedy(Remedy::TryAgain, ctx);
+        }
+    }
+
+    pub(super) fn nothing_yet(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, t: &Tokens) {
         if self.mergetool_load_failed {
-            ui::empty_state(
-                ui,
-                t,
-                "Git merge unavailable",
-                "A Git input could not be read. Close this window and retry the merge; the conflict remains unresolved.",
-                &[],
-            );
+            let close = ("Close window", keys::close_label());
+            if ui::failed_state(ui, t, "Git merge unavailable", messages::MERGE_UNAVAILABLE, close) {
+                self.apply_remedy(Remedy::CloseWindow, ctx);
+            }
             return;
         }
         // Before "Ready to compare": there is no comparison to be ready for, and

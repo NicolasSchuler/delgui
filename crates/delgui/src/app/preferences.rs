@@ -146,16 +146,10 @@ impl Preferences {
                 }
                 themes
             }
-            Err(_) => {
-                notices.push("Could not list delta themes. Your selection was kept. Retry in Settings.".into());
-                Vec::new()
-            }
+            Err(_) => Vec::new(),
         };
         let config_available = config.is_ok();
-        let gitconfig = config.unwrap_or_else(|_| {
-            notices.push("Could not read Git configuration. Your presets were kept. Check git config and retry in Settings.".into());
-            DeltaConfig::default()
-        });
+        let gitconfig = config.unwrap_or_default();
         let mut features = Vec::new();
         if settings.inherit_gitconfig {
             features = settings.features.clone().unwrap_or_else(|| gitconfig.active.clone());
@@ -202,13 +196,15 @@ impl Preferences {
         self.retry = Some(rx);
     }
 
-    pub(super) fn poll_retry(&mut self) -> Option<String> {
+    /// Once a retry is over, the choices it could not keep. Whether the lists
+    /// are there now is in `themes_available` and `config_available`.
+    pub(super) fn poll_retry(&mut self) -> Option<Vec<String>> {
         let catalogs = match self.retry.as_ref()?.try_recv() {
             Ok(catalogs) => catalogs,
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => {
                 self.retry = None;
-                return Some("Discovery stopped before finishing. Retry in Settings.".into());
+                return Some(Vec::new());
             }
         };
         // Apply the new catalogs to the choices made up to now, including
@@ -220,11 +216,7 @@ impl Preferences {
         updated.ignore_draft = std::mem::take(&mut self.ignore_draft);
         updated.appearance = self.appearance;
         *self = updated;
-        Some(if notices.is_empty() {
-            "Updated delta themes and Git configuration.".into()
-        } else {
-            notices.join(" ")
-        })
+        Some(notices)
     }
 
     pub(super) fn pause_features(&mut self) {

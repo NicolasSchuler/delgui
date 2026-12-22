@@ -15,7 +15,7 @@ fn replacing_a_baseline_invalidates_equal_and_late_comparisons() {
     app.clear_panel(0);
     assert!(!app.is_fresh());
     app.paste_into_new_panel(Some("beta\n".into()));
-    app.renders.complete(Job::Done(rendered_for(old), Duration::ZERO));
+    app.renders.complete(&old, Ok(rendered_for(old.clone())));
     app.poll();
     assert!(!app.is_fresh());
     assert_eq!(app.clipboard_diff(), None);
@@ -79,15 +79,15 @@ fn git_fixture(dir: &Path) -> (App, PathBuf) {
 fn starting_over_keeps_the_last_git_save_as_the_expected_contents() {
     let dir = tempfile::tempdir().unwrap();
     let (mut app, target) = git_fixture(dir.path());
-    assert!(app.save_result(SaveAction::Save));
+    assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
     app.start_result(Some(1));
     app.write_result(app.reference, "second".into(), &egui::Context::default());
-    assert!(app.save_result(SaveAction::Save), "{:?}", app.error);
+    assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
     assert_eq!(std::fs::read(&target).unwrap(), b"second");
     app.start_result(Some(2));
     app.write_result(app.reference, "third".into(), &egui::Context::default());
     std::fs::write(&target, "external").unwrap();
-    assert!(!app.save_result(SaveAction::Save));
+    assert!(matches!(app.save_result(SaveAction::Save), SaveOutcome::Refused(_)));
     assert_eq!(std::fs::read(target).unwrap(), b"external");
 }
 
@@ -97,11 +97,11 @@ fn exporting_over_a_hard_link_does_not_authorize_overwriting_git() {
     let (mut app, target) = git_fixture(dir.path());
     let copy = dir.path().join("copy");
     std::fs::hard_link(&target, &copy).unwrap();
-    assert!(app.save_result_to(app.reference, copy.clone(), SaveAction::SaveAs));
+    assert_eq!(app.save_result_to(app.reference, copy.clone(), SaveAction::SaveAs), SaveOutcome::Saved);
     assert_eq!(std::fs::read(copy).unwrap(), b"first");
     assert_eq!(std::fs::read(&target).unwrap(), b"conflict");
     std::fs::write(&target, "external").unwrap();
-    assert!(!app.save_result(SaveAction::Save));
+    assert!(matches!(app.save_result(SaveAction::Save), SaveOutcome::Refused(_)));
     assert_eq!(std::fs::read(target).unwrap(), b"external");
     assert!(app.panels[app.reference].dirty);
 }
@@ -413,7 +413,7 @@ fn watch_rerender_replaces_the_gui_snapshot_and_copyable_patch() {
     let key = app.current_key();
     assert!(app.clipboard_diff().unwrap().contains("+original"));
     app.sync_watches(&ctx);
-    assert!(app.panels[1].watch, "{:?}", app.notice);
+    assert!(app.panels[1].watch, "{:?}", app.current_messages());
 
     // Probe the same registration until the backend is listening.
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -441,7 +441,7 @@ fn watch_rerender_replaces_the_gui_snapshot_and_copyable_patch() {
     }
     while !app.is_fresh() {
         app.poll();
-        assert!(Instant::now() < deadline, "worker never finished: {:?}", app.error);
+        assert!(Instant::now() < deadline, "worker never finished: {:?}", app.current_messages());
         std::thread::sleep(Duration::from_millis(5));
     }
     let patch = app.clipboard_diff().unwrap();
@@ -524,7 +524,7 @@ fn editor_identity_survives_reordering_and_resets_on_open_and_reload() {
 fn the_quit_prompt_can_preserve_a_previous_save_after_more_typing() {
     let dir = tempfile::tempdir().unwrap();
     let (mut app, target) = git_fixture(dir.path());
-    assert!(app.save_result(SaveAction::Save));
+    assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
     app.write_result(app.reference, "unsaved".into(), &egui::Context::default());
     let (ctx, screen) = modal_test_context();
     let mut output = ctx.run_ui(close_request(screen), |_| app.quit_guard(&ctx));
@@ -543,16 +543,18 @@ fn a_link_to_git_is_an_export_but_a_link_to_an_input_is_protected() {
     let (mut app, target) = git_fixture(dir.path());
     let copy = dir.path().join("link");
     std::os::unix::fs::symlink(&target, &copy).unwrap();
-    assert!(app.save_result_to(app.reference, copy.clone(), SaveAction::Export));
+    assert_eq!(app.save_result_to(app.reference, copy.clone(), SaveAction::Export), SaveOutcome::Saved);
     assert_eq!(std::fs::read(copy).unwrap(), b"first");
     assert_eq!(std::fs::read(&target).unwrap(), b"conflict");
     assert!(app.merge_unresolved());
     let protected = dir.path().join("input-link");
     std::os::unix::fs::symlink(dir.path().join("local"), &protected).unwrap();
-    assert!(!app.save_result_to(app.reference, protected.clone(), SaveAction::Export));
+    let refused = app.save_result_to(app.reference, protected.clone(), SaveAction::Export);
+    assert!(matches!(refused, SaveOutcome::Refused(_)));
     assert!(protected.is_symlink());
     assert_eq!(std::fs::read(protected).unwrap(), b"local");
-    assert!(!app.save_result_to(app.reference, dir.path().join("no-parent/copy"), SaveAction::Export));
+    let failed = app.save_result_to(app.reference, dir.path().join("no-parent/copy"), SaveAction::Export);
+    assert!(matches!(failed, SaveOutcome::Refused(_)));
     assert!(app.panels[app.reference].dirty);
     assert_eq!(std::fs::read(target).unwrap(), b"conflict");
 }
@@ -584,7 +586,7 @@ fn an_oversized_paste_preserves_the_focused_editor_and_document_version() {
     app_ui_test_pass(&mut app, &ctx, vec![egui::Event::Paste("x".repeat(MAX_PANEL_BYTES + 1))]);
     assert_eq!(app.panels[0].version(), version);
     assert_eq!(app.panels[0].text, "kept");
-    assert!(app.notice.as_deref().unwrap().contains("panel limit"));
+    message(&mut app, "panel limit");
     app.paste_into_new_panel(Some("é".repeat(MAX_PANEL_BYTES / 2 + 1)));
     assert!(app.panels[1].is_empty());
 }
@@ -594,10 +596,9 @@ fn a_big_manual_pair_drops_a_late_job_when_the_document_was_replaced() {
     let mut app = test_app();
     app.panels[0].replace("a".repeat(AUTO_RENDER_BYTES + 1));
     let old = app.current_key();
-    app.renders.simulate_running(old.clone(), Duration::ZERO);
     app.panels[1].replace("a different document".into());
     app.touch_panel(1);
-    app.renders.complete(Job::Done(rendered_for(old), Duration::ZERO));
+    app.renders.complete(&old, Ok(rendered_for(old.clone())));
     app.poll();
     assert!(app.shown_diff().is_none());
     assert!(app.renders.in_flight().is_none());
@@ -707,11 +708,10 @@ fn late_manual_render_after_panel_removal_cannot_poison_a_new_panel_slot() {
     app.panels[2].replace("candidate".into());
     app.show_candidate(2);
     let old = app.current_key();
-    app.renders.simulate_running(old.clone(), Duration::ZERO);
 
     app.remove_panel(1);
     assert_eq!(app.shown, 1);
-    app.renders.complete(Job::Done(rendered_for(old), Duration::ZERO));
+    app.renders.complete(&old, Ok(rendered_for(old.clone())));
     app.poll();
     assert!(app.renders.cache.is_empty());
     assert!(app.shown_diff().is_none());

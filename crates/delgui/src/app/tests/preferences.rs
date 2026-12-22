@@ -21,21 +21,21 @@ fn resuming_the_gitconfig_brings_the_toolbar_notice_and_presets_with_it() {
     app.handle_keys(&ctx, vec![Action::ToggleSideBySide]);
     assert!(!app.preferences.settings.inherit_gitconfig && !app.preferences.settings.side_by_side);
     assert!(app.preferences.features.is_empty(), "no preset applies without the gitconfig");
-    assert_eq!(app.notice.as_deref(), Some(VIEW_OVERRIDES_GITCONFIG));
+    assert_eq!(said(&mut app), [VIEW_OVERRIDES_GITCONFIG]);
 
     app.preferences.settings.inherit_gitconfig = true;
     app.resume_gitconfig();
     assert!(app.preferences.settings.side_by_side, "the toolbar must show the two columns delta will draw");
     assert!(app.effective_options().to_args().contains(&"--side-by-side".into()));
-    assert_eq!(app.notice, None, "the override notice is no longer true");
+    assert_eq!(app.current_messages(), [], "the override notice is no longer true");
     assert_eq!(app.preferences.features.iter().collect::<Vec<_>>(), ["blue-additions"]);
 
-    // Some other notice is not this one's to clear, and a first switch-on
+    // Some other message is not this one's to clear, and a first switch-on
     // with nothing set aside still starts from the gitconfig's own list.
     app.preferences.features.clear();
-    app.notice = Some("something else".into());
+    app.messages.report(About::Note, Tone::Info, "something else", None);
     app.resume_gitconfig();
-    assert_eq!(app.notice.as_deref(), Some("something else"));
+    assert_eq!(said(&mut app), ["something else"]);
     assert_eq!(app.preferences.features.iter().collect::<Vec<_>>(), ["plain"]);
 }
 
@@ -123,16 +123,12 @@ fn an_explicit_empty_feature_selection_survives_startup() {
 
 #[test]
 fn a_saved_feature_removed_from_gitconfig_is_disabled() {
-    let app = test_app_with_settings(Settings {
+    let mut app = test_app_with_settings(Settings {
         features: Some(vec!["delgui-test-feature-that-does-not-exist".into()]),
         ..Settings::default()
     });
     assert!(app.preferences.features.is_empty());
-    assert!(
-        app.notice
-            .as_deref()
-            .is_some_and(|notice| notice.contains("no longer defined"))
-    );
+    message(&mut app, "no longer defined");
 }
 
 #[test]

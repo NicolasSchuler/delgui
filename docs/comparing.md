@@ -126,10 +126,20 @@ filters. To share the complete text you assembled, use [Copy in the result panel
 
 ### When the diff is out of date
 
-**Re-rendering…** means delta is working. **Out of date** means the panels have changed.
-**Copy diff** waits until the comparison is current. Above 1 MB of combined input, click
-**Compare** after each edit. For **Reload failed** or **Render failed**, check the message
-and press <kbd>⌘Enter</kbd> or <kbd>Ctrl+Enter</kbd> to retry.
+**Re-rendering…** means delta is working. **Out of date** means the panels have changed, or
+that something failed and the message above the diff says what. **Copy diff** waits until the
+comparison is current. Above 1 MB of combined input, click **Compare** after each edit.
+
+### When something goes wrong
+
+A message above the diff gives the reason. If delgui can help, there is a button beside it,
+such as **Try again** or **Reload from disk**. The message goes away once the problem is
+solved, or when you dismiss it with **×**.
+
+You see the most important message first. **+2 more** opens the others, and **Read all** opens
+one that is too long for the window. If you dismiss a failure without solving it, the diff
+stays marked **Reload failed** or **Render failed**. Press <kbd>⌘Enter</kbd> or
+<kbd>Ctrl+Enter</kbd> to retry.
 
 ## Ignoring noise
 
@@ -147,7 +157,7 @@ difference. Choose **Differences only**, **Some context** (three lines on either
 
 For **Ignore lines matching**, every changed line in a block must match the regular
 expression. Confirm the pattern with Return or leave the field. If Git rejects it, the
-previous diff stays visible and a banner explains the error.
+previous diff stays visible and a message explains the error.
 
 The counter lists active filters, even when the panels look identical. They also affect
 **Copy diff**. When you [combine changes](combining.md), delgui temporarily disables all

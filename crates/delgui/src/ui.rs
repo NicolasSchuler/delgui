@@ -476,77 +476,187 @@ pub fn choice<T: PartialEq + Copy>(
     changed
 }
 
-#[derive(Clone, Copy)]
+/// How much a message matters. In order, so that messages can be sorted by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tone {
     Info,
-    Error,
     /// Something the user asked for did not happen. Never fatal, always
     /// dismissible, and never in place of the diff.
     Warning,
+    Error,
 }
 
-/// A dismissible strip above the content, never in place of it: a watcher that
-/// could not start is no reason to hide a perfectly good diff.
-pub fn banner(ui: &mut Ui, t: &Tokens, tone: Tone, text: &str) -> bool {
-    let (fill, edge, fg) = match tone {
-        Tone::Info => (t.surface_raised, t.border_strong, t.text_primary),
-        Tone::Error => (t.danger_quiet, t.danger, t.danger),
-        Tone::Warning => (t.surface_raised, t.warning, t.warning),
-    };
-    let mut dismissed = false;
-    // A path and an OS error can be much taller than a tiled window's diff.
-    // Keep that explanation scrollable and leave room for the comparison.
-    let message_height = (ui.available_height() * 0.5 - 16.0)
-        .max(ui.text_style_height(&TextStyle::Body))
-        .min(ui.text_style_height(&TextStyle::Body) * 3.0);
-    let response = Frame::new()
+impl Tone {
+    /// What a message of this tone is drawn on, outlined with and written in.
+    fn colours(self, t: &Tokens) -> (Color32, Color32, Color32) {
+        match self {
+            Self::Info => (t.surface_raised, t.border_strong, t.text_primary),
+            Self::Warning => (t.surface_raised, t.warning, t.warning),
+            Self::Error => (t.danger_quiet, t.danger, t.danger),
+        }
+    }
+}
+
+/// One message for [`banners`].
+#[derive(Clone, Copy)]
+pub struct Banner<'a> {
+    pub tone: Tone,
+    pub text: &'a str,
+    /// The button beside it, when the window can do something about it.
+    pub action: Option<&'a str>,
+}
+
+/// How a message was answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pressed {
+    Action,
+    Dismiss,
+}
+
+/// What there is to say about the content, above it and never in its place: a
+/// watcher that could not start is no reason to hide a perfectly good diff.
+///
+/// Every strip takes its height from the diff, so there is one, for the first
+/// message, of at most `rows` rows. A button in it opens the others, and also
+/// the whole of a message that did not fit. Returns which message was answered.
+pub fn banners(ui: &mut Ui, t: &Tokens, banners: &[Banner], rows: usize) -> Option<(usize, Pressed)> {
+    let (first, rest) = banners.split_first()?;
+    let (fill, edge, fg) = first.tone.colours(t);
+    let mut pressed = None;
+    Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0, edge))
         .corner_radius(radius::CONTROL)
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
-            egui::containers::Sides::new().shrink_left().show(
-                ui,
-                |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("message-details")
-                        .min_scrolled_height(0.0)
-                        .max_height(message_height)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
-                                node.set_role(scroll_region_role());
-                                node.set_label("Message details");
+            // The buttons follow the text, on screen and for the Tab key, so what
+            // they need is measured before either is placed.
+            let gap = ui.spacing().item_spacing.x;
+            let beside = |ui: &Ui, more: Option<&str>| -> f32 {
+                first.action.into_iter().chain(more).chain(["×"]).map(|label| gap + button_width(ui, label)).sum()
+            };
+            let width = ui.available_width();
+            let mut more = (!rest.is_empty()).then(|| format!("+{} more", rest.len()));
+            let mut text_width = width - beside(ui, more.as_deref());
+            let mut text = cut_to(ui, first.text, fg, text_width, rows);
+            if text.elided && more.is_none() {
+                more = Some("Read all".to_owned());
+                text_width = width - beside(ui, more.as_deref());
+                text = cut_to(ui, first.text, fg, text_width, rows);
+            }
+            let cut = text.elided;
+            let height = text.size().y.max(ui.spacing().interact_size.y)
+                .max(ui.text_style_height(&TextStyle::Body) + 2.0 * ui.spacing().button_padding.y);
+            let row = Layout::left_to_right(Align::Center);
+            ui.allocate_ui_with_layout(Vec2::new(width, height), row, |ui| {
+                ui.set_min_width(width);
+                ui.allocate_ui_with_layout(Vec2::new(text_width, height), row, |ui| {
+                    ui.set_min_size(Vec2::new(text_width, height));
+                    announce(&ui.label(text), first.text, first.tone);
+                });
+                // A button that is not there still counts, so that the next
+                // message has its × under the same id and the keyboard stays on it.
+                if let Some(action) = first.action {
+                    let button = Button::new(action).stroke(Stroke::new(1.0, edge)).corner_radius(radius::CONTROL);
+                    if ringed(ui, radius::CONTROL, |ui| ui.add(button)).clicked() {
+                        pressed = Some((0, Pressed::Action));
+                    }
+                } else {
+                    ui.skip_ahead_auto_ids(1);
+                }
+                if let Some(more) = &more {
+                    let button = ghost(ui, more);
+                    if !rest.is_empty() {
+                        let name = format!("{more} message{}", if rest.len() == 1 { "" } else { "s" });
+                        ui.ctx().accesskit_node_builder(button.id, |node| node.set_label(name));
+                    }
+                    pressed = pressed.or(message_list(&button, t, banners, usize::from(!cut)));
+                } else {
+                    ui.skip_ahead_auto_ids(1);
+                }
+                if icon(ui, "×", "Dismiss message", Some(fg)).on_hover_text("Dismiss message").clicked() {
+                    pressed = Some((0, Pressed::Dismiss));
+                }
+            });
+        });
+    pressed
+}
+
+/// The messages from number `from` on, each in full and with buttons of its own.
+fn message_list(button: &egui::Response, t: &Tokens, banners: &[Banner], from: usize) -> Option<(usize, Pressed)> {
+    let screen = button.ctx.content_rect();
+    let width = (screen.width() - 64.0).min(520.0);
+    let mut pressed = None;
+    egui::Popup::from_toggle_button_response(button)
+        .align(egui::RectAlign::BOTTOM_END)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        // Or the list itself is one more stop for the Tab key, without a name.
+        .sense(egui::Sense::hover())
+        .show(|ui| {
+            ui.set_width(width);
+            egui::ScrollArea::vertical().max_height(screen.height() * 0.5).show(ui, |ui| {
+                let list = ui.unique_id();
+                ui.ctx().accesskit_node_builder(list, |node| {
+                    node.set_role(scroll_region_role());
+                    node.set_label("Messages");
+                });
+                for (n, banner) in banners.iter().enumerate().skip(from) {
+                    if n > from {
+                        ui.separator();
+                    }
+                    ui.add(egui::Label::new(RichText::new(banner.text).color(banner.tone.colours(t).2)).wrap());
+                    ui.horizontal(|ui| {
+                        for (label, answer) in banner.action.map(|action| (action, Pressed::Action)).into_iter()
+                            .chain([("Dismiss", Pressed::Dismiss)])
+                        {
+                            let button = ghost(ui, label);
+                            // Several of these say the same, so each names its message.
+                            ui.ctx().accesskit_node_builder(button.id, |node| {
+                                node.set_label(format!("{label}: {}", banner.text));
                             });
-                            ui.add(egui::Label::new(RichText::new(text).color(fg)).wrap());
-                        });
-                },
-                |ui| {
-                    dismissed = icon(ui, "×", "Dismiss message", Some(fg))
-                        .on_hover_text("Dismiss message")
-                        .clicked();
-                },
-            );
-        })
-        .response;
-    response.ctx.accesskit_node_builder(response.id, |node| {
-        node.set_role(match tone {
-            Tone::Error => egui::accesskit::Role::Alert,
-            Tone::Info | Tone::Warning => egui::accesskit::Role::Status,
+                            if button.clicked() {
+                                pressed = Some((n, answer));
+                            }
+                        }
+                    });
+                }
+            });
+            if matches!(pressed, Some((_, Pressed::Action))) {
+                ui.close();
+            }
         });
-        node.set_label(text);
-        node.set_live(match tone {
-            Tone::Error => egui::accesskit::Live::Assertive,
-            Tone::Info | Tone::Warning => egui::accesskit::Live::Polite,
-        });
-    });
-    dismissed
+    pressed
+}
+
+/// `text` in at most `rows` rows, ending in "…" if it needs more. A line break
+/// would take a row for itself, so it is left to the full text.
+fn cut_to(ui: &Ui, text: &str, color: Color32, width: f32, rows: usize) -> std::sync::Arc<egui::Galley> {
+    let font = TextStyle::Body.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::simple(text.replace('\n', " "), font, color, width.max(0.0));
+    job.wrap.max_rows = rows;
+    // A path is one long word. Put off to a row that is not there, it would
+    // leave the only one half empty.
+    job.wrap.break_anywhere = rows == 1;
+    ui.fonts_mut(|fonts| fonts.layout_job(job))
+}
+
+/// The room a button with this label takes.
+fn button_width(ui: &Ui, label: &str) -> f32 {
+    let text = egui::WidgetText::from(label)
+        .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, TextStyle::Button);
+    (text.size().x + 2.0 * ui.spacing().button_padding.x).ceil().max(26.0)
 }
 
 /// Centred guidance for a region with nothing in it yet. A one-line hint in the
 /// top-left corner reads as a status message; this reads as an invitation.
 pub fn empty_state(ui: &mut Ui, t: &Tokens, title: &str, body: &str, rows: &[(&str, &str)]) {
-    let _ = empty_state_scroll(ui, t, title, body, rows, None, None);
+    let _ = empty_state_scroll(ui, t, title, body, Guidance { rows, ..Default::default() });
+}
+
+/// `empty_state` for something that did not work, with a button for the one thing
+/// to do about it and the button's shortcut. True on the frame it is clicked.
+pub fn failed_state(ui: &mut Ui, t: &Tokens, title: &str, body: &str, action: (&str, &str)) -> bool {
+    empty_state_scroll(ui, t, title, body, Guidance { action: Some(action), ..Default::default() }).inner.2
 }
 
 /// The first-run screen: `empty_state` with one more row whose description is a
@@ -564,7 +674,18 @@ pub fn getting_started(
     link: (&str, &str),
     tip: &str,
 ) -> bool {
-    empty_state_scroll(ui, t, title, body, rows, Some(link), Some(tip)).inner.2
+    let guidance = Guidance { rows, link: Some(link), tip: Some(tip), action: None };
+    empty_state_scroll(ui, t, title, body, guidance).inner.2
+}
+
+/// What an empty region offers below its title and sentence.
+#[derive(Default)]
+struct Guidance<'a> {
+    /// A button and its shortcut.
+    action: Option<(&'a str, &'a str)>,
+    rows: &'a [(&'a str, &'a str)],
+    link: Option<(&'a str, &'a str)>,
+    tip: Option<&'a str>,
 }
 
 const GUIDANCE_COMPACT_HEIGHT: f32 = 320.0;
@@ -588,12 +709,18 @@ fn empty_state_scroll(
     t: &Tokens,
     title: &str,
     body: &str,
-    rows: &[(&str, &str)],
-    link: Option<(&str, &str)>,
-    tip: Option<&str>,
+    guidance: Guidance,
 ) -> egui::scroll_area::ScrollAreaOutput<(egui::Rect, egui::Rect, bool)> {
+    let Guidance { action, rows, link, tip } = guidance;
+    // With a button this is about a failure, and nothing else reports it.
+    let failure = action.is_some().then(|| format!("{title}. {body}"));
     let viewport_height = ui.available_height();
-    let top_space = guidance_top_space(viewport_height);
+    // Where there is little room, a button is worth more than the space above it.
+    let top_space = if action.is_some() && viewport_height < GUIDANCE_COMPACT_HEIGHT {
+        GUIDANCE_COMPACT_TOP
+    } else {
+        guidance_top_space(viewport_height)
+    };
     let content_width = ui.available_width();
     egui::ScrollArea::vertical()
         .id_salt("empty-state-scroll")
@@ -612,10 +739,16 @@ fn empty_state_scroll(
                 ui.add_space(top_space);
                 let title = ui.label(heading(t, title)).rect;
                 ui.add_space(6.0);
-                let body = ui
-                    .label(RichText::new(body).color(t.text_secondary))
-                    .rect;
+                let reason = ui.label(RichText::new(body).color(t.text_secondary));
+                if let Some(failure) = &failure {
+                    announce(&reason, failure, Tone::Error);
+                }
+                let body = reason.rect;
                 let mut clicked = false;
+                if let Some((action, shortcut)) = action {
+                    ui.add_space(16.0);
+                    clicked = primary(ui, t, action, shortcut, true);
+                }
                 if !rows.is_empty() || link.is_some() {
                     ui.add_space(16.0);
                     let key_cell = |ui: &mut Ui, key: &str| {
@@ -944,12 +1077,23 @@ pub fn section(ui: &mut Ui, t: &Tokens, title: &str) {
 /// when focus stays on the button that caused it.
 pub fn status(ui: &mut Ui, text: &str, color: Color32) -> egui::Response {
     let response = ui.label(small(text).color(color));
-    response.ctx.accesskit_node_builder(response.id, |node| {
-        node.set_role(egui::accesskit::Role::Status);
-        node.set_label(text);
-        node.set_live(egui::accesskit::Live::Polite);
-    });
+    announce(&response, text, Tone::Info);
     response
+}
+
+/// Have assistive technology read this out as soon as the label is drawn,
+/// wherever the focus is. macOS reads the value, the other platforms the name.
+pub fn announce(label: &egui::Response, text: &str, tone: Tone) {
+    let (role, live) = match tone {
+        Tone::Error => (egui::accesskit::Role::Alert, egui::accesskit::Live::Assertive),
+        Tone::Info | Tone::Warning => (egui::accesskit::Role::Status, egui::accesskit::Live::Polite),
+    };
+    label.ctx.accesskit_node_builder(label.id, |node| {
+        node.set_role(role);
+        node.set_label(text);
+        node.set_value(text);
+        node.set_live(live);
+    });
 }
 
 #[cfg(test)]
@@ -1057,35 +1201,47 @@ mod tests {
         output.textures_delta.clear();
     }
 
+    /// The strip takes its height from the diff, so it keeps to the rows it was
+    /// given and offers the rest of the message behind a button.
     #[test]
-    fn long_error_keeps_dismiss_and_the_comparison_inside_a_short_view() {
-        for ui_pt in [13.0, 20.0] {
+    fn a_long_message_keeps_to_its_rows_and_its_buttons_stay_in_view() {
+        let long = format!(
+            "Could not read /tmp/{}notes.txt: No such file. The last version that could be read is still shown.",
+            "long-directory-name/".repeat(24),
+        );
+        for (ui_pt, rows) in [(13.0, 1), (13.0, 3), (20.0, 1), (20.0, 2)] {
             let ctx = test_ctx(ui_pt);
             ctx.enable_accesskit();
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(688.0, 120.0));
-            let message = format!(
-                "Panel A could not reload: Could not read /tmp/{}: No such file. The previous snapshot is still shown; retry Reload from disk when the file is available.",
-                "long-directory-name/".repeat(18),
-            );
-            for _ in 0..3 {
-                let mut output = ctx.run_ui(egui::RawInput {
-                    screen_rect: Some(screen),
-                    ..Default::default()
-                }, |ui| {
-                    banner(ui, &Tokens::light(), Tone::Error, &message);
-                    let diff = ui.label("Comparison remains reachable");
-                    assert!(screen.contains_rect(diff.rect), "comparison clipped: {:?}", diff.rect);
-                    assert!(diff.rect.top() <= 72.0, "message exceeded its half-view budget: {:?}", diff.rect);
-                });
-                let update = output.platform_output.accesskit_update.as_ref().unwrap();
-                let dismiss = update.nodes.iter().find(|(_, n)| n.label() == Some("Dismiss message"))
-                    .expect("dismiss action").1.bounds().unwrap();
-                assert!(dismiss.x0 >= 0.0 && dismiss.x1 <= 688.0);
-                assert!(dismiss.y0 >= 0.0 && dismiss.y1 <= 120.0);
-                assert!(update.nodes.iter().any(|(_, n)| n.role() == scroll_region_role()
-                    && n.label() == Some("Message details")));
-                output.textures_delta.clear();
-            }
+            let banner = Banner { tone: Tone::Error, text: &long, action: Some("Reload from disk") };
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            }, |ui| {
+                let top = ui.cursor().top();
+                assert_eq!(banners(ui, &Tokens::light(), &[banner], rows), None);
+                let height = ui.cursor().top() - top - ui.spacing().item_spacing.y;
+                let text = rows as f32 * ui.text_style_height(&TextStyle::Body);
+                let button = ui.text_style_height(&TextStyle::Button) + 2.0 * ui.spacing().button_padding.y;
+                assert!(height <= text.max(button) + 20.0, "{height} for {rows} rows at {ui_pt} pt");
+                assert!(screen.contains_rect(ui.label("the diff").rect), "nothing is left for the diff");
+            });
+            let update = output.platform_output.accesskit_update.as_ref().unwrap();
+            let bounds = |label: &str| update.nodes.iter().find(|(_, node)| node.label() == Some(label))
+                .unwrap_or_else(|| panic!("no {label:?}")).1.bounds().unwrap();
+            // Announced everywhere: macOS reads the value, the others the name.
+            let (_, text) = update.nodes.iter().find(|(_, node)| node.live() == Some(egui::accesskit::Live::Assertive))
+                .expect("an announcement");
+            assert_eq!((text.label(), text.value()), (Some(&*long), Some(&*long)));
+            let buttons = ["Reload from disk", "Read all", "Dismiss message"].map(bounds);
+            assert!(buttons.is_sorted_by(|a, b| a.x1 <= b.x0), "{buttons:?}");
+            assert!(buttons.iter().all(|b| b.x0 >= 0.0 && b.x1 <= 688.0 && b.y0 >= 0.0 && b.y1 <= 120.0), "{buttons:?}");
+            let end = output.shapes.iter().find_map(|drawn| match &drawn.shape {
+                egui::Shape::Text(text) if text.galley.elided => Some(text.visual_bounding_rect().right()),
+                _ => None,
+            }).expect("a text that was cut");
+            assert!(rows > 1 || buttons[0].x0 as f32 - end < 30.0, "{ui_pt} pt: the row ends at {end}: {buttons:?}");
+            output.textures_delta.clear();
         }
     }
 
@@ -1126,9 +1282,12 @@ mod tests {
                         &t,
                         "Nothing to compare yet",
                         "Load content into two panels to begin.",
-                        &rows,
-                        Some(("⌘/", "show shortcuts")),
-                        Some("Click a panel's letter to make it the baseline."),
+                        Guidance {
+                            rows: &rows,
+                            link: Some(("⌘/", "show shortcuts")),
+                            tip: Some("Click a panel's letter to make it the baseline."),
+                            action: None,
+                        },
                     );
                     assert_eq!(output.id, expected_id);
                     output

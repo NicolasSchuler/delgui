@@ -160,12 +160,8 @@ fn shoot(theme: ThemeChoice, scene: Scene) -> Harness<'static, App> {
             app
         });
     settle(&mut harness);
+    assert_eq!(harness.state_mut().current_messages(), [], "a message would be in the picture");
     let app = harness.state();
-    assert_eq!(
-        (app.error.as_deref(), app.startup_error.as_deref(), app.notice.as_deref()),
-        (None, None, None),
-        "a banner would be in the picture",
-    );
     // delta ends a wrapped line with ↵, or with ↴ when the overflow is short
     // enough to be right-aligned on the row below -- which is how a window a
     // column too narrow wraps.
@@ -190,7 +186,7 @@ fn settle(harness: &mut Harness<'static, App>) {
     loop {
         harness.step();
         let app = harness.state();
-        assert!(app.renders.failed.is_none(), "delta failed: {:?}", app.error);
+        assert_eq!(app.renders.failure(&app.current_key()), None, "delta failed");
         if settled(app) {
             break;
         }

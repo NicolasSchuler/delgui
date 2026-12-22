@@ -192,7 +192,7 @@ fn a_long_panel_name_leaves_every_header_item_inside_the_card() {
 
 #[test]
 fn panel_header_distinguishes_active_paused_and_failed_follow() {
-    for (watch, edited, disk_stale, label) in [
+    for (watch, edited, unreadable, label) in [
         (false, false, false, None),
         (true, false, false, Some("FOLLOWING")),
         (true, true, false, Some("FOLLOW PAUSED")),
@@ -202,7 +202,7 @@ fn panel_header_distinguishes_active_paused_and_failed_follow() {
         app.panels[1] = file_panel("saved text");
         app.panels[1].watch = watch;
         app.panels[1].edited = edited;
-        app.panels[1].disk_stale = disk_stale;
+        app.panels[1].disk_stale = unreadable.then(|| "Could not read it.".into());
         let (ctx, screen) = modal_test_context();
         let mut output = ctx.run_ui(screen_input(screen), |ui| app.panel_row(ui, &ctx));
         output.textures_delta.clear();

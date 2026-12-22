@@ -74,7 +74,7 @@ fn under_git_mergetool(resolve: impl FnOnce([PathBuf; 4]) -> i32) -> (tempfile::
 }
 
 /// The window `git mergetool` opens, and what it will tell Git.
-fn mergetool([base, local, remote, merged]: [PathBuf; 4]) -> (Window, Arc<AtomicBool>) {
+pub(super) fn mergetool([base, local, remote, merged]: [PathBuf; 4]) -> (Window, Arc<AtomicBool>) {
     let resolved = Arc::new(AtomicBool::new(false));
     let window = open(plain(), Launch {
         files: vec![base, local, remote],

@@ -37,6 +37,18 @@ fn malformed_merges_fail_before_dependency_discovery() {
     }
 }
 
+/// The whole help would push the one line that matters off the screen.
+#[test]
+fn a_usage_error_names_the_mistake_and_the_way_to_the_help() {
+    let output = without_dependencies(&["--wach", "a.txt", "b.txt"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "delgui: unknown option --wach\nRun `delgui --help` for usage.\n",
+    );
+}
+
 fn isolated(program: &str, repo: &Path) -> Command {
     let mut command = Command::new(program);
     command.current_dir(repo).env_clear()

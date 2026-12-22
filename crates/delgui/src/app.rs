@@ -6,6 +6,7 @@ mod document;
 mod files;
 mod follow;
 mod merge_session;
+mod messages;
 mod navigation;
 mod preferences;
 mod reader_tree;
@@ -13,7 +14,6 @@ mod render_controller;
 mod result;
 mod settings_view;
 
-use std::collections::BTreeSet;
 #[cfg(test)]
 use std::fs::File;
 use std::ops::Range;
@@ -34,20 +34,21 @@ use delgui_core::{Input, Line, delta::Cancel, merge};
 use egui::{Align, Color32, Frame, Key, Layout, Margin, RichText, Stroke, TextStyle, Vec2};
 
 use dialogs::Dialog;
-use document::{DocumentId, Panel};
+use document::{DocumentId, Edit, Panel, Reload};
 use files::{
     ReadFailure, SavedFileStamp, atomic_write, matches_snapshot, paths_refer_to_same_file,
     read_panel_text, same_entry, saved_file_stamp,
 };
 use follow::Following;
-use merge_session::{MergeSession, SaveAction};
+use merge_session::{MergeSession, SaveAction, SaveOutcome};
+use messages::{About, Message, Messages, Remedy};
 use navigation::Navigation;
 use preferences::{Languages, Preferences, render_context};
 pub(crate) use preferences::render_options;
-use render_controller::{Cached, RenderController, RenderKey, Update, comparison_mode};
+use render_controller::{Cached, RenderController, RenderKey, comparison_mode};
 #[cfg(test)]
-use render_controller::{Job, describe_render_failure, render_job};
-use result::ResultState;
+use render_controller::{describe_render_failure, render_job};
+use result::{NotTaken, ResultState};
 
 use crate::desktop;
 use crate::fonts::{self, Face, Family, Probe};
@@ -56,7 +57,7 @@ use crate::keys::{self, Action};
 use crate::render::{self, Palette};
 use crate::settings::{Context, ResultPlacement, Settings};
 use crate::theme::{Tokens, radius};
-use crate::ui;
+use crate::ui::{self, Tone};
 
 /// Beyond this, delta itself becomes the bottleneck: two 2 MB panels took it
 /// about 1 s with 5% of their lines changed and about 4 s with two thirds, and
@@ -229,6 +230,11 @@ fn tagged_file_name(path: &Path, tag: &str) -> String {
         Some(ext) => format!("{stem}.{tag}.{}", ext.to_string_lossy()),
         None => format!("{stem}.{tag}"),
     }
+}
+
+/// The last part of `path`, for a sentence about a file that is on screen.
+fn short_name(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())
 }
 
 /// What a launch says about the files it had no panel for.
@@ -425,12 +431,7 @@ pub struct App {
     prepared: Option<PreparedDiff>,
     /// Matches belong to the prepared layout and current query, not to a frame.
     find_matches: Option<(String, Vec<usize>)>,
-    error: Option<String>,
-    startup_error: Option<String>,
-    notice: Option<String>,
-    /// Every warning delta has printed during a successful render this session
-    /// that has already been shown, so each is shown once.
-    reported_warnings: BTreeSet<String>,
+    messages: Messages,
 
     columns: usize,
     pending_resize: Option<Instant>,
@@ -458,7 +459,6 @@ pub struct App {
     /// things: where a save goes, and what the process exit means.
     mergetool: Option<MergeSession>,
     mergetool_load_failed: bool,
-    dismissed_merge_status: Option<String>,
     /// Where each hunk is drawn, as (top, height) relative to the start of the
     /// diff's content, so a take can put the viewport back where it was and
     /// Previous and Next difference know where to go. Arithmetic on the prepared
@@ -566,11 +566,11 @@ impl App {
         // made, and has to win over the stale value still in the file.
         let last_saved = settings_before_repairs.unwrap_or_else(|| settings.clone());
         let mut panels = vec![Panel::empty(), Panel::empty()];
-        let mut error = None;
+        let mut messages = Messages::default();
         let mut mergetool_load_failed = false;
         if let Some(text) = preload {
             if text.len() > MAX_PANEL_BYTES {
-                error = Some(panel_limit_notice());
+                messages.too_large();
             } else {
                 panels[0].replace(text);
             }
@@ -586,6 +586,10 @@ impl App {
         let git_diff = mergetool.is_none() && next_file_slot == 0 && files.len() == 2
             && std::env::var_os("GIT_DIFF_PATH_COUNTER").is_some()
             && std::env::var_os("GIT_DIFF_PATH_TOTAL").is_some();
+        // `git difftool --dir-diff` hands over two folders. Each would be
+        // reported alone as "is a folder", which says nothing about the pair or
+        // about the flag that caused it, so the pair gets its own sentence.
+        let two_folders = mergetool.is_none() && files.len() == 2 && files.iter().all(|f| f.is_dir());
         for (n, f) in files.iter().enumerate() {
             let slot = if mergetool.is_some() {
                 while panels.len() <= n {
@@ -596,7 +600,7 @@ impl App {
                 let slot = next_file_slot;
                 next_file_slot += 1;
                 if slot >= MAX_PANELS {
-                    error.get_or_insert(not_loaded_notice(&files[n..]));
+                    messages.report(About::Note, Tone::Error, not_loaded_notice(&files[n..]), None);
                     break;
                 }
                 while panels.len() <= slot {
@@ -611,20 +615,17 @@ impl App {
             };
             if let Err(e) = bound {
                 mergetool_load_failed |= mergetool.is_some();
-                error.get_or_insert(e);
+                if !two_folders {
+                    messages.report(About::Open(panels[slot].id()), Tone::Error, e, None);
+                }
             }
             panels[slot].version_of = mergetool.as_ref().map(|tool| tool.merged.clone());
             panels[slot].watch = watch && panels[slot].path.is_some();
         }
-        // `git difftool --dir-diff` hands over two folders. Each would be
-        // reported alone as "is a folder", which says nothing about the pair or
-        // about the flag that caused it, so the pair gets its own sentence.
-        if mergetool.is_none() && files.len() == 2 && files.iter().all(|f| f.is_dir()) {
-            error = Some(
-                "Both arguments are folders. delgui compares one pair of files at a time; \
-                 from Git, run git difftool without --dir-diff."
-                    .into(),
-            );
+        if two_folders {
+            let text = "Both arguments are folders. delgui compares one pair of files at a time; \
+                        from Git, run git difftool without --dir-diff.";
+            messages.report(About::Open(panels[0].id()), Tone::Error, text, None);
         }
         let mergetool = mergetool.map(MergeSession::open);
         // An explicitly opened empty file is still an input. Only untouched
@@ -639,16 +640,19 @@ impl App {
             settings.ui_pt,
             settings.mono_pt,
         );
+        if paste_skipped {
+            let text = "The clipboard held no text, so --paste was skipped.";
+            messages.report(About::Paste, Tone::Warning, text, None);
+        }
         let mut startup_notices = load_notices;
         if let Some(Err(message)) = &hotkey {
             startup_notices.push(message.clone());
         }
-        if paste_skipped {
-            startup_notices.push("The clipboard held no text, so --paste was skipped.".into());
-        }
         let show_settings = settings.settings_open;
         let preferences = Preferences::load(settings, themes, gitconfig, &mut startup_notices);
-        let notice = (!startup_notices.is_empty()).then(|| startup_notices.join(" "));
+        for notice in startup_notices {
+            messages.report(About::Note, Tone::Warning, notice, None);
+        }
 
         // Enumerating installed fonts takes a few hundred milliseconds warm and
         // considerably longer cold. Start it on the first frame the Settings
@@ -680,10 +684,7 @@ impl App {
             renders: RenderController::new(),
             prepared: None,
             find_matches: None,
-            error: None,
-            startup_error: error,
-            notice,
-            reported_warnings: BTreeSet::new(),
+            messages,
             columns: 120,
             pending_resize: None,
             pending_edit: None,
@@ -719,14 +720,8 @@ impl App {
             last_saved,
             mergetool,
             mergetool_load_failed,
-            dismissed_merge_status: None,
         };
-        if app.mergetool_load_failed {
-            let error = app.startup_error.take().unwrap_or_default();
-            app.startup_error = Some(format!(
-                "{error} Git merge cannot continue with an unreadable input. Close this window and retry; the conflict will remain unresolved."
-            ));
-        } else if combine || app.mergetool.is_some() {
+        if !app.mergetool_load_failed && (combine || app.mergetool.is_some()) {
             // Seeded from the first panel, which is the one `--combine a.rs b.rs`
             // names first and the likeliest starting point -- and, under
             // `--mergetool`, git's common ancestor. Starting from the ancestor
@@ -862,7 +857,6 @@ impl App {
     /// Record that panel contents changed, invalidating cached diffs.
     fn touch(&mut self) {
         self.revision += 1;
-        self.renders.failed = None;
     }
 
     fn touch_panel(&mut self, i: usize) {
@@ -872,7 +866,6 @@ impl App {
                 self.result.changed(panel);
             }
         }
-        self.renders.failed = None;
         self.renders.retain_documents(&self.panels);
         self.sync_navigation();
     }
@@ -880,6 +873,7 @@ impl App {
     /// Same, for a change that arrived one keystroke at a time.
     fn touch_edit(&mut self, i: usize) {
         self.touch_panel(i);
+        self.messages.settle(&About::Paste);
         self.pending_edit = Some(Instant::now());
     }
 
@@ -904,13 +898,12 @@ impl App {
             return;
         }
         let key = self.current_key();
-        // A render of the preserved snapshot cannot recover a failed reload.
-        // It also must not clear that failure's actionable banner. A side that
-        // is not text has no snapshot at all, only an empty buffer standing in.
+        // A side that is not text has no snapshot at all, only an empty buffer
+        // standing in. A file that can no longer be read has the last one that
+        // was read: its diff still follows the view, and `is_fresh` keeps it
+        // marked as out of date.
         let (reference, shown) = self.pair();
-        if self.panels[reference].disk_stale || self.panels[shown].disk_stale
-            || self.pair_not_text().is_some()
-        {
+        if self.pair_not_text().is_some() {
             self.renders.requested = false;
             return;
         }
@@ -919,15 +912,15 @@ impl App {
         }
         for i in [reference, shown] {
             if self.panels[i].text.len() > MAX_PANEL_BYTES {
-                self.renders.failure = Some(format!(
+                let reason = format!(
                     "Panel {} holds {:.1} MB. delgui stops at {} MB because delta can take \
                      seconds per megabyte when much of it differs, and produces seven times \
                      its input in styled output.",
                     title(i),
                     self.panels[i].text.len() as f64 / 1e6,
                     MAX_PANEL_BYTES / 1_000_000
-                ));
-                self.renders.failed = Some(key);
+                );
+                self.renders.fail(key, reason);
                 return;
             }
         }
@@ -939,25 +932,27 @@ impl App {
     /// Also re-reads the active pair: a file can change on disk without anything
     /// in the app noticing, but an unrelated broken panel must not block A vs B.
     fn compare_now(&mut self, ctx: &egui::Context) {
+        self.messages.reopen();
         if self.mergetool_load_failed {
-            self.notice = Some("Git merge inputs did not load. Close this window and retry the merge.".into());
             return;
         }
         let (reference, shown) = self.pair();
         for i in [reference, shown] {
-            if !self.panels[i].edited && self.panels[i].path.is_some() {
-                if let Err(e) = self.panels[i].reload() {
-                    self.panels[i].disk_stale = true;
-                    self.error = Some(e);
-                    return;
-                }
+            if !self.panels[i].edited && self.panels[i].path.is_some()
+                && self.panels[i].reload() != Reload::Failed
+            {
                 self.touch_panel(i);
             }
+        }
+        // Nothing to read again and nothing changed, as with two pasted texts.
+        // The button was pressed all the same, and must not look dead.
+        if self.renders.current(&self.current_key()).is_some() {
+            self.touch();
         }
         // Automatic scheduling suppresses a key that has already failed so a
         // transient delta error cannot spin. Compare is the explicit retry
         // path, so it must be allowed to try that same key exactly once.
-        self.renders.failed = None;
+        self.renders.forget_failure();
         self.compared = true;
         self.pending_edit = None;
         self.renders.requested = true;
@@ -965,45 +960,13 @@ impl App {
     }
 
     fn poll(&mut self) {
-        let key = self.current_key();
-        while let Some(update) = self.renders.poll(&key, self.auto_renders()) {
-            match update {
-                Update::Display { panel, warnings, problem } => {
-                    if panel == self.shown {
-                        self.navigation.restore_offset = self.navigation.pending_offset.take();
-                    }
-                    if problem.is_some() {
-                        self.notice = problem;
-                    }
-                    self.report_delta_warnings(&warnings);
-                }
-                Update::Error(error) => self.renders.failure = Some(error),
-            }
+        let Some(panel) = self.renders.poll(&self.current_key(), self.auto_renders()) else { return };
+        if panel == self.shown {
+            self.navigation.restore_offset = self.navigation.pending_offset.take();
         }
-    }
-
-    /// Put what delta said during a successful render in front of the user,
-    /// once per distinct text.
-    ///
-    /// Once, because delta says it again on every render -- each keystroke --
-    /// and a notice that returns the moment it is dismissed is not dismissible.
-    /// Appended to a notice already up rather than replacing it, since the one
-    /// there may be the reason a take control is missing.
-    fn report_delta_warnings(&mut self, warnings: &[String]) {
-        let fresh: Vec<&String> = warnings
-            .iter()
-            .filter(|warning| self.reported_warnings.insert((*warning).clone()))
-            .collect();
-        if fresh.is_empty() {
-            return;
+        if self.is_fresh() {
+            self.messages.settle(&About::Take);
         }
-        eprintln!("delgui: delta rendered with {} warning(s)", fresh.len());
-        let said = fresh.iter().map(|warning| warning.as_str()).collect::<Vec<_>>().join(" ");
-        let text = format!("delta rendered this with a warning: {said}");
-        self.notice = Some(match self.notice.take() {
-            Some(existing) => format!("{existing} {text}"),
-            None => text,
-        });
     }
 
     fn shown_diff(&self) -> Option<&Cached> {
@@ -1043,7 +1006,7 @@ impl App {
     /// Whether what is on screen was rendered from what is in the panels now.
     fn is_fresh(&self) -> bool {
         let (reference, shown) = self.pair();
-        if self.panels[reference].disk_stale || self.panels[shown].disk_stale
+        if self.panels[reference].disk_stale.is_some() || self.panels[shown].disk_stale.is_some()
             || self.pair_not_text().is_some()
         {
             return false;
@@ -1231,15 +1194,13 @@ impl App {
 
     fn paste_into_new_panel(&mut self, text: Option<String>) {
         let Some(text) = text else {
-            self.notice = Some(
-                "The clipboard holds no text. delgui compares text; images and files \
-                 have to be dropped onto a panel instead."
-                    .into(),
-            );
+            let text = "The clipboard holds no text. delgui compares text; images and files \
+                        have to be dropped onto a panel instead.";
+            self.messages.report(About::Paste, Tone::Warning, text, None);
             return;
         };
         if text.len() > MAX_PANEL_BYTES {
-            self.notice = Some(panel_limit_notice());
+            self.messages.too_large();
             return;
         }
         let slot = match self.panels.iter().position(Panel::is_empty) {
@@ -1251,14 +1212,16 @@ impl App {
             // Never destroy: the hotkey fires from other applications, where
             // overwriting a panel would happen out of sight.
             None => {
-                self.notice = Some(format!(
+                let text = format!(
                     "All {MAX_PANELS} panels are full. Clear one from its ⋯ menu, or remove a panel."
-                ));
+                );
+                self.messages.report(About::RoomForText, Tone::Warning, text, None);
                 return;
             }
         };
         self.panels[slot].replace(text);
         self.touch_panel(slot);
+        self.messages.settle(&About::Paste);
         if slot != self.reference {
             self.show_candidate(slot);
         }
@@ -1277,7 +1240,6 @@ impl App {
     /// nothing has been rendered against it yet.
     fn start_result(&mut self, seed: Option<usize>) {
         if self.mergetool_load_failed {
-            self.notice = Some("Git merge inputs did not load. Close this window and retry the merge.".into());
             return;
         }
         let (slot, created) = match self.result_panel() {
@@ -1287,9 +1249,8 @@ impl App {
                 (self.panels.len() - 1, true)
             }
             None => {
-                self.notice = Some(format!(
-                    "All {MAX_PANELS} panels are in use. Remove one from its ⋯ menu first."
-                ));
+                let text = format!("All {MAX_PANELS} panels are in use. Remove one from its ⋯ menu first.");
+                self.messages.report(About::RoomForResult, Tone::Warning, text, None);
                 return;
             }
         };
@@ -1347,7 +1308,7 @@ impl App {
         // Every caller, including a click delivered after a panel changed,
         // must prove the ranges still describe the two documents we splice.
         if !self.merging() || !self.is_fresh() {
-            self.notice = Some("The comparison changed. Compare again before taking a difference.".into());
+            self.refuse_take(NotTaken::Outdated);
             return;
         }
         let (reference, shown) = self.pair();
@@ -1362,7 +1323,7 @@ impl App {
         let text = match self.result.take(&self.panels[reference], &self.panels[shown], &hunk) {
             Ok(text) => text,
             Err(reason) => {
-                self.notice = Some(reason);
+                self.refuse_take(reason);
                 return;
             }
         };
@@ -1372,6 +1333,17 @@ impl App {
         self.write_result(reference, text, ctx);
         self.renders.requested = true;
         self.schedule(ctx);
+    }
+
+    fn refuse_take(&mut self, reason: NotTaken) {
+        let (text, remedy) = match reason {
+            NotTaken::Outdated => {
+                let text = "The comparison changed. Compare again before taking a difference.";
+                (text.into(), Some(Remedy::CompareAgain))
+            }
+            NotTaken::TooLarge => (panel_limit_notice(), None),
+        };
+        self.messages.report(About::Take, Tone::Warning, text, remedy);
     }
 
     /// Replace the result's text from outside its own text field.
@@ -1422,7 +1394,7 @@ impl App {
                 self.schedule(ctx);
             }
             Ok(None) => {}
-            Err(reason) => self.notice = Some(reason.into()),
+            Err(reason) => self.messages.report(About::Take, Tone::Warning, reason, None),
         }
     }
 
@@ -1445,18 +1417,17 @@ impl App {
     }
 
     /// Choose a destination, then guard it before writing the result.
-    fn save_result(&mut self, action: SaveAction) -> bool {
+    ///
+    /// A refusal is among the messages when this returns. A question that waits
+    /// for the save is in front of them, so it is also told the reason.
+    fn save_result(&mut self, action: SaveAction) -> SaveOutcome {
         if self.mergetool_load_failed {
-            self.error = Some("Git merge inputs did not load. Nothing was saved; close this window and retry the merge.".into());
-            return false;
+            return self.refuse_merge_save();
         }
         let Some(i) = self.result_panel() else {
-            self.notice = Some(
-                "There is no result to save yet. Combine… under the diff starts one from any \
-                 panel."
-                    .into(),
-            );
-            return false;
+            let text = "There is no result to save yet. Combine… under the diff starts one from any panel.";
+            self.messages.report(About::NoResult, Tone::Warning, text, None);
+            return SaveOutcome::Refused(text.into());
         };
         // Git named the destination when it launched us, so the first ⌘S has
         // somewhere to go without asking. Save as… still asks, which is the way
@@ -1466,7 +1437,7 @@ impl App {
             Some(p) if action == SaveAction::Save => p,
             _ => {
                 let (name, folder) = self.save_dialog_start(i);
-                let Some(path) = desktop::choose_destination(name, folder) else { return false };
+                let Some(path) = desktop::choose_destination(name, folder) else { return SaveOutcome::Cancelled };
                 path
             }
         };
@@ -1483,21 +1454,37 @@ impl App {
         i: usize,
         path: PathBuf,
         action: SaveAction,
-    ) -> bool {
+    ) -> SaveOutcome {
         if self.seed_save_needs_confirmation(i)
             && self.mergetool.as_ref().is_some_and(|tool| same_entry(&path, &tool.merged))
         {
             self.confirm_unchanged_save(path, action);
-            return false;
+            return SaveOutcome::NeedsConfirmation;
         }
         self.write_result_to(i, path, action)
     }
 
-    fn write_result_to(&mut self, i: usize, path: PathBuf, action: SaveAction) -> bool {
+    fn refuse_merge_save(&mut self) -> SaveOutcome {
+        let text = "A file from Git could not be read, so nothing was saved. Close the window and start \
+                    git mergetool again.";
+        self.messages.report(About::NoResult, Tone::Error, text, Some(Remedy::CloseWindow));
+        SaveOutcome::Refused(text.into())
+    }
+
+    fn refuse_save(&mut self, about: About, reason: String) -> SaveOutcome {
+        self.messages.report(about, Tone::Error, reason.clone(), Some(Remedy::SaveElsewhere));
+        SaveOutcome::Refused(reason)
+    }
+
+    fn write_result_to(&mut self, i: usize, path: PathBuf, action: SaveAction) -> SaveOutcome {
         if self.mergetool_load_failed {
-            self.error = Some("Git merge inputs did not load. Nothing was saved; close this window and retry the merge.".into());
-            return false;
+            return self.refuse_merge_save();
         }
+        // A copy beside Git's file saves nothing for Git, so the two succeed and
+        // fail apart from each other.
+        let export_only = self.mergetool.as_ref().is_some_and(|tool| !same_entry(&path, &tool.merged));
+        let document = self.panels[i].id();
+        let about = if export_only { About::Export(document) } else { About::Save(document) };
         // Saving over an input would leave that panel showing text the file no
         // longer holds, and take the difference it was there to show with it.
         if let Some(j) = self.panels.iter().position(|p| {
@@ -1505,36 +1492,25 @@ impl App {
                 .as_ref()
                 .is_some_and(|input| paths_refer_to_same_file(input, &path))
         }) {
-            self.error = Some(format!(
+            return self.refuse_save(about, format!(
                 "{} is open in panel {}. Saving over it would replace what you are comparing \
                  against — choose another name.",
                 path.display(),
                 title(j)
             ));
-            return false;
         }
-        let export_only = self.mergetool.as_ref().is_some_and(|tool| !same_entry(&path, &tool.merged));
         if action == SaveAction::Save && let Some(refusal) = self.plain_save_refusal(i, &path) {
-            self.error = Some(refusal);
-            return false;
+            return self.refuse_save(about, refusal);
         }
 
         match atomic_write(&path, self.panels[i].text.as_bytes()) {
             Ok(()) => {
                 if export_only {
-                    eprintln!(
-                        "delgui: exported a result copy ({} bytes); the canonical target is unchanged",
-                        self.panels[i].text.len(),
-                    );
                     self.flash = Some((
                         format!("Exported a copy to {}", path.display()),
                         Instant::now(),
                     ));
                 } else {
-                    eprintln!(
-                        "delgui: saved the result ({} bytes)",
-                        self.panels[i].text.len(),
-                    );
                     self.flash = Some((format!("Saved to {}", path.display()), Instant::now()));
                     let snapshot = self.panels[i].record_save(path);
                     if let Some(session) = &mut self.mergetool {
@@ -1544,14 +1520,12 @@ impl App {
                 // Saving and closing can happen in one frame. Publish here so
                 // Git sees the write even when there is no next frame.
                 self.publish_resolution();
-                true
+                self.messages.settle(&about);
+                SaveOutcome::Saved
             }
             // Reported for the same reason a failed read is: a save that
             // silently did not happen is worse than no save button at all.
-            Err(e) => {
-                self.error = Some(format!("Could not write {}: {e}", path.display()));
-                false
-            }
+            Err(e) => self.refuse_save(about, format!("Could not write {}: {e}", path.display())),
         }
     }
 
@@ -1650,10 +1624,9 @@ impl App {
 
     fn can_open_in_panel(&mut self, i: usize) -> bool {
         if self.panels[i].result {
-            self.notice = Some(
-                "Open files in an input panel. Select an input's comparison tab, or add a panel, then open the file."
-                    .into(),
-            );
+            let text = "Open files in an input panel. Select an input's comparison tab, or add a panel, then open the file.";
+            let remedy = self.free_panel().map(|_| Remedy::OpenInOtherPanel);
+            self.messages.report(About::Placing, Tone::Warning, text, remedy);
             return false;
         }
         true
@@ -1667,6 +1640,7 @@ impl App {
             Ok(()) => {
                 self.renders.cache.remove(&i);
                 self.touch_panel(i);
+                self.messages.settle(&About::Placing);
                 self.compared = true;
                 self.focused = i;
                 self.focus_panel = Some(i);
@@ -1674,7 +1648,7 @@ impl App {
                     self.show_candidate(i);
                 }
             }
-            Err(e) => self.error = Some(e),
+            Err(e) => self.messages.report(About::Open(self.panels[i].id()), Tone::Error, e, None),
         }
     }
 
@@ -1690,16 +1664,18 @@ impl App {
     /// Reload a panel through the user-facing action contract: a failed read
     /// leaves the buffer and render revision alone, and explains why.
     fn reload_panel(&mut self, i: usize) {
-        match self.panels[i].reload() {
-            Ok(_) => {
-                self.touch_panel(i);
-                self.focus_panel = Some(i);
-            }
-            Err(e) => {
-                self.panels[i].disk_stale = true;
-                self.error = Some(format!("{e} The previous snapshot is still shown."));
-            }
+        self.messages.reopen();
+        if self.panels[i].reload() != Reload::Failed {
+            self.touch_panel(i);
+            self.focus_panel = Some(i);
         }
+    }
+
+    /// Where a text can go without replacing another: an empty panel, or the
+    /// place of a new one.
+    fn free_panel(&self) -> Option<usize> {
+        let new = (self.panels.len() < MAX_PANELS).then_some(self.panels.len());
+        self.panels.iter().position(Panel::is_empty).or(new)
     }
 
     /// Bring the watcher in line with the panels' `watch` flags.
@@ -1707,7 +1683,8 @@ impl App {
         let failed = match self.following.sync(&self.panels, ctx) {
             Ok(failed) => failed,
             Err(error) => {
-                self.notice = Some(format!("Could not start file watching: {error}"));
+                let text = format!("Could not start following files: {error}");
+                self.messages.report(About::Watching, Tone::Warning, text, None);
                 for panel in &mut self.panels {
                     panel.watch = false;
                 }
@@ -1719,30 +1696,28 @@ impl App {
             // and no reload is ever attempted for it -- so unlike a deleted
             // file, it used to leave the diff claiming to be current.
             let gone = !path.exists();
+            let text = if gone {
+                format!("{} and its folder are gone, so it is no longer followed.", short_name(&path))
+            } else {
+                format!("Could not follow {}: {error}", path.display())
+            };
+            let mut marked = false;
             // Clearing the request is deliberate. Otherwise every repaint
-            // retries the same failed registration and recreates the notice
+            // retries the same failed registration and recreates the message
             // immediately after it is dismissed. Re-checking the menu item is
             // the explicit retry path.
-            for panel in self.panels.iter_mut() {
-                if panel.path.as_ref() == Some(&path) {
-                    panel.watch = false;
-                    // The same state a failed reload leaves: the snapshot is
-                    // kept and stops vouching for the file. An edited panel
-                    // never did vouch for it.
-                    panel.disk_stale |= gone && !panel.edited;
+            for panel in self.panels.iter_mut().filter(|panel| panel.path.as_ref() == Some(&path)) {
+                panel.watch = false;
+                // The same state a failed reload leaves: the snapshot is
+                // kept and stops vouching for the file. An edited panel
+                // never did vouch for it.
+                if gone && !panel.edited {
+                    panel.disk_stale = Some(text.clone());
+                    marked = true;
                 }
             }
-            if gone {
-                let name = path.file_name().map_or_else(
-                    || path.display().to_string(), |name| name.to_string_lossy().into_owned(),
-                );
-                eprintln!("delgui: a followed file and its folder are gone; its snapshot was kept");
-                self.error = Some(format!(
-                    "{name} and its folder are gone, so it is no longer followed. The last \
-                     readable version is still shown; Reload from disk retries it."
-                ));
-            } else {
-                self.notice = Some(format!("Cannot watch {}: {error}", path.display()));
+            if !marked {
+                self.messages.report(About::Follow(path), Tone::Warning, text, None);
             }
         }
     }
@@ -1754,30 +1729,24 @@ impl App {
     }
 
     fn handle_watch_backend_error(&mut self, error: &str, affected: &[PathBuf]) {
-        let mut marked = 0;
+        let error = error.trim_end_matches('.');
+        let mut said = false;
         for panel in &mut self.panels {
             let Some(path) = panel.path.as_deref() else {
                 continue;
             };
-            if panel.watch
-                && !panel.edited
-                && watch_error_affects(path, affected)
-                && !panel.disk_stale
-            {
-                panel.disk_stale = true;
-                marked += 1;
+            if panel.watch && !panel.edited && watch_error_affects(path, affected) {
+                let name = short_name(path);
+                panel.disk_stale.get_or_insert_with(|| {
+                    format!("Following {name} reported a problem, so the file may have changed: {error}.")
+                });
+                said = true;
             }
         }
-        eprintln!(
-            "delgui: file watcher backend error; {marked} followed panel snapshot(s) marked stale"
-        );
-        self.error = Some(if marked == 0 {
-            format!("File watching reported an error and may be out of date: {error}")
-        } else {
-            format!(
-                "File watching reported an error. {marked} followed panel snapshot(s) may be out of date: {error} Reload from disk retries them."
-            )
-        });
+        if !said {
+            let text = format!("Following files reported a problem, so a change may have been missed: {error}.");
+            self.messages.report(About::Watching, Tone::Error, text, None);
+        }
     }
 
     /// Panels a drop would land in, in order. Empty means the pointer is not
@@ -1816,11 +1785,12 @@ impl App {
         }
         let targets = self.drop_targets(ctx, files.len());
         if targets.is_empty() {
-            self.notice = Some("Drop files onto a panel to load them.".into());
+            self.messages.report(About::Placing, Tone::Warning, "Drop files onto a panel to load them.", None);
             return;
         }
         if targets.len() < files.len() {
-            self.notice = Some(drop_too_large_notice(files.len(), targets.len()));
+            let text = drop_too_large_notice(files.len(), targets.len());
+            self.messages.report(About::Placing, Tone::Warning, text, None);
             return;
         }
         let loads = targets.into_iter().zip(files).collect();
@@ -1840,7 +1810,7 @@ impl App {
         if self.preferences.settings.inherit_gitconfig && disables_inherited_mode {
             self.preferences.settings.inherit_gitconfig = false;
             self.set_aside_features();
-            self.notice = Some(VIEW_OVERRIDES_GITCONFIG.into());
+            self.messages.report(About::Gitconfig, Tone::Warning, VIEW_OVERRIDES_GITCONFIG, None);
         }
     }
 
@@ -1853,16 +1823,12 @@ impl App {
     /// Gitconfig inheritance came back on: put everything that depends on it
     /// back in step with the diff it will now produce.
     ///
-    /// Three things used not to follow. The presets went back to the
+    /// Two things used not to follow. The presets went back to the
     /// gitconfig's own list, discarding what had been ticked before the toolbar
-    /// switched inheritance off. The notice saying it had been switched off
-    /// stayed on screen. And the toolbar went on showing the mode that had
-    /// caused the override, beside a diff drawn in the gitconfig's.
+    /// switched inheritance off. And the toolbar went on showing the mode that
+    /// had caused the override, beside a diff drawn in the gitconfig's.
     fn resume_gitconfig(&mut self) {
         self.preferences.resume_features();
-        if self.notice.as_deref() == Some(VIEW_OVERRIDES_GITCONFIG) {
-            self.notice = None;
-        }
         self.adopt_inherited_view_modes();
     }
 
@@ -2030,24 +1996,26 @@ impl App {
         }
     }
 
-    fn merge_status(&self) -> Option<String> {
+    fn merge_status(&self) -> Option<Message> {
         let tool = self.mergetool.as_ref()?;
         let i = self.result_panel()?;
         let target = tool.merged.display();
         // The frame already checked the target stamp in publish_resolution.
-        // Result editing happens before this banner is drawn, so also check
+        // Result editing happens before the messages are drawn, so also check
         // the local dirty bit for a change in this same frame.
         let panel = &self.panels[i];
-        let message = if panel.saved_to.is_some() && !panel.dirty && tool.published() {
-            format!("Saved {target}. Close this window to return to Git.")
+        let (tone, text, remedy) = if panel.saved_to.is_some() && !panel.dirty && tool.published() {
+            (Tone::Info, format!("Saved {target}. Close this window to return to Git."), Some(Remedy::CloseWindow))
         } else if panel.saved_to.is_some() && !panel.dirty {
-            format!("Git’s target {target} changed on disk. Check the file before saving again.")
+            let text = format!("Git’s target {target} changed on disk. Check the file before saving again.");
+            (Tone::Warning, text, None)
         } else if panel.saved_to.is_none() && self.result.untouched() {
-            format!("Resolving {target} for Git. Take changes or edit the result, then save before closing.")
+            let text = format!("Resolving {target} for Git. Take differences or edit the result, then save before closing.");
+            (Tone::Info, text, None)
         } else {
-            format!("Unsaved changes for {target}. Save the result before returning to Git.")
+            (Tone::Info, format!("Unsaved changes for {target}. Save the result before returning to Git."), None)
         };
-        Some(message)
+        Some(Message { about: About::Merge, tone, text, remedy })
     }
 
     fn result_last_save_is_current(&self, i: usize) -> bool {
@@ -2111,7 +2079,8 @@ impl App {
             self.show_find = true;
             self.focus_find = true;
         } else {
-            self.notice = Some("There is no rendered diff to search yet.".into());
+            let text = "There is no rendered diff to search yet.";
+            self.messages.report(About::Search, Tone::Warning, text, None);
         }
     }
 
@@ -2131,7 +2100,7 @@ impl App {
         for capture in captures {
             match capture {
                 Ok(text) => self.paste_into_new_panel(text),
-                Err(message) => self.notice = Some(message),
+                Err(message) => self.messages.report(About::Paste, Tone::Warning, message, None),
             }
         }
     }
@@ -2225,8 +2194,11 @@ impl App {
 
     fn poll_catalog(&mut self, ctx: &egui::Context) {
         self.ensure_catalog(ctx);
-        if let Some(message) = self.preferences.poll_retry() {
-            self.notice = Some(message);
+        if let Some(notices) = self.preferences.poll_retry() {
+            self.messages.reopen();
+            for notice in notices {
+                self.messages.report(About::Note, Tone::Warning, notice, None);
+            }
             self.adopt_inherited_view_modes();
             self.touch();
         }
@@ -2420,17 +2392,8 @@ impl App {
         if let Some((error, affected)) = reloads.watch_error {
             self.handle_watch_backend_error(&error, &affected);
         }
-        for (i, outcome) in reloads.outcomes {
-            match outcome {
-                Ok(()) => self.touch_panel(i),
-                Err(error) => {
-                    eprintln!("delgui: watched panel {} could not reload, keeping previous snapshot", title(i));
-                    self.error = Some(format!(
-                        "Panel {} could not reload: {error} The previous snapshot is still shown; retry Reload from disk when the file is available.",
-                        title(i),
-                    ));
-                }
-            }
+        for i in reloads.changed {
+            self.touch_panel(i);
         }
         let settled = |at: &mut Option<Instant>, wait: Duration| -> bool {
             match *at {
@@ -2603,7 +2566,7 @@ impl eframe::App for App {
                 if let egui::Event::Paste(text) | egui::Event::Text(text) = event
                     && text.len() > MAX_PANEL_BYTES
                 {
-                    self.notice = Some(panel_limit_notice());
+                    self.messages.too_large();
                     return false;
                 }
                 true
@@ -2618,14 +2581,14 @@ impl eframe::App for App {
         let ours = self.persisted();
         if let Some(file) = &self.settings_file {
             if let Err(error) = ours.save_to(file, &self.last_saved) {
-                let message = format!("Could not save preferences to {}: {error}", file.display());
-                eprintln!("delgui: {message}");
-                self.notice = Some(message);
+                let text = format!("Could not save preferences to {}: {error}", file.display());
+                self.messages.report(About::Preferences, Tone::Error, text, None);
                 return;
             }
         } else {
             eframe::set_value(storage, eframe::APP_KEY, &ours);
         }
+        self.messages.settle(&About::Preferences);
         self.last_saved = ours;
     }
 

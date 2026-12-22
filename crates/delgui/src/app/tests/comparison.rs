@@ -176,7 +176,7 @@ fn compare_does_not_reload_an_unrelated_missing_panel() {
 
     app.compare_now(&ctx);
 
-    assert!(app.error.is_none());
+    assert_eq!(app.current_messages(), []);
 }
 
 #[test]
@@ -187,22 +187,22 @@ fn explicit_compare_retries_an_exact_failed_render_once() {
     app.panels[1].text = "right\n".into();
     app.compared = true;
     let key = app.current_key();
-    app.renders.failed = Some(key.clone());
+    app.renders.fail(key.clone(), "delta exited with status 2".into());
 
     app.schedule(&ctx);
     assert!(app.renders.in_flight().is_none(), "automatic retries stay suppressed");
-    assert_eq!(app.renders.failed.as_ref(), Some(&key));
+    assert!(app.renders.failure(&key).is_some());
 
     app.compare_now(&ctx);
     assert_eq!(app.renders.in_flight(), Some(&key));
-    assert!(app.renders.failed.is_none());
+    assert!(app.renders.failure(&key).is_none());
 }
 
 /// A render that lands after the panels moved on is about to be replaced,
 /// so it must not be laid out first -- that freeze, 0.7 s at 4 MB, landed
-/// on every keystroke that outran a render. Nor may its failure reach the
-/// banner or `failed`: it is about inputs nobody is looking at, and
-/// remembering it must not stop the current panels from rendering.
+/// on every keystroke that outran a render. Nor may its failure be said or
+/// remembered: it is about inputs nobody is looking at, and it must not stop
+/// the current panels from rendering.
 #[test]
 fn a_result_overtaken_by_an_edit_is_dropped_before_it_is_drawn() {
     let ctx = egui::Context::default();
@@ -211,53 +211,90 @@ fn a_result_overtaken_by_an_edit_is_dropped_before_it_is_drawn() {
     app.panels[1].text = "right\n".into();
     app.compared = true;
     let overtaken = app.current_key();
-    app.renders.simulate_running(overtaken.clone(), Duration::ZERO);
     app.panels[1].text = "right, edited\n".into();
     app.touch_edit(1);
     assert!(app.auto_renders(), "a render of the edit follows by itself");
 
-    app.renders.complete(Job::Done(rendered_for(overtaken.clone()), Duration::ZERO));
-    app.renders.complete(Job::Failed(overtaken, "delta exited with status 2".into(), Duration::ZERO));
-    app.poll();
+    for outcome in [Ok(rendered_for(overtaken.clone())), Err("delta exited with status 2".into())] {
+        app.renders.complete(&overtaken, outcome);
+        app.poll();
 
-    assert!(app.renders.in_flight().is_none(), "the slot stayed taken");
-    assert!(app.shown_diff().is_none(), "an overtaken result reached the cache");
-    assert!(app.error.is_none(), "an overtaken failure reached the banner");
-    assert!(app.renders.failed.is_none(), "an overtaken failure was remembered");
+        assert!(app.renders.in_flight().is_none(), "the slot stayed taken");
+        assert!(app.shown_diff().is_none(), "an overtaken result reached the cache");
+        assert_eq!(app.current_messages(), [], "an overtaken failure was said");
+        assert!(app.renders.failure(&overtaken).is_none(), "an overtaken failure was remembered");
+    }
     app.schedule(&ctx);
     assert_eq!(app.renders.in_flight(), Some(&app.current_key()), "the edit was not rendered");
 }
 
+/// A context that tells when a job wants a frame drawn, which is when it is over
+/// and its answer can be read. It does so once, so every job needs its own.
+fn woken_context() -> (egui::Context, Receiver<()>) {
+    let ctx = egui::Context::default();
+    let (woken, wakes) = channel();
+    ctx.set_request_repaint_callback(move |_| {
+        let _ = woken.send(());
+    });
+    (ctx, wakes)
+}
+
+const JOB_IS_STUCK: Duration = Duration::from_secs(20);
+
+/// A replaced job goes on until it notices, and may answer after the one that
+/// took its place has started with the same key.
 #[test]
-fn queued_completion_cannot_claim_a_replacement_with_the_same_key() {
+fn a_replaced_job_cannot_answer_for_the_one_that_took_its_place() {
     let mut app = test_app();
     let key = app.current_key();
-    let mut previous = rendered_for(key.clone());
-    previous.patch = b"previous".as_slice().into();
-    app.renders.cache.insert(app.shown, previous);
-    app.error = Some("existing error".into());
+    let with_patch = |patch: &[u8]| Cached { patch: patch.into(), ..rendered_for(key.clone()) };
 
-    for job in [
-        Job::Done(rendered_for(key.clone()), Duration::ZERO),
-        Job::Failed(key.clone(), "obsolete failure".into(), Duration::ZERO),
-    ] {
-        let token = app.renders.simulate_running(key.clone(), Duration::ZERO);
-        app.renders.complete_with_token(token.clone(), job);
-        token.cancel();
+    for late in [Ok(with_patch(b"late")), Err(DeltaError::Refused { code: Some(2), message: "late".into() })] {
+        let ((old_ctx, old_ends), (release, held)) = (woken_context(), channel::<()>());
+        app.renders.run(&old_ctx, key.clone(), move |_| {
+            held.recv().unwrap();
+            late
+        });
+        let ((ctx, ends), (answer, waiting)) = (woken_context(), channel());
+        app.renders.run(&ctx, key.clone(), move |_| Ok(waiting.recv().unwrap()));
+
+        release.send(()).unwrap();
+        old_ends.recv_timeout(JOB_IS_STUCK).expect("the replaced job ends");
+        app.poll();
+        assert_eq!(app.renders.in_flight(), Some(&key), "the replacement was taken for finished");
+        assert_eq!(app.current_messages(), []);
+
+        answer.send(with_patch(b"wanted")).unwrap();
+        ends.recv_timeout(JOB_IS_STUCK).expect("the replacement ends");
+        app.poll();
+        assert!(app.renders.in_flight().is_none());
+        assert_eq!(&*app.shown_diff().unwrap().patch, b"wanted");
     }
-    let replacement = app.renders.simulate_running(key.clone(), Duration::ZERO);
-    app.poll();
-    assert_eq!(app.renders.in_flight(), Some(&key));
-    assert_eq!(&*app.shown_diff().unwrap().patch, b"previous");
-    assert_eq!(app.error.as_deref(), Some("existing error"));
-    assert!(app.renders.failed.is_none());
+}
 
-    let mut current = rendered_for(key);
-    current.patch = b"new".as_slice().into();
-    app.renders.complete_with_token(replacement, Job::Done(current, Duration::ZERO));
+/// A release build unwinds, so a bug in one comparison ends its thread and not
+/// the window, which must not go on waiting for it.
+#[test]
+fn a_comparison_that_dies_is_a_failed_one_and_the_next_can_start() {
+    let (ctx, ends) = woken_context();
+    let mut app = test_app();
+    app.panels[0].text = "left\n".into();
+    app.panels[1].text = "right\n".into();
+    app.compared = true;
+    let key = app.current_key();
+    app.renders.run(&ctx, key.clone(), |_| panic!("planted by the test"));
+
+    ends.recv_timeout(JOB_IS_STUCK).expect("a dead job still draws a frame");
     app.poll();
-    assert!(app.renders.in_flight().is_none());
-    assert_eq!(&*app.shown_diff().unwrap().patch, b"new");
+    assert!(app.renders.in_flight().is_none(), "the window still waits for the dead job");
+    let failure = message(&mut app, "stopped before it was finished");
+    assert_eq!((failure.tone, failure.remedy), (Tone::Error, Some(Remedy::TryAgain)));
+
+    app.schedule(&ctx);
+    assert!(app.renders.in_flight().is_none(), "it was started again unasked");
+    app.apply_remedy(Remedy::TryAgain, &ctx);
+    assert_eq!(app.renders.in_flight(), Some(&key));
+    assert_eq!(app.current_messages(), []);
 }
 
 /// The other half of attribution: a failure of the panels as they are is
@@ -271,12 +308,10 @@ fn a_failure_of_the_current_panels_is_still_attributed() {
     app.panels[1].text = "right\n".into();
     app.compared = true;
     let current = app.current_key();
-    app.renders.simulate_running(current.clone(), Duration::ZERO);
-    app.renders.complete(Job::Failed(current.clone(), "delta exited with status 2".into(), Duration::ZERO));
+    app.renders.complete(&current, Err("delta exited with status 2".into()));
     app.poll();
 
-    assert_eq!(app.renders.failed.as_ref(), Some(&current));
-    assert!(app.renders.failure.is_some());
+    assert_eq!(app.renders.failure(&current), Some("delta exited with status 2"));
     app.schedule(&ctx);
     assert!(app.renders.in_flight().is_none(), "a failed render was started again unasked");
 }
@@ -294,10 +329,9 @@ fn an_overtaken_result_is_kept_when_nothing_will_replace_it() {
     app.compared = true;
     assert!(!app.auto_renders());
     let asked_for = app.current_key();
-    app.renders.simulate_running(asked_for.clone(), Duration::ZERO);
     app.panels[1].text.push_str("typed\n");
     app.touch_edit(1);
-    app.renders.complete(Job::Done(rendered_for(asked_for.clone()), Duration::ZERO));
+    app.renders.complete(&asked_for, Ok(rendered_for(asked_for.clone())));
     app.poll();
     assert_eq!(app.shown_diff().map(|c| &c.key), Some(&asked_for));
     assert!(!app.is_fresh(), "and it is still marked out of date");
@@ -306,7 +340,7 @@ fn an_overtaken_result_is_kept_when_nothing_will_replace_it() {
     app.panels[1].text.push_str("more\n");
     app.touch_edit(1);
     app.renders.requested = true;
-    app.renders.complete(Job::Done(rendered_for(typed), Duration::ZERO));
+    app.renders.complete(&typed, Ok(rendered_for(typed.clone())));
     app.poll();
     assert_eq!(app.shown_diff().map(|c| &c.key), Some(&asked_for), "kept a result Compare will replace");
 }
@@ -414,20 +448,25 @@ fn a_warning_from_a_successful_render_is_shown_once() {
         "delta's stderr was dropped: {:?}", cached.warnings,
     );
     assert!(!render::is_empty(&cached.lines), "the diff is still drawn");
-    app.renders.complete(Job::Done(cached, Duration::ZERO));
+    app.renders.complete(&app.current_key(), Ok(cached));
     app.poll();
-    let notice = app.notice.take().expect("a notice");
-    assert!(notice.starts_with("delta rendered this with a warning: "), "{notice}");
-    assert!(notice.contains("no-such-theme"), "{notice}");
+    let warning = message(&mut app, "no-such-theme");
+    assert!(warning.text.starts_with("delta rendered this with a warning: "), "{warning:?}");
 
-    // Dismissed, and the next render -- the next keystroke -- says it again.
+    // Closed, and the next render -- the next keystroke -- says it again, or
+    // the one after a render that had nothing to say.
+    app.messages.close(&warning);
+    let quiet = app.current_key();
+    app.renders.complete(&quiet, Ok(rendered_for(quiet.clone())));
+    app.poll();
+    assert_eq!(app.current_messages(), []);
     app.panels[1].text.push_str("// more\n");
     app.touch_edit(1);
     let cached = render(&app);
     assert!(!cached.warnings.is_empty());
-    app.renders.complete(Job::Done(cached, Duration::ZERO));
+    app.renders.complete(&app.current_key(), Ok(cached));
     app.poll();
-    assert_eq!(app.notice, None, "a dismissed warning came straight back");
+    assert_eq!(app.current_messages(), [], "a closed warning came straight back");
 }
 
 /// Replacing the font set discards the glyph atlas one pass later. Rows

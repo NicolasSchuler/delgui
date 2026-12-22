@@ -15,6 +15,18 @@ pub(super) enum SaveAction {
     Export,
 }
 
+/// How a request to save the result ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SaveOutcome {
+    Saved,
+    /// The file dialog was closed without choosing a file.
+    Cancelled,
+    /// A question came up that has to be answered first. It is on screen now.
+    NeedsConfirmation,
+    /// Nothing was written, for this reason.
+    Refused(String),
+}
+
 enum Expected {
     Missing,
     Initial(Vec<u8>),

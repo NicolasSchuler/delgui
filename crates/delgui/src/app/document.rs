@@ -20,6 +20,25 @@ impl DocumentId {
     }
 }
 
+/// What became of a change made in a panel's editor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Edit {
+    Unchanged,
+    Accepted,
+    /// The panel would hold more than it may, so it keeps the text it had.
+    TooLarge,
+}
+
+/// What reading a panel's file again came to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reload {
+    /// A comparison of the panel still describes its file.
+    Same,
+    Changed,
+    /// The file could not be read. `Panel::disk_stale` says why.
+    Failed,
+}
+
 pub(super) struct Panel {
     id: DocumentId,
     pub(super) text: String,
@@ -41,11 +60,11 @@ pub(super) struct Panel {
     pub(super) language: Option<String>,
     /// Re-read and re-diff when the bound file changes on disk.
     pub(super) watch: bool,
-    /// A requested or watched reload could not be read. The previous buffer is
-    /// preserved, but it must not continue supporting a "fresh" or
-    /// "identical" claim until a reload succeeds or the user takes local
-    /// control by editing it.
-    pub(super) disk_stale: bool,
+    /// Why a requested or watched reload could not be read, if it could not. The
+    /// previous buffer is preserved, but it must not continue supporting a
+    /// "fresh" or "identical" claim until a reload succeeds or the user takes
+    /// local control by editing it.
+    pub(super) disk_stale: Option<String>,
     /// The file as it was when its text was last read into this panel: how a
     /// buffer typed back to what was loaded, and a file rewritten under an
     /// edited panel, are both recognised without keeping a second copy of the
@@ -109,7 +128,7 @@ impl Panel {
             detected: None,
             language: None,
             watch: false,
-            disk_stale: false,
+            disk_stale: None,
             loaded: None,
             changed_on_disk: false,
             not_text: None,
@@ -159,23 +178,21 @@ impl Panel {
     pub(super) fn edit(
         &mut self,
         ui: &mut egui::Ui,
-        notice: &mut Option<String>,
         editor: impl for<'a> FnOnce(&'a mut dyn egui::TextBuffer, egui::Id) -> egui::TextEdit<'a>,
-    ) -> (egui::Response, bool) {
+    ) -> (egui::Response, Edit) {
         let id = self.editor_id();
         let mut text = Cow::Borrowed(self.text.as_str());
         let response = ui.add(editor(&mut text, id));
         if response.changed() && let Cow::Owned(text) = text {
             if text.len() > super::MAX_PANEL_BYTES {
-                *notice = Some(super::panel_limit_notice());
                 super::forget_text_undo(ui.ctx(), id);
                 ui.ctx().request_repaint();
-            } else {
-                self.text = text;
-                return (response, true);
+                return (response, Edit::TooLarge);
             }
+            self.text = text;
+            return (response, Edit::Accepted);
         }
-        (response, false)
+        (response, Edit::Unchanged)
     }
 
     pub(super) fn resniff(&mut self) {
@@ -261,6 +278,12 @@ impl Panel {
         )
     }
 
+    /// What to say about a file that could not be read again.
+    pub(super) fn unreadable(&self) -> Option<String> {
+        let reason = self.disk_stale.as_ref()?;
+        Some(format!("{reason} The last version that could be read is still shown."))
+    }
+
     /// The one-line subtitle under the name. Lines, not bytes: a diff is counted
     /// in lines, and `2097152 bytes` was never a sentence anyone read.
     pub(super) fn detail(&self) -> Option<String> {
@@ -291,7 +314,7 @@ impl Panel {
         self.git_diff_source = None;
         self.version_of = None;
         self.edited = false;
-        self.disk_stale = false;
+        self.disk_stale = None;
         self.not_text = None;
         self.language = None;
         self.resniff();
@@ -330,13 +353,19 @@ impl Panel {
         Ok(())
     }
 
-    /// Return whether the comparison needs refreshing. An atomic save can
-    /// replace the file without changing the text, so always update the stamp.
-    pub(super) fn reload(&mut self) -> Result<bool, String> {
+    /// Read the file again. An atomic save can replace the file without changing
+    /// the text, so always update the stamp.
+    pub(super) fn reload(&mut self) -> Reload {
         let Some(path) = self.path.clone() else {
-            return Ok(false);
+            return Reload::Same;
         };
-        let text = read_panel_text(&path)?;
+        let text = match read_panel_text(&path) {
+            Ok(text) => text,
+            Err(reason) => {
+                self.disk_stale = Some(reason.into());
+                return Reload::Failed;
+            }
+        };
         // Compare also reloads unchanged files. Keep focus and the cursor in
         // that case, but never let undo restore a version we discarded.
         let replaced = self.edited || self.text != text;
@@ -345,12 +374,12 @@ impl Panel {
             self.text = text;
             self.resniff();
         }
-        let refresh = replaced || self.disk_stale;
+        let refresh = replaced || self.disk_stale.is_some();
         self.loaded = saved_file_stamp(&path);
         self.changed_on_disk = false;
         self.edited = false;
-        self.disk_stale = false;
-        Ok(refresh)
+        self.disk_stale = None;
+        if refresh { Reload::Changed } else { Reload::Same }
     }
 
     /// The buffer was typed into: decide again whether it has left its file.
@@ -363,7 +392,7 @@ impl Panel {
         // from disk, which `edited` and `follow paused` say; it is no longer
         // pretending a failed disk reload succeeded. And typed text is text,
         // whatever Git's file was.
-        self.disk_stale = false;
+        self.disk_stale = None;
         self.not_text = None;
         // Editing a file-backed panel detaches the buffer from the file.
         // Anything else means delta renders the file while the panel shows

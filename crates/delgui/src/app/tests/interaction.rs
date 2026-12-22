@@ -324,7 +324,7 @@ fn editor_shortcuts_keep_newlines_undo_and_same_frame_save_correct() {
     app.renders.cache.get_mut(&1).unwrap().lines = ansi::parse(b"-result\n+candidate\n").into();
     app.panels[0].text = "source\n".into();
     let result = app.result_panel().unwrap();
-    assert!(app.save_result_to(result, saved.clone(), SaveAction::SaveAs));
+    assert_eq!(app.save_result_to(result, saved.clone(), SaveAction::SaveAs), SaveOutcome::Saved);
     app.renders.simulate_running(app.current_key(), Duration::ZERO);
     let ctx = egui::Context::default();
     ctx.set_fonts(crate::fonts::test_definitions());

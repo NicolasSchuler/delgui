@@ -163,7 +163,7 @@ fn a_hidden_close_of_a_git_merge_asks_and_reports_the_current_resolution() {
         let result = app.result_panel().unwrap();
         app.panels[result].text = "resolved text\n".into();
         app.panels[result].dirty = true;
-        assert!(app.save_result(SaveAction::Save));
+        assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
         assert!(resolved.load(Ordering::Relaxed));
         std::fs::write(&merged, "edited outside\n").unwrap();
         let commands = logic_only_close(&mut app, &ctx, window);
@@ -227,7 +227,7 @@ fn answering_a_held_hidden_close_closes_the_window() {
                     let mut app = test_app();
                     app.start_result(None);
                     let result = app.result_panel().unwrap();
-                    assert!(app.save_result_to(result, saved.clone(), SaveAction::SaveAs));
+                    assert_eq!(app.save_result_to(result, saved.clone(), SaveAction::SaveAs), SaveOutcome::Saved);
                     app.panels[result].text = "edited after saving\n".into();
                     app.panels[result].dirty = true;
                     (app, None)
@@ -350,7 +350,7 @@ fn exiting_without_a_close_request_tells_git_what_its_file_holds() {
     let result = app.result_panel().unwrap();
     app.panels[result].text = "merged\n".into();
     app.panels[result].dirty = true;
-    assert!(app.save_result(SaveAction::Save));
+    assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
     assert_eq!(app.drop_exit_status_for_git(false), None);
     assert!(resolved.load(Ordering::Relaxed));
 
@@ -391,7 +391,10 @@ fn unavailable_global_capture_keeps_the_fallback_in_help_after_dismissal() {
         node.label() == Some(message.as_str()) || node.value() == Some(message.as_str())
     });
     assert!(visible(first.platform_output.accesskit_update.unwrap()));
-    app.notice = None;
+    for shown in app.current_messages() {
+        app.messages.close(&shown);
+    }
+    assert_eq!(app.current_messages(), []);
     app.dialog = Some(Dialog::Help);
     let mut output = ctx.run_ui(screen_input(screen), |_| app.help_modal(&ctx));
     output.textures_delta.clear();

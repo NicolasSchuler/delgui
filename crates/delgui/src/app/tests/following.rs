@@ -46,9 +46,9 @@ fn watch_still_invalidates_on_recovery_and_same_length_edits() {
     };
     let original = app.current_key();
     reload(&mut app, &[0xff]);
-    assert!(app.panels[1].disk_stale);
+    assert!(app.panels[1].disk_stale.is_some());
     reload(&mut app, b"abc");
-    assert!(!app.panels[1].disk_stale);
+    assert!(app.panels[1].disk_stale.is_none());
     let recovered = app.current_key();
     assert_ne!(original, recovered);
     reload(&mut app, b"xyz");
@@ -82,11 +82,7 @@ fn failed_discard_preserves_the_edit_and_surfaces_the_read_error() {
         app.revision, revision,
         "a failed reload must not invalidate the render"
     );
-    assert!(
-        app.error
-            .as_deref()
-            .is_some_and(|e| e.contains("Could not read"))
-    );
+    message(&mut app, "Could not read");
 }
 
 #[test]
@@ -127,30 +123,31 @@ fn a_failed_watched_reload_preserves_the_buffer_but_marks_the_diff_stale() {
     ctx.run_ui(Default::default(), |_ui| {
         assert!(!ctx.has_requested_repaint());
         app.tick(&ctx);
-        assert!(ctx.has_requested_repaint(), "the failure banner needs a new frame");
+        assert!(ctx.has_requested_repaint(), "the message about it needs a new frame");
     }).textures_delta.clear();
 
     assert_eq!(app.panels[1].text, "before\n");
-    assert!(app.panels[1].disk_stale);
+    assert!(app.panels[1].disk_stale.is_some());
     assert!(app.shown_diff().is_some(), "keep the last readable fallback");
     assert!(!app.is_fresh());
     assert!(!app.reports_no_differences());
-    assert!(
-        app.error
-            .as_deref()
-            .is_some_and(|error| error.contains("Could not read"))
-    );
+    let unreadable = message(&mut app, "Could not read");
 
-    let error = app.error.clone();
+    // The other panel changes, and its comparison still starts.
     app.touch_panel(0);
     app.tick(&egui::Context::default());
-    assert_eq!(app.error, error, "an unrelated change cleared the reload failure");
-    assert!(app.renders.in_flight().is_none(), "stale disk input cannot be repaired by rendering");
+    let key = app.current_key();
+    assert_eq!(app.renders.in_flight(), Some(&key));
+    app.renders.complete(&key, Ok(rendered_for(key.clone())));
+    app.poll();
+    assert!(app.renders.current(&key).is_some() && !app.is_fresh(), "rendering cannot repair a stale file");
+    assert_eq!(app.current_messages(), [unreadable], "an unrelated change cleared the reload failure");
 
     std::fs::write(&path, "after\n").unwrap();
     app.reload_panel(1);
-    assert!(!app.panels[1].disk_stale);
+    assert!(app.panels[1].disk_stale.is_none());
     assert_eq!(app.panels[1].text, "after\n");
+    assert_eq!(app.current_messages(), []);
 
     std::fs::remove_dir_all(dir).ok();
 }
@@ -174,23 +171,21 @@ fn a_watcher_backend_error_marks_only_affected_followed_snapshots_stale() {
 
     app.handle_watch_backend_error("backend failed", std::slice::from_ref(&first_dir));
 
-    assert!(app.panels[0].disk_stale);
-    assert!(!app.panels[1].disk_stale, "an unrelated watch stayed usable");
-    assert!(
-        app.error
-            .as_deref()
-            .is_some_and(|error| error.contains("1 followed panel snapshot"))
-    );
+    assert!(app.panels[0].disk_stale.is_some());
+    assert!(app.panels[1].disk_stale.is_none(), "an unrelated watch stayed usable");
+    let texts = said(&mut app);
+    assert!(texts.len() == 1 && texts[0].contains("first.txt") && texts[0].contains("backend failed"), "{texts:?}");
 
     app.handle_watch_backend_error("global backend failure", &[]);
-    assert!(app.panels[1].disk_stale, "a pathless backend error is global");
+    assert!(app.panels[1].disk_stale.is_some(), "a pathless backend error is global");
+    message(&mut app, "second.txt");
 
     std::fs::remove_dir_all(first_dir).ok();
     std::fs::remove_dir_all(second_dir).ok();
 }
 
 #[test]
-fn a_failed_watch_is_not_retried_after_the_notice_is_dismissed() {
+fn a_failed_watch_is_not_retried_after_its_message_is_closed() {
     let mut app = test_app();
     let path = temp_path("missing-watch-parent").join("panel.txt");
     app.panels[0].path = Some(path);
@@ -200,13 +195,10 @@ fn a_failed_watch_is_not_retried_after_the_notice_is_dismissed() {
     app.sync_watches(&ctx);
 
     assert!(!app.panels[0].watch, "the failed request remained armed");
-    assert!(app.error.as_deref().is_some_and(|e| e.contains("no longer followed")));
-    app.error = None;
+    let failure = message(&mut app, "no longer followed");
+    app.messages.close(&failure);
     app.sync_watches(&ctx);
-    assert!(
-        app.error.is_none() && app.notice.is_none(),
-        "the failed watch was retried on the next repaint"
-    );
+    assert_eq!(app.current_messages(), [], "the failed watch was retried on the next repaint");
 }
 
 /// Deleting the file got RELOAD FAILED, a stale mark and Copy diff off.
@@ -238,13 +230,12 @@ fn a_followed_file_whose_folder_is_removed_ends_like_a_deleted_one() {
     std::fs::remove_dir_all(&dir).unwrap();
     app.sync_watches(&egui::Context::default());
 
-    assert!(app.panels[1].disk_stale, "the header must say RELOAD FAILED");
+    assert!(app.panels[1].disk_stale.is_some(), "the header must say RELOAD FAILED");
     assert_eq!(app.panels[1].text, "total=3\n", "the last readable version stays");
     assert!(!app.is_fresh() && !app.reports_no_differences());
     assert_eq!(app.clipboard_diff(), None);
-    let error = app.error.as_deref().expect("a sentence about it");
-    assert!(error.starts_with("actual.txt and its folder are gone"), "{error}");
-    assert!(!error.contains("No path was found") && !error.contains("about ["), "{error}");
+    let gone = message(&mut app, "actual.txt and its folder are gone");
+    assert!(!gone.text.contains("No path was found") && !gone.text.contains("about ["), "{gone:?}");
 }
 
 /// No event reaches a followed file when a folder above its own is removed
@@ -265,7 +256,7 @@ fn a_followed_file_whose_folder_vanished_without_an_event_is_noticed() {
     // Present, and due for a check: nothing to do.
     app.following.checked = Instant::now() - WATCH_LIVENESS;
     app.tick(&ctx);
-    assert!(app.following.pending.is_empty() && !app.panels[1].disk_stale);
+    assert!(app.following.pending.is_empty() && app.panels[1].disk_stale.is_none());
 
     // Gone, but checked a moment ago: not asked again yet.
     std::fs::remove_dir_all(root.join("build")).unwrap();
@@ -277,9 +268,9 @@ fn a_followed_file_whose_folder_vanished_without_an_event_is_noticed() {
     assert!(!app.following.pending.is_empty(), "the missing folder went unnoticed");
     app.following.changed(app.panels[1].path.clone().unwrap(), Instant::now() - WATCH_DEBOUNCE);
     app.tick(&ctx);
-    assert!(app.panels[1].disk_stale, "the header must say RELOAD FAILED");
+    assert!(app.panels[1].disk_stale.is_some(), "the header must say RELOAD FAILED");
     assert_eq!(app.panels[1].text, "total=3\n");
-    assert!(app.error.as_deref().is_some_and(|e| e.contains("could not reload")));
+    message(&mut app, "Could not read");
 
     // Reported once: a panel whose reload failed is not asked about again.
     app.following.checked = Instant::now() - WATCH_LIVENESS;
@@ -303,7 +294,7 @@ fn watch_rerender_replaced_ancestor_schedules_reload_on_the_same_liveness_tick()
     app.panels[1].watch = true;
     let ctx = egui::Context::default();
     app.sync_watches(&ctx);
-    assert!(app.panels[1].watch, "{:?}", app.notice);
+    assert!(app.panels[1].watch, "{:?}", app.current_messages());
 
     std::fs::rename(&build, dir.path().join("old")).unwrap();
     std::fs::create_dir_all(&out).unwrap();
@@ -447,7 +438,7 @@ fn panel_update_frame_cost() {
         });
         let reload = frames(&ctx, || {
             panel.text.replace_range(size - 2..size - 1, "z");
-            panel.reload().unwrap();
+            assert!(panel.reload() != Reload::Failed);
             assert_eq!(panel.text.as_bytes()[size - 2], b'a');
         });
         eprintln!("{size} bytes, median pass with same-size edit {same_size:?}, reload {reload:?}");

@@ -97,6 +97,7 @@ const COMPARE_CHORD: (&str, &str) = ("⌘Enter", "Ctrl+Enter");
 const HELP_CHORD: (&str, &str) = ("⌘/", "Ctrl+/");
 const SAVE_CHORD: (&str, &str) = ("⌘S", "Ctrl+S");
 const TAKE_CHORD: (&str, &str) = ("⌘⇧Enter", "Ctrl+Shift+Enter");
+const CLOSE_CHORD: (&str, &str) = ("⌘W", "Ctrl+W");
 const SWAP_CHORD: (&str, &str) = ("⌘⇧R", "Ctrl+Shift+R");
 const PASTE_PANEL_CHORD: (&str, &str) = ("⌘⇧V", "Ctrl+Shift+V");
 const SIDE_BY_SIDE_CHORD: (&str, &str) = ("⌘⌥S", "Ctrl+Alt+S");
@@ -127,6 +128,10 @@ pub fn save_label() -> &'static str {
 
 pub fn take_label() -> &'static str {
     chord(TAKE_CHORD.0, TAKE_CHORD.1)
+}
+
+pub fn close_label() -> &'static str {
+    chord(CLOSE_CHORD.0, CLOSE_CHORD.1)
 }
 
 /// The pair strip's Swap button says its own chord, and the binding below is
@@ -176,8 +181,8 @@ pub fn bindings() -> Vec<Binding> {
             mods: CMD,
         },
         Binding {
-            mac: "⌘W",
-            other: "Ctrl+W",
+            mac: CLOSE_CHORD.0,
+            other: CLOSE_CHORD.1,
             describe: "close the window",
             group: "file",
             action: Action::CloseWindow,

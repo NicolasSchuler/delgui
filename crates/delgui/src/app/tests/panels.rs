@@ -119,7 +119,7 @@ fn an_oversized_file_drop_is_rejected_as_one_batch() {
     };
     ctx.run_ui(input, |_ui| app.accept_drops(&ctx)).textures_delta.clear();
     assert!(app.dialog.is_none(), "a partial batch was queued");
-    assert!(app.notice.as_deref().is_some_and(|text| text.contains("Nothing was loaded")));
+    message(&mut app, "Nothing was loaded");
 }
 
 #[test]
@@ -134,8 +134,8 @@ fn opening_a_candidate_selects_its_diff_only_after_a_successful_read() {
     app.open_into(0, path.clone());
     assert_eq!((app.reference, app.shown, app.focused), (0, 2, 0));
     std::fs::remove_file(&path).unwrap();
-    app.open_into(1, path);
-    assert!(app.error.is_some());
+    app.open_into(1, path.clone());
+    message(&mut app, &format!("Could not read {}", path.display()));
     assert_eq!((app.reference, app.shown, app.focused), (0, 2, 0));
 }
 
@@ -161,7 +161,7 @@ fn opening_a_selected_result_preserves_contents_and_save_identity() {
                     resolved: resolved.clone(),
                 }));
             }
-            assert!(app.save_result_to(result, saved.clone(), SaveAction::SaveAs));
+            assert_eq!(app.save_result_to(result, saved.clone(), SaveAction::SaveAs), SaveOutcome::Saved);
             if dirty {
                 app.panels[result].text.push_str("manual edit\n");
                 app.result_edited(result);
@@ -195,7 +195,7 @@ fn opening_a_selected_result_preserves_contents_and_save_identity() {
                 app.handle_keys(&ctx, actions);
             });
             output.textures_delta.clear();
-            assert!(app.notice.as_deref().is_some_and(|text| text.contains("input panel")));
+            message(&mut app, "input panel");
             assert!(app.dialog.is_none());
 
             // A caller bypassing the dialog still cannot bind a result to
@@ -355,7 +355,7 @@ fn files_known_by_their_whole_name_are_drawn_as_delta_draws_the_files() {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !(matches!(app.known_languages, Languages::Ready(_)) && app.is_fresh()) {
             app_ui_test_pass(&mut app, &ctx, Vec::new());
-            assert!(Instant::now() < deadline, "{name}: {:?} {:?}", app.renders.failure, app.notice);
+            assert!(Instant::now() < deadline, "{name}: {:?}", app.current_messages());
             std::thread::sleep(Duration::from_millis(5));
         }
 
@@ -874,23 +874,23 @@ fn two_folders_are_reported_as_a_pair_with_the_way_out() {
     let (left, right) = (dir.join("left"), dir.join("right"));
     std::fs::create_dir_all(&left).unwrap();
     std::fs::create_dir_all(&right).unwrap();
-    let app = test_app_with_launch(test_delta(), Settings::default(), Launch {
+    let mut app = test_app_with_launch(test_delta(), Settings::default(), Launch {
         files: vec![left.clone(), right], ..Launch::default()
     });
-    let error = app.startup_error.as_deref().expect("a startup error");
-    assert!(error.contains("folders") && error.contains("one pair of files at a time"), "{error}");
+    let error = message(&mut app, "folders").text;
+    assert!(error.contains("one pair of files at a time"), "{error}");
     assert!(error.contains("git difftool without --dir-diff"), "{error}");
     assert!(!app.compared);
 
     // One folder beside a file is named alone, and git is not blamed.
     let file = dir.join("v1.txt");
     std::fs::write(&file, "version 1\n").unwrap();
-    let app = test_app_with_launch(test_delta(), Settings::default(), Launch {
+    let mut app = test_app_with_launch(test_delta(), Settings::default(), Launch {
         files: vec![file, left.clone()], ..Launch::default()
     });
     assert_eq!(
-        app.startup_error.as_deref(),
-        Some(format!("{} is a folder. delgui compares one pair of files at a time.", left.display()).as_str()),
+        said(&mut app),
+        [format!("{} is a folder. delgui compares one pair of files at a time.", left.display())],
     );
     std::fs::remove_dir_all(dir).ok();
 }
@@ -903,12 +903,11 @@ fn files_beyond_the_sixth_panel_are_named() {
     for file in &files {
         std::fs::write(file, "quote\n").unwrap();
     }
-    let app = test_app_with_launch(test_delta(), Settings::default(), Launch {
+    let mut app = test_app_with_launch(test_delta(), Settings::default(), Launch {
         files: files.clone(), ..Launch::default()
     });
     assert_eq!(app.panels.len(), MAX_PANELS);
-    let error = app.startup_error.as_deref().expect("a startup error");
-    assert!(error.starts_with("Only 6 panels can be opened. Not loaded: "), "{error}");
+    let error = message(&mut app, "Only 6 panels can be opened. Not loaded: ").text;
     for skipped in &files[MAX_PANELS..] {
         assert!(error.contains(&skipped.display().to_string()), "{error}");
     }
@@ -954,11 +953,11 @@ fn combine_is_disabled_with_the_add_panel_reason_when_no_slot_is_free() {
 
 #[test]
 fn a_skipped_paste_is_said_in_the_window() {
-    let app = test_app_with_launch(test_delta(), Settings::default(), Launch {
+    let mut app = test_app_with_launch(test_delta(), Settings::default(), Launch {
         paste_skipped: true, ..Launch::default()
     });
-    assert_eq!(app.notice.as_deref(), Some("The clipboard held no text, so --paste was skipped."));
-    assert!(test_app().notice.is_none());
+    assert_eq!(said(&mut app), ["The clipboard held no text, so --paste was skipped."]);
+    assert_eq!(test_app().current_messages(), []);
 }
 
 #[test]

@@ -93,7 +93,7 @@ impl App {
 
                                 let panel = &self.panels[i];
                                 let edited = panel.edited;
-                                let disk_stale = panel.disk_stale;
+                                let unreadable = panel.unreadable();
                                 let changed_on_disk = panel.changed_on_disk;
                                 let not_text = panel.not_text.is_some();
                                 let following = panel.watch;
@@ -123,13 +123,12 @@ impl App {
                                             metadata.push((ui::micro(ui, "changed on disk").color(t.warning),
                                                 "The file was written to after you edited this panel. Your text is what gets compared; Discard my edits loads the newer file."));
                                         }
-                                    } else if following && !disk_stale {
+                                    } else if following && unreadable.is_none() {
                                         metadata.push((ui::micro(ui, "following").color(t.accent),
                                             "Changes saved to this file on disk are reloaded automatically."));
                                     }
-                                    if disk_stale {
-                                        metadata.push((ui::micro(ui, "reload failed").color(t.danger),
-                                            "The file could not be reloaded. The previous snapshot is still here; Reload from disk retries it."));
+                                    if let Some(reason) = &unreadable {
+                                        metadata.push((ui::micro(ui, "reload failed").color(t.danger), reason.as_str()));
                                     }
                                     if not_text {
                                         metadata.push((ui::micro(ui, "not text").color(t.warning),
@@ -217,7 +216,7 @@ impl App {
                                     title(i),
                                     self.panel_label(i)
                                 );
-                                let (response, changed) = self.panels[i].edit(ui, &mut self.notice, |text, id| {
+                                let (response, edit) = self.panels[i].edit(ui, |text, id| {
                                     egui::TextEdit::multiline(text)
                                         .id(id)
                                         .font(TextStyle::Monospace)
@@ -249,9 +248,13 @@ impl App {
                                 if response.gained_focus() {
                                     editor_gained_focus = true;
                                 }
-                                if changed {
-                                    self.panels[i].edited_by_hand();
-                                    self.touch_edit(i);
+                                match edit {
+                                    Edit::Unchanged => {}
+                                    Edit::Accepted => {
+                                        self.panels[i].edited_by_hand();
+                                        self.touch_edit(i);
+                                    }
+                                    Edit::TooLarge => self.messages.too_large(),
                                 }
                             });
                     });
@@ -330,6 +333,8 @@ impl App {
                     .changed()
                 {
                     self.panels[i].watch = follow;
+                    self.messages.settle(&About::Watching);
+                    self.messages.reopen();
                 }
             }
             ui.separator();

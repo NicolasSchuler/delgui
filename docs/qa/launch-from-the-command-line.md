@@ -14,8 +14,8 @@ mkdir folder
 
 ## Walkthrough
 
-1. Mistype a flag: `delgui --wach v1.txt v2.txt; echo "exit=$?"`. The terminal should say `delgui: unknown option --wach`, print the usage text, and report exit status 2. No window opens.
-2. Run `delgui v1.txt v2.txt`. A should hold `v1.txt` and be the baseline, B should hold `v2.txt`, and the comparison should appear without pressing anything. It shows `version 1` becoming `version 2`. Close the window.
+1. Mistype a flag: `delgui --wach v1.txt v2.txt; echo "exit=$?"`. The terminal should say `delgui: unknown option --wach`, point to `delgui --help` in the next line without printing it, and report exit status 2. No window opens.
+2. Run `delgui v1.txt v2.txt`. A should hold `v1.txt` and be the baseline, B should hold `v2.txt`, and the comparison should appear without pressing anything. It shows `version 1` becoming `version 2`. Nothing should appear in the terminal. Close the window.
 3. Name a file that does not exist: `delgui v1.txt missing.txt`. The window should open with `v1.txt` in A and an error that names `missing.txt` and says it could not be read. B should be empty: the missing file's position is kept, so a later file would not slide into its letter. Close the window.
 4. Name a directory and then a binary file: `delgui v1.txt folder`, then `delgui v1.txt image.bin`. The first error should say that `folder` is a folder and that delgui compares one pair of files at a time. The second should say that `image.bin` could not be read as text and that delgui compares text. In both runs A still holds `v1.txt`.
 5. Give seven files: `delgui v1.txt v2.txt v3.txt v4.txt v5.txt v6.txt v7.txt`. Six panels, A to F, should hold `v1.txt` to `v6.txt`, with one comparison tab for each of B to F. An error should say that only 6 panels can be opened and name `v7.txt` as not loaded.

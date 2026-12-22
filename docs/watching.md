@@ -27,7 +27,7 @@ refresh the diff after the panel reloads.
 | **following** | Keep editing the file in your other app. delgui picks up each save. |
 | **follow paused** | You edited the panel. Keep your changes there, or undo them to return to the file’s contents. |
 | **changed on disk** | The file changed while your panel had edits. Copy anything you want to keep, then choose **⋯ → Discard my edits** to load the file. |
-| **reload failed** | The previous text remains visible and the diff is out of date. Check that the file exists and is readable, then choose **⋯ → Reload from disk**. |
+| **reload failed** | The previous text remains visible and the diff is out of date. The message above the diff says why. Check that the file exists and is readable, then choose **Reload from disk** beside the message. |
 
 An edit inside delgui stays in the panel. To write selected changes to a new file,
 [build and save a result](combining.md).

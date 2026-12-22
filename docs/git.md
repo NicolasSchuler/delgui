@@ -78,9 +78,9 @@ Each conflicted file gets its own window.
 3. **Save to Git’s target.** Press <kbd>⌘S</kbd> or <kbd>Ctrl+S</kbd>. If you see
    **Save unchanged result?**, continuing would keep the ancestor and drop both sides’
    changes. Choose **Cancel** to keep working unless that is the resolution you intend.
-4. **Return to Git.** Check the result’s saved status and close the window. With
-   `trustExitCode` enabled, Git stages the resolved file. Review the staged result with
-   `git diff --cached` before continuing your merge or rebase.
+4. **Return to Git.** Check the result’s saved status and close the window. **Close window**
+   above the diff does the same. With `trustExitCode` enabled, Git stages the resolved file.
+   Review the staged result with `git diff --cached` before continuing your merge or rebase.
 
 By default Git leaves the conflicted version beside the file as `name.orig`. You can delete
 it. To stop Git from keeping one, run `git config --global mergetool.keepBackup false`.
@@ -99,6 +99,7 @@ means you need to save again.
 - To preserve the file as it exists on disk, choose **Save disk copy…** when offered.
   If delgui cannot read it, copy that file separately before quitting.
 - To finish the resolution, use **Save to Git target and quit** when offered.
+  If the save fails, the question stays open and says why.
 
 With `trustExitCode` enabled, Git treats exit status **0** as a resolution and stages
 the file. Status **1** leaves the conflict unresolved. Git may ask whether to continue

@@ -74,15 +74,16 @@ quotes its complaint. Repair or reinstall that Git, or put the folder of another
 
 ## delta exited with status …, or git exited with status …
 
-These appear in a banner, followed by the program's own complaint, and the previous diff stays on
-screen. delta usually objects to a value in your `[delta]` gitconfig: `minus-style = notacolour`
-gives "Invalid color or style attribute: notacolour". Turning off **Use my [delta] gitconfig**
-(Settings › delta) confirms it. Git usually objects to an invalid regular expression in Settings ›
-Differences › **Ignore lines matching**. Fix the value, then press **Compare** (<kbd>⌘Enter</kbd> or <kbd>Ctrl+Enter</kbd>).
+delgui says **Could not draw this comparison** and adds the program's own complaint. A diff that
+was there before stays on screen. delta usually objects to a value in your `[delta]` gitconfig:
+`minus-style = notacolour` gives "Invalid color or style attribute: notacolour". Turning off
+**Use my [delta] gitconfig** (Settings › delta) confirms it. Git usually objects to an invalid
+regular expression in Settings › Differences › **Ignore lines matching**. Fix the value. After a
+change in your gitconfig, choose **Try again**.
 
 ## delta did not finish within … seconds
 
-The banner goes on: "delta's time grows with how much it has to draw: choose Differences only in
+The message goes on: "delta's time grows with how much it has to draw: choose Differences only in
 Settings to leave out the unchanged lines, or compare smaller inputs." Larger input gets more time
 ([Limits](reference.md#limits)), but a big pair that differs a lot, shown with context or whole,
 can still run out. Set Settings › Differences › **Show** to **Differences only**, or compare smaller

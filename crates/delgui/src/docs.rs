@@ -205,7 +205,7 @@ fn describe_error(error: &DeltaError) -> (&'static str, &'static str) {
         ),
         DeltaError::Refused { .. } => (
             "delta refuses the patch",
-            "Reported in a banner; the previous diff stays on screen.",
+            "The window gives the reason and offers **Try again**. A previous diff stays on screen.",
         ),
         DeltaError::GitNotFound => (
             "`git` is neither on `PATH` nor in the folders above",
@@ -217,7 +217,7 @@ fn describe_error(error: &DeltaError) -> (&'static str, &'static str) {
         ),
         DeltaError::GitRefused { .. } => (
             "`git` fails",
-            "delgui compares two short texts when it starts. If that fails, it quotes Git's complaint and exits. A later failure is reported in a banner.",
+            "delgui compares two short texts when it starts. If that fails, it quotes Git's complaint and exits. A later failure is reported in the window.",
         ),
         DeltaError::TimedOut { .. } => (
             "delta or Git takes longer than its [timeout](#limits)",
@@ -233,7 +233,7 @@ fn describe_error(error: &DeltaError) -> (&'static str, &'static str) {
         ),
         DeltaError::Io(_) => (
             "delta or Git cannot be started, or its output cannot be read",
-            "Fatal at startup; reported in a banner during a render.",
+            "Fatal at startup; reported in the window during a render.",
         ),
     }
 }
@@ -741,7 +741,7 @@ pub fn reference() -> String {
     let _ = write!(
         d,
         "\nOptions may appear between files until `--`. An unknown option such as `--wach`, including \
-         a `--flag=value` spelling, prints usage to stderr and exits with status 2. \
+         a `--flag=value` spelling, is named on stderr and delgui exits with status 2. \
          `--mergetool` takes exactly four paths and cannot follow other files or `--paste`.\n\n\
          In an ordinary comparison, files fill panels from the first empty one, adding \
          panels as needed up to the limit of {}; files beyond it are not loaded and the window \
@@ -860,7 +860,8 @@ pub fn reference() -> String {
          [install.md](install.md#install-delta) to install delta, and \
          [what to do if it is in another folder](install.md#start-delgui-from-a-terminal-on-macos).\n\n\
          If either is missing or unsupported, delgui prints why to stderr and exits 1. Started without a \
-         terminal, it shows the same message in a dialog.\n\n",
+         terminal, it shows the same message in a dialog. While the window is open, a failed comparison, \
+         open or save adds one line to stderr that starts with `delgui:`. Normal use prints nothing.\n\n",
         folders = INSTALL_FOLDERS.map(|folder| format!("`{folder}`")).join(", "),
     );
     d.push_str("| condition | what happens |\n| --- | --- |\n");

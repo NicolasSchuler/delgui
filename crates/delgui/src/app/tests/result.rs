@@ -91,7 +91,7 @@ fn a_take_that_no_longer_fits_is_refused_rather_than_guessed() {
     let mut app = merging_app("a\n", "b\n", vec![(hunk(4..6, 0..1), 0..1)]);
     app.take_hunk(0, &ctx);
     assert_eq!(app.panels[2].text, "a\n");
-    assert!(app.notice.is_some(), "and says so");
+    message(&mut app, "Compare again before taking");
 }
 
 #[test]
@@ -145,7 +145,7 @@ fn a_diverged_redo_keeps_newer_edits_and_clears_the_remaining_history() {
     assert_eq!(app.panels[2].text, "newer\n");
     assert!(app.panels[2].dirty);
     assert!(!app.result.can_undo() && !app.result.can_redo());
-    assert!(app.notice.as_deref().is_some_and(|s| s.contains("newer edits")));
+    message(&mut app, "newer edits");
 }
 
 #[test]
@@ -194,7 +194,7 @@ fn an_oversized_take_leaves_the_result_clean_and_the_previous_take_undoable() {
 
     app.take_hunk(0, &ctx);
 
-    assert_eq!(app.notice, Some(panel_limit_notice()));
+    assert_eq!(said(&mut app), [panel_limit_notice()]);
     assert_eq!(app.current_key(), key);
     assert_eq!(app.panels[2].text, full);
     assert!(!app.panels[2].dirty);
@@ -214,11 +214,7 @@ fn a_diverged_undo_entry_preserves_newer_text() {
 
     assert_eq!(app.panels[2].text, "newer\n");
     assert!(!app.result.can_undo() && !app.result.can_redo());
-    assert!(
-        app.notice
-            .as_deref()
-            .is_some_and(|n| n.contains("newer edits"))
-    );
+    message(&mut app, "newer edits");
 }
 
 /// `--paste`, the global hotkey and dropped files all fill the first empty
@@ -309,8 +305,8 @@ fn saving_over_an_input_panel_is_refused() {
     let mut app = merging_app("result\n", "input\n", Vec::new());
     app.panels[1].path = Some(path.clone());
     app.panels[2].saved_to = Some(path.clone());
-    app.save_result(SaveAction::Save);
-    assert!(app.error.is_some());
+    assert!(matches!(app.save_result(SaveAction::Save), SaveOutcome::Refused(_)));
+    message(&mut app, "is open in panel B");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "input\n");
     let _ = std::fs::remove_file(&path);
 }
@@ -329,7 +325,7 @@ fn a_plain_save_refuses_to_overwrite_an_external_change() {
     app.panels[result].text = "first save\n".into();
     app.panels[result].dirty = true;
 
-    assert!(app.save_result(SaveAction::Save));
+    assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
     assert_eq!(
         app.panels[result].saved_snapshot.as_deref(),
         Some("first save\n")
@@ -339,7 +335,7 @@ fn a_plain_save_refuses_to_overwrite_an_external_change() {
     app.panels[result].text = "later delgui edit\n".into();
     app.panels[result].dirty = true;
 
-    assert!(!app.save_result(SaveAction::Save));
+    assert!(matches!(app.save_result(SaveAction::Save), SaveOutcome::Refused(_)));
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         "external change\n"
@@ -349,9 +345,8 @@ fn a_plain_save_refuses_to_overwrite_an_external_change() {
         app.panels[result].saved_snapshot.as_deref(),
         Some("first save\n")
     );
-    let error = app.error.as_deref().expect("conflict explanation");
-    assert!(error.contains(&path.display().to_string()));
-    assert!(error.contains("changed outside delgui"));
+    let refusal = message(&mut app, "changed outside delgui");
+    assert!(refusal.text.contains(&path.display().to_string()), "{refusal:?}");
 
     std::fs::remove_dir_all(dir).ok();
 }
@@ -368,7 +363,7 @@ fn an_externally_replaced_result_is_not_reported_saved_and_guards_close() {
     app.panels[result].saved_to = Some(path.clone());
     app.panels[result].text = "delgui result\n".into();
     app.panels[result].dirty = true;
-    assert!(app.save_result(SaveAction::Save));
+    assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
 
     std::fs::write(&path, "external replacement\n").unwrap();
 
@@ -377,7 +372,7 @@ fn an_externally_replaced_result_is_not_reported_saved_and_guards_close() {
         app.result_identity_view(result).state,
         "saved file missing or changed"
     );
-    assert!(!app.save_result(SaveAction::Save));
+    assert!(matches!(app.save_result(SaveAction::Save), SaveOutcome::Refused(_)));
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         "external replacement\n"
@@ -416,7 +411,7 @@ fn a_deleted_result_destination_is_unsaved_and_guards_close() {
     app.panels[result].saved_to = Some(path.clone());
     app.panels[result].text = "only in delgui now\n".into();
     app.panels[result].dirty = true;
-    assert!(app.save_result(SaveAction::Save));
+    assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
 
     std::fs::remove_file(&path).unwrap();
 
@@ -458,7 +453,7 @@ fn saving_over_an_input_is_refused_through_a_path_alias() {
     app.panels[1].path = Some(alias);
     app.panels[2].saved_to = Some(path.clone());
 
-    assert!(!app.save_result(SaveAction::Save));
+    assert!(matches!(app.save_result(SaveAction::Save), SaveOutcome::Refused(_)));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "input\n");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -476,7 +471,7 @@ fn saving_over_a_hard_link_to_an_input_is_refused() {
     app.panels[1].path = Some(input.clone());
     app.panels[2].saved_to = Some(alias);
 
-    assert!(!app.save_result(SaveAction::Save));
+    assert!(matches!(app.save_result(SaveAction::Save), SaveOutcome::Refused(_)));
     assert_eq!(std::fs::read_to_string(&input).unwrap(), "input\n");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -491,7 +486,7 @@ fn an_empty_result_can_be_saved_atomically() {
     app.panels[result].dirty = true;
     app.panels[result].saved_to = Some(path.clone());
 
-    assert!(app.save_result(SaveAction::Save));
+    assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
     assert_eq!(std::fs::read(&path).unwrap(), b"");
     assert!(!app.panels[result].dirty);
     let parent = path.parent().unwrap();
