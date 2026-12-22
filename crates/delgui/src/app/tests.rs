@@ -3,6 +3,7 @@
 mod accessibility;
 mod comparison;
 mod dialogs;
+mod editor;
 mod following;
 mod git;
 mod interaction;

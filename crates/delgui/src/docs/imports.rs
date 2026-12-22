@@ -1,0 +1,325 @@
+//! What the modules of both crates take from elsewhere, read from their
+//! sources, for the rules in `ARCHITECTURE.md`.
+//!
+//! This knows just enough Rust to find every name by which code can reach
+//! another module: `use` in all its forms, and paths written out in the code.
+//! Code that exists only in tests is left out. A test may look behind any
+//! boundary.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A name from its crate on, such as `["delgui", "app", "files", "atomic_write"]`.
+pub(super) type Name = Vec<String>;
+
+struct Module {
+    /// What the page calls it, such as `app/files`. A module written inside a
+    /// file is a part of the file's.
+    file: String,
+    /// The names it imports, `*` for all of a module, and the paths they stand for.
+    imports: Vec<(String, Name)>,
+    /// Every path in its code, down to single words: after `use super::*` any
+    /// of them can be something that `super` imports.
+    mentions: BTreeSet<Name>,
+}
+
+/// Every module that is not only for tests, by its full name.
+pub(super) struct Sources(BTreeMap<Name, Module>);
+
+impl Sources {
+    /// Both crates, from their root files on. `read` returns the file at a path in
+    /// the repository.
+    pub(super) fn new(read: impl Fn(&str) -> String) -> Self {
+        let mut sources = Self(BTreeMap::new());
+        for (name, root) in [("delgui_core", "lib"), ("delgui", "main")] {
+            sources.add(vec![name.to_owned()], root.to_owned(), &read);
+        }
+        sources
+    }
+
+    fn add(&mut self, mut place: Name, file: String, read: &impl Fn(&str) -> String) {
+        let source = read(&format!("crates/{}/src/{file}.rs", place[0].replace('_', "-")));
+        let tokens = without_tests(&tokens(&source));
+        let module = || Module { file: file.clone(), imports: Vec::new(), mentions: BTreeSet::new() };
+        self.0.insert(place.clone(), module());
+        let (mut files, mut braces, mut rest) = (Vec::new(), Vec::new(), &tokens[..]);
+        let mut before = ["", ""];
+        while let [token, behind @ ..] = rest {
+            rest = behind;
+            match (*token, behind) {
+                ("mod", [name, ";", ..]) => files.push([&place[..], &[(*name).to_owned()]].concat()),
+                ("mod", [name, "{", behind @ ..]) => {
+                    place.push((*name).to_owned());
+                    self.0.insert(place.clone(), module());
+                    braces.push(true);
+                    rest = behind;
+                }
+                ("{", _) => braces.push(false),
+                ("}", _) => {
+                    if braces.pop() == Some(true) {
+                        place.pop();
+                    }
+                }
+                ("use", [first, ..]) if *first != "<" => {
+                    let imports = &mut self.0.get_mut(&place).unwrap().imports;
+                    rest = import(behind, Vec::new(), imports);
+                }
+                // Behind a dot or a type in angle brackets is something of its own.
+                (word, _) if is_word(word) && before[1] != "." && before != [">", "::"] => {
+                    let mut path = vec![word.to_owned()];
+                    while let ["::", next, behind @ ..] = rest && is_word(next) {
+                        path.push((*next).to_owned());
+                        rest = behind;
+                    }
+                    self.0.get_mut(&place).unwrap().mentions.insert(path);
+                }
+                _ => {}
+            }
+            before = [before[1], token];
+        }
+        for place in files {
+            let file = place[1..].join("/");
+            self.add(place, file, read);
+        }
+    }
+
+    /// Everything that the module which the page calls `file` takes from
+    /// elsewhere, and from its own other parts.
+    pub(super) fn names(&self, file: &str) -> BTreeSet<Name> {
+        let mut found = BTreeSet::new();
+        for (place, module) in self.0.iter().filter(|(_, module)| module.file == file) {
+            let globs = module.imports.iter().filter(|(name, _)| name == "*");
+            let globs: Vec<Name> = globs.filter_map(|(_, path)| self.resolve(place, path, &[])).collect();
+            found.extend(module.imports.iter().filter_map(|(_, path)| self.resolve(place, path, &globs)));
+            for path in &module.mentions {
+                let name = self.resolve(place, path, &globs);
+                // A variable can have the name of a module, and `ui` often does.
+                found.extend(name.filter(|name| path.len() > 1 || !self.0.contains_key(name)));
+            }
+        }
+        found
+    }
+
+    /// The module that has `name`, as the page calls it.
+    pub(super) fn home(&self, name: &[String]) -> Option<&str> {
+        (1..=name.len()).rev().find_map(|length| self.0.get(&name[..length])).map(|module| module.file.as_str())
+    }
+
+    /// Whether `name` is from `other`: a module or one below it, or else a path
+    /// in some other crate.
+    pub(super) fn is_from(&self, name: &[String], other: &str) -> bool {
+        match (self.home(name), name) {
+            (Some(home), _) => is_below(home, other),
+            // Everything in `std` is also what is in `std::fs`.
+            (None, [path @ .., last]) if last == "*" => is_below(&other.replace("::", "/"), &path.join("/")),
+            (None, _) => is_below(&name.join("/"), &other.replace("::", "/")),
+        }
+    }
+
+    /// What the map has to say of the modules that `module` uses, with the ones
+    /// below it counted in.
+    pub(super) fn arrow(&self, module: &str) -> String {
+        let (mut near, mut core) = (BTreeSet::new(), BTreeSet::new());
+        let in_core = self.0.iter().any(|(place, found)| found.file == module && place[0] == "delgui_core");
+        for name in self.files().into_iter().filter(|file| is_below(file, module)).flat_map(|file| self.names(file)) {
+            let Some(home) = self.home(&name).filter(|home| !is_below(home, module)) else { continue };
+            let constant = name.last().is_some_and(|last| !last.contains(char::is_lowercase));
+            match (home, module.strip_prefix("app/")) {
+                ("app", Some(_)) => {}
+                ("app", None) if constant => {
+                    near.insert("app constants");
+                }
+                (home, _) if name[0] == "delgui_core" && !in_core => {
+                    core.insert(home);
+                }
+                (home, below_app) => {
+                    near.insert(below_app.and_then(|_| home.strip_prefix("app/")).unwrap_or(home));
+                }
+            }
+        }
+        let core = core.into_iter().collect::<Vec<_>>();
+        let core = match core[..] {
+            [] => None,
+            [module] => Some(format!("delgui-core::{module}")),
+            _ => Some(format!("delgui-core::{{{}}}", core.join(", "))),
+        };
+        let uses: Vec<String> = near.into_iter().map(str::to_owned).chain(core).collect();
+        if uses.is_empty() { String::new() } else { format!("[-> {}]", uses.join(", ")) }
+    }
+
+    pub(super) fn files(&self) -> BTreeSet<&str> {
+        self.0.values().map(|module| module.file.as_str()).collect()
+    }
+
+    /// The full name of what `path` means in the module at `place`, which imports
+    /// all of `globs`. A single word that is not imported there has none: it is
+    /// the module's own.
+    fn resolve(&self, place: &[String], path: &[String], globs: &[Name]) -> Option<Name> {
+        let (first, rest) = path.split_first()?;
+        let mut name = match first.as_str() {
+            "crate" => place[..1].to_vec(),
+            "self" => place.to_vec(),
+            "super" => place[..place.len() - 1].to_vec(),
+            word => match self.look_up(place, word).or_else(|| globs.iter().find_map(|glob| self.look_up(glob, word))) {
+                Some(name) => name,
+                None if rest.is_empty() => return None,
+                None => vec![word.to_owned()],
+            },
+        };
+        for word in rest {
+            // What a module only passes on is its own for everyone outside of it.
+            // The root of a crate is there to pass things on.
+            let sees_imports = place.starts_with(&name) || name.len() == 1;
+            match (word.as_str(), sees_imports.then(|| self.look_up(&name, word)).flatten()) {
+                ("super", _) => name.truncate(name.len() - 1),
+                ("*", _) if self.0.contains_key(&name) => {}
+                (_, Some(found)) => name = found,
+                (_, None) => name.push(word.clone()),
+            }
+        }
+        Some(name)
+    }
+
+    /// What `word` is in the module at `place`, if that is another module below
+    /// it or something it imports.
+    fn look_up(&self, place: &[String], word: &str) -> Option<Name> {
+        let below = [place, &[word.to_owned()]].concat();
+        if self.0.contains_key(&below) {
+            return Some(below);
+        }
+        let (_, path) = self.0.get(place)?.imports.iter().find(|(name, _)| name == word)?;
+        // `use egui::{self, Ui}`: the first word is the crate and not the import.
+        if path[0] == word { Some(path.clone()) } else { self.resolve(place, path, &[]) }
+    }
+}
+
+/// Add what the `use` before `tokens` imports, one tree of it at a time, and
+/// return what is behind the tree.
+fn import<'a>(mut tokens: &'a [&'a str], mut path: Name, found: &mut Vec<(String, Name)>) -> &'a [&'a str] {
+    loop {
+        match tokens {
+            ["::", rest @ ..] => tokens = rest,
+            ["{", rest @ ..] => {
+                tokens = rest;
+                while !matches!(tokens, ["}", ..] | []) {
+                    tokens = import(tokens, path.clone(), found);
+                    tokens = tokens.strip_prefix(&[","]).unwrap_or(tokens);
+                }
+                return tokens.get(1..).unwrap_or_default();
+            }
+            [word, "::", rest @ ..] => {
+                path.push((*word).to_owned());
+                tokens = rest;
+            }
+            [word, rest @ ..] => {
+                // `a::{self}` is `a` itself.
+                if *word != "self" || path.is_empty() {
+                    path.push((*word).to_owned());
+                }
+                let (name, rest) = match rest {
+                    ["as", name, rest @ ..] => ((*name).to_owned(), rest),
+                    _ => (path.last().cloned().unwrap_or_default(), rest),
+                };
+                found.push((name, path));
+                return rest;
+            }
+            [] => return tokens,
+        }
+    }
+}
+
+/// Whether `path` is `folder` or something in it.
+fn is_below(path: &str, folder: &str) -> bool {
+    path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+fn is_word(token: &str) -> bool {
+    token.starts_with(|first: char| first.is_alphabetic() || first == '_')
+}
+
+/// The words and signs of `source`, without its comments, strings and numbers.
+fn tokens(source: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut rest = source;
+    while let Some(first) = rest.chars().next() {
+        let word = rest.find(|next: char| !next.is_alphanumeric() && next != '_').unwrap_or(rest.len());
+        let hashes = rest[word..].len() - rest[word..].trim_start_matches('#').len();
+        let raw = ["r", "br", "cr"].contains(&&rest[..word]) && rest[word + hashes..].starts_with('"');
+        let until = |start: usize, end: &str| rest[start..].find(end).map_or(rest.len(), |at| start + at + end.len());
+        let (length, named) = if rest.starts_with("//") {
+            (until(0, "\n"), false)
+        } else if rest.starts_with("/*") {
+            (until(0, "*/"), false)
+        } else if raw {
+            (until(word + hashes + 1, &format!("\"{}", "#".repeat(hashes))), false)
+        } else if first == '"' {
+            let mut escaped = false;
+            let end = rest[1..].find(|next| {
+                let ends = next == '"' && !escaped;
+                escaped = next == '\\' && !escaped;
+                ends
+            });
+            (end.map_or(rest.len(), |end| end + 2), false)
+        } else if rest.starts_with("'\\") {
+            (until(3, "'"), false)
+        } else if first == '\'' {
+            // A letter in quotes, or a lifetime.
+            let letter = rest[1..].chars().next().map_or(1, |letter| 1 + letter.len_utf8());
+            let name = rest[1..].find(|next: char| !next.is_alphanumeric() && next != '_');
+            (if rest[letter..].starts_with('\'') { letter + 1 } else { name.map_or(rest.len(), |end| end + 1) }, false)
+        } else if word > 0 {
+            (word, !first.is_numeric())
+        } else if ["::", "..", "->", "=>"].iter().any(|sign| rest.starts_with(sign)) {
+            (2, true)
+        } else {
+            (first.len_utf8(), !first.is_whitespace())
+        };
+        if named {
+            found.push(&rest[..length]);
+        }
+        rest = &rest[length..];
+    }
+    found
+}
+
+/// The code that is built outside of tests as well.
+fn without_tests<'a>(tokens: &[&'a str]) -> Vec<&'a str> {
+    let (mut kept, mut rest) = (Vec::new(), tokens);
+    while let [token, behind @ ..] = rest {
+        let only_tests = [
+            &["#", "[", "test", "]"][..], &["#", "[", "cfg", "(", "test", ")"], &["#", "[", "cfg", "(", "all", "(", "test"],
+        ];
+        if only_tests.iter().any(|attribute| rest.starts_with(attribute)) {
+            rest = &rest[item(rest)..];
+        } else {
+            kept.push(*token);
+            rest = behind;
+        }
+    }
+    kept
+}
+
+/// How many tokens the item at the start of `tokens` has, with its attributes:
+/// up to its semicolon, its last brace, or the comma behind a field.
+fn item(tokens: &[&str]) -> usize {
+    let (mut open, mut generics) = (0, 0);
+    let mut attribute = false;
+    for (at, token) in tokens.iter().enumerate() {
+        match *token {
+            "#" if open == 0 => attribute = true,
+            "(" | "[" | "{" => open += 1,
+            ")" | "]" | "}" if open == 0 => return at,
+            ")" | "]" | "}" => {
+                open -= 1;
+                if open == 0 && *token == "}" {
+                    return at + 1;
+                }
+                attribute &= open > 0;
+            }
+            "<" if open == 0 => generics += 1,
+            ">" if open == 0 => generics -= 1,
+            ";" | "," if open == 0 && generics == 0 && !attribute => return at + 1,
+            _ => {}
+        }
+    }
+    tokens.len()
+}

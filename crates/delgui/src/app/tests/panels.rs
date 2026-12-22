@@ -253,7 +253,7 @@ fn explicit_file_pairs_compare_even_when_one_or_both_files_are_empty() {
             false,
             &Cancel::default(),
         ).unwrap();
-        assert_eq!(render::is_empty(&cached.lines), a == b);
+        assert_eq!(cached.is_blank(), a == b);
         if a != b {
             let change = &cached.hunks[0].0;
             assert_eq!(change.old.len(), usize::from(!a.is_empty()));

@@ -202,62 +202,19 @@ impl App {
                         header.rect.bottom(),
                         Stroke::new(1.0, t.border_subtle),
                     );
-                    Frame::new().inner_margin(Margin::symmetric(4, 4)).show(ui, |ui| {
-                        egui::ScrollArea::both()
-                            .id_salt(self.panels[i].id())
-                            .auto_shrink([false, false])
-                            // egui's 64 pt default minimum otherwise overrules
-                            // this compact viewport and pushes the card below its row.
-                            .min_scrolled_height(0.0)
-                            .max_height(whole_rows(ui, EDITOR_PAD))
-                            .show(ui, |ui| {
-                                let editor_name = format!(
-                                    "Panel {} editor, {}",
-                                    title(i),
-                                    self.panel_label(i)
-                                );
-                                let (response, edit) = self.panels[i].edit(ui, |text, id| {
-                                    egui::TextEdit::multiline(text)
-                                        .id(id)
-                                        .font(TextStyle::Monospace)
-                                        .frame(Frame::new().inner_margin(Margin::symmetric(8, 6)))
-                                        .background_color(t.surface_sunken)
-                                        .desired_width(f32::INFINITY)
-                                        .desired_rows(8)
-                                        // Not "Panel A editor — …": the card is
-                                        // already headed by an A chip, and the
-                                        // screen reader gets `editor_name` below.
-                                        .hint_text("Paste here, or drop a file")
-                                });
-                                ui.ctx().accesskit_node_builder(response.id, |node| {
-                                    node.set_label(editor_name);
-                                });
-                                if self.focus_panel == Some(i) {
-                                    response.request_focus();
-                                    self.focus_panel = None;
-                                }
-                                if response.has_focus() {
-                                    self.focused = i;
-                                    ui.painter().rect_stroke(
-                                        response.rect,
-                                        radius::CONTROL,
-                                        Stroke::new(2.0, t.accent),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                }
-                                if response.gained_focus() {
-                                    editor_gained_focus = true;
-                                }
-                                match edit {
-                                    Edit::Unchanged => {}
-                                    Edit::Accepted => {
-                                        self.panels[i].edited_by_hand();
-                                        self.touch_edit(i);
-                                    }
-                                    Edit::TooLarge => self.messages.too_large(),
-                                }
-                            });
-                    });
+                    let editor_name = format!("Panel {} editor, {}", title(i), self.panel_label(i));
+                    // Not "Panel A editor — …": the card is already headed by an
+                    // A chip, and the screen reader gets `editor_name`.
+                    let hint = "Paste here, or drop a file";
+                    let (response, changed) = Frame::new()
+                        .inner_margin(Margin::symmetric(4, 4))
+                        .show(ui, |ui| self.editor(ui, i, editor_name, hint))
+                        .inner;
+                    editor_gained_focus |= response.gained_focus();
+                    if changed {
+                        self.panels[i].edited_by_hand();
+                        self.touch_edit(i);
+                    }
                 });
                 self.panel_rects[i] = card.response.rect;
                 if reveal_target == Some(i) || editor_gained_focus {

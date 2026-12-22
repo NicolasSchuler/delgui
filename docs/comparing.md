@@ -84,8 +84,9 @@ In **Settings → delta → Highlight**, choose **Characters** to spot a single 
 | **Numbers** | Show or hide line numbers. In one column without them, each line starts with its `+` or `-` instead. |
 | **Wrap** | Continue a long line on the rows below it. With Wrap off, the column edge cuts the line. This needs **Side by side**. In one column, scroll sideways. |
 
-Resizing the window changes the column count beside **Copy diff**. Delta redraws after a
-short pause. [Choose a language](appearance.md#the-language-chip) if pasted code looks plain.
+Resizing the window changes the column count beside **Copy diff**. After a short pause,
+delta redraws and long texts in the panels are wrapped to the new width.
+[Choose a language](appearance.md#the-language-chip) if pasted code looks plain.
 
 > **No highlights on the last line?** If both versions lack a final newline, delta can show
 > separate removed and added blocks. Add a newline to both to pair the lines.

@@ -5,23 +5,23 @@
 ## Module Map & Allowed Dependencies
 
 ```text
-crates/delgui-core  (zero GUI, serde, or CLI dependencies)
+crates/delgui-core  (no GUI, serde or CLI crate)
   Pure domain (no I/O, no subprocesses):
     ansi         ANSI byte stream -> styled Line / Span / Color
     merge        unified diff Hunk parsing, verification and splicing; what two sides changed in
-                 one ancestor, what a result lacks of it, and what taking a hunk does
+                 one ancestor, what a result lacks of it, and what taking a hunk does [-> markers]
     markers      (private; re-exported via merge) maps --hunk-label rows -> hunks [-> ansi]
     language     prose-biased syntax heuristic
     fit          rows and columns for long lines, chosen from the patch [-> merge]
   Subprocess & OS adapters:
     process      (private) bounded child runner, /dev/fd pipes, Cancel, timeouts
     programs     (private) finds delta and git on PATH, then in INSTALL_FOLDERS
-    delta        Git/delta discovery, Options, fingerprint, diff/render [-> process, programs, merge, fit]
+    delta        Git/delta discovery, Options, fingerprint, diff/render [-> fit, merge, process, programs]
     config       local Git/delta config and ordered presets [-> delta, process]
     watch        parent-directory FileWatcher with rename rebinding (notify)
   Core facade:
     comparison   compare() -> Comparison, the entry point for everything drawn; exact_hunks() ->
-                 verified Hunks without a rendering [-> delta, config, ansi, markers, merge, fit]
+                 verified Hunks without a rendering [-> ansi, config, delta, fit, markers, merge]
 
 crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
   Composition root & CLI:
@@ -29,40 +29,57 @@ crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
     cli          OS-string argument parser (literal paths, --, --mergetool)
   Application state & coordination:
     app          frame loop, UI composition, scheduling, focus, close guards (delegates state and views)
-    app/document         Panel buffers, DocumentId, revisions, snapshots, the input editor [-> delgui-core, files]
-    app/result           ResultState, seed, bounded take undo/redo [-> delgui-core::merge]
-    app/merge_session    Git MERGED destination, expected bytes, exit resolution [-> files]
+    app/document         Panel buffers, DocumentId, revisions, snapshots [-> files,
+                         delgui-core::{delta, language}]
+    app/result           ResultState, seed, bounded take undo/redo [-> document, delgui-core::merge]
+    app/merge_session    Git MERGED destination, expected bytes, exit resolution [-> document, files]
     app/files            bounded reads, inode/entry checks, atomic writes
-    app/follow           watcher subscriptions and per-path reload deadlines [-> delgui-core::watch]
-    app/render_controller single-flight worker, Cancel, RenderKey cache and last failure [-> delgui-core::comparison]
-    app/messages         what went wrong or is left to do, and the button for it [-> desktop, render, ui::Tone]
-    app/navigation       per-pair hunk, Find, and scroll positions
-    app/preferences      committed settings, drafts, discovery, effective Options [-> settings, core]
+    app/follow           watcher subscriptions and per-path reload deadlines [-> document, files,
+                         delgui-core::watch]
+    app/render_controller single-flight worker, Cancel, RenderKey cache and last failure [-> document,
+                         settings, delgui-core::{ansi, comparison, delta, fit, merge}]
+    app/messages         what went wrong or is left to do, and the button for it [-> desktop, document, ui]
+    app/navigation       per-pair hunk, Find, and scroll positions [-> document]
+    app/preferences      committed settings, drafts, discovery, effective Options [-> render_controller,
+                         settings, delgui-core::{config, delta}]
     app/reader_tree      frames that go without an accessibility tree
   Application views (impl App; draw one area of the window and turn clicks into App calls):
-    app/panel_view       input panels, their headers and menus, the comparison strip
-    app/diff_view        diff, navigation row, Find bar, take controls, empty states [-> render]
-    app/result_view      the band the result is edited in
-    app/settings_view    settings drawer [-> settings, fonts]
-    app/dialogs          help and the questions before discarding, quitting or saving [-> keys]
+    app/panel_view       input panels, their headers and menus, the comparison strip [-> keys, messages,
+                         preferences, theme, ui]
+    app/diff_view        diff, navigation row, Find bar, take controls, empty states [-> dialogs, keys,
+                         messages, render, settings, theme, ui, delgui-core::{ansi, merge}]
+    app/result_view      the band the result is edited in [-> keys, merge_session, settings, theme, ui]
+    app/editor           the text editor of the input panels and of the result, its line width, focus
+                         ring and undo history [-> document, theme, ui]
+    app/settings_view    settings drawer [-> fonts, preferences, settings, theme, ui, delgui-core::delta]
+    app/dialogs          help and the questions before discarding, quitting or saving [-> desktop,
+                         document, files, hotkey, keys, merge_session, messages, theme, ui]
   Presentation & platform leaves:
-    theme        colour/spacing/type Tokens -> egui Visuals (no app deps) [-> fonts]
+    theme        colour/spacing/type Tokens -> egui Visuals [-> fonts]
     ui           reusable styled controls [-> theme]
-    render       arithmetic row layout, viewport-only shaping, AccessKit [-> delgui-core::ansi, theme, ui]
+    render       arithmetic row layout, viewport-only shaping, AccessKit [-> theme, ui, delgui-core::ansi]
     keys         single keymap table and platform chord formatting
     fonts        system font discovery, read-fonts validation, monospace probing
-    settings     RON persistence + #[serde(remote)] mirrors [-> delgui-core::delta, fonts, app constants]
-    hotkey       global capture shortcut + hotkey/linux.rs X11 adapter [-> app constants, keys]
+    settings     RON persistence + #[serde(remote)] mirrors [-> app constants, fonts, delgui-core::delta]
+    hotkey       global capture shortcut + hotkey/linux.rs X11 adapter [-> app constants, desktop, keys]
     menu         (macOS) NSApplication subclass routing Quit to window close guard
     desktop      system file dialogs and clipboard text; tests queue the answers
   Test-only harnesses:
     docs         (#[cfg(test)]) generates & enforces docs/reference.md, <kbd> chords, GIT_SETUP
+    docs/imports what each module takes from the others, for the rules below
     app/showcase offscreen egui_kittest screenshot generator
     app/tests/window   whole headless window, driven by accessible names (journeys, look, random_use)
     app/tests/painter  CPU painter for the tests that look at pixels
 ```
 
-**Dependency rules:** `delgui` → `delgui-core` (never reversed). Pure modules in `delgui-core` (`ansi`, `merge`, `markers`, `language`, `fit`) never import `process`, `delta`, `config`, or `watch`. Leaf UI modules (`theme`, `ui`, `render`, `keys`, `fonts`, `cli`) never depend on `app` state. Drawing happens in `app.rs`, in the application views, and in `ui` and `render`; the other `app/*` modules own state and draw nothing. The one exception is `Panel::edit` in `app/document`, which builds the input editor.
+**Dependency rules**, checked against the sources by `docs::tests::the_modules_keep_to_the_dependency_rules`:
+
+- `delgui` depends on `delgui-core`, never the other way round. The only crates that `delgui-core` depends on are `anstyle-parse`, `libc`, `memchr` and `notify`.
+- An arrow in the map names every other module that a module uses. `main` and `app` have none: they put the rest together. What `app` itself declares is there for every `app/*` module, and other modules take only constants from it.
+- Pure modules in `delgui-core` (`ansi`, `merge`, `markers`, `language`, `fit`) never use `process`, `programs`, `delta`, `config`, `watch`, `libc`, `notify`, `std::env`, `std::fs`, `std::io`, `std::net`, `std::os`, `std::process` or `std::thread`.
+- Leaf UI modules (`theme`, `ui`, `render`, `keys`, `fonts`, `cli`) never use `app`.
+- Application state other than `app` itself draws nothing. It never uses `theme`, `render` or `ui`, except for `ui::Tone`, which says how much a message matters.
+- Widgets and painting are for `app`, the application views, `theme`, `ui`, `render` and `fonts`. All that other modules use of `egui` is `Context`, `Event`, `Id`, `InputState`, `Key`, `Modifiers`, `RawInput`, `ThemePreference`, `ViewportBuilder`, `ViewportCommand`, `ViewportEvent` and `ViewportId`.
 
 ## Declared Axes of Change
 

@@ -353,6 +353,7 @@ If either is missing or unsupported, delgui prints why to stderr and exits 1. St
 | Rows for a long line, side by side | 8 to 60 below the first | With Wrap on, every comparison gets as many as its longest changed line needs. Many long lines share a budget, because each row takes delta time. A count beside the difference counter says how many changed lines are cut off even so. |
 | Length of a line, in one column | 3000 to 6000 characters | As many as the longest line needs. Beyond that, delta 0.18 takes too long to compare two lines, and newer versions no longer find what changed in them. Lines cut off are counted as they are side by side. |
 | Undo history | 100 takes or 64 MB | Snapshots of a result that may be megabytes, so it is bounded twice. |
+| Undo while typing | 100 steps or 64 MB in each panel | Each step is a copy of the whole text, so a full panel can go back about 15 times. |
 | Timeout for Git and delta | 15 s, plus 8 s per MB of input | A render that would otherwise hang is stopped. The input is the two panels for Git and the patch for delta, which is what grows when the two panels differ a lot. |
 | Output from Git and delta | 128 MiB on stdout, 1 MiB on stderr | More is reported as a failure rather than read into memory. |
 

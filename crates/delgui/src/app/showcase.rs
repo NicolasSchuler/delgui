@@ -45,14 +45,12 @@ const WIDTH: f32 = 1206.0;
 const HERO_HEIGHT: f32 = 700.0;
 
 /// The merge scene's height. The result band takes 45% of what the panels
-/// leave, and its viewport is sized in whole rows, so the editor needs fifteen:
-/// thirteen lines, the empty one after the last newline where a caret at the
-/// end sits, and one more for the frame's 6 pt bottom margin. At 1020 it got
-/// fourteen, and with the result focused the ring lost its bottom edge, the
-/// caret was cut and a scrollbar track showed. 1036 is the first height that
-/// holds all fifteen; 1052 leaves room for an interface font a little taller
-/// than this machine's. The three differences left after the take fit above
-/// the band with room to spare.
+/// leave, and its viewport is sized in whole rows, so the editor needs fourteen:
+/// thirteen lines, and the empty one after the last newline where a caret at the
+/// end sits. At 985 it gets thirteen, and the caret is out of view and a
+/// scrollbar track shows. 990 holds all fourteen; 1052 holds one more, which
+/// leaves room for an interface font taller than this machine's. The three
+/// differences left after the take fit above the band with room to spare.
 const MERGE_HEIGHT: f32 = 1052.0;
 
 /// The variable `scripts/showcase.sh` names its output directory in.
@@ -216,8 +214,8 @@ fn assert_inside(rect: egui::Rect, within: egui::Rect, what: &str, where_: &str)
 ///
 /// egui records each widget's rect clipped to its parent's clip rect, and that
 /// differs from the rect itself exactly when part of the widget is out of view.
-/// Which is what a band a row too short did: the focus ring lost its bottom
-/// edge, the caret on the last line was cut and a scrollbar track showed.
+/// Which is what a band a row too short does: the caret on the last line is out
+/// of view and a scrollbar track shows.
 fn assert_result_unclipped(harness: &Harness<'static, App>) {
     let i = harness.state().result_panel().expect("a result panel");
     let editor = harness.ctx.read_response(harness.state().panels[i].editor_id()).expect("the result editor was laid out");

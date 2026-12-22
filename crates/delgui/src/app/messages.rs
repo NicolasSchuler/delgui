@@ -14,7 +14,6 @@ use std::path::PathBuf;
 
 use super::{App, DestructiveAction, DocumentId, MAX_PANELS, panel_limit_notice};
 use crate::desktop;
-use crate::render;
 use crate::ui::Tone;
 
 /// What a message is about. A subject has one message at a time, so a later
@@ -228,7 +227,7 @@ impl App {
         }
         if let Some(cached) = self.shown_diff() {
             // Without rows, the card says it where they would be.
-            if let Some(problem) = cached.problem.clone().filter(|_| !render::is_empty(&cached.lines)) {
+            if let Some(problem) = cached.problem.clone().filter(|_| !cached.is_blank()) {
                 add(About::Diff, Tone::Warning, problem, None);
             }
             if !cached.warnings.is_empty() {
@@ -266,7 +265,7 @@ impl App {
             About::Follow(path) => {
                 !self.panels.iter().any(|panel| !panel.watch && panel.path.as_ref() == Some(path))
             }
-            About::Search => self.shown_diff().is_some_and(|cached| !render::is_empty(&cached.lines)),
+            About::Search => self.shown_diff().is_some_and(|cached| !cached.is_blank()),
             About::Gitconfig => self.preferences.settings.inherit_gitconfig,
             About::Note | About::Placing | About::Paste | About::Take | About::DiskCopy | About::Preferences
             | About::Watching | About::Merge | About::Comparison | About::File(_) | About::Diff | About::Delta

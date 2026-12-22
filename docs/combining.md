@@ -39,7 +39,8 @@ it would copy, it hides the take buttons and displays the reason. You can still 
 
 **Undo** in the strip reverses the last take. With no text field focused, use
 <kbd>⌘Z</kbd> or <kbd>Ctrl+Z</kbd> to undo, and <kbd>⌘⇧Z</kbd> or <kbd>Ctrl+Shift+Z</kbd>
-to redo. In a text field these shortcuts affect your typing.
+to redo. In a text field these shortcuts affect your typing, and
+[a very long text has fewer steps](reference.md#limits).
 
 > **Undo unwanted takes before typing in the result.** A manual edit clears the
 > [take history](reference.md#limits). The original panels stay available.

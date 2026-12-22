@@ -68,13 +68,6 @@ fn xterm256(i: u8, ansi16: &[Color32; 16]) -> Color32 {
     }
 }
 
-/// True when delta printed neither text nor a background fill.
-///
-/// The comparison's patch determines equality independently of the rendering.
-pub fn is_empty(lines: &[Line]) -> bool {
-    ansi::body(lines).is_empty()
-}
-
 /// The visual tail requested by ANSI erase-to-end-of-line (`ESC[K`).
 ///
 /// It is metadata rather than spaces in the laid-out text: terminal erase cells
@@ -821,7 +814,7 @@ impl PreparedLayout {
 
     /// True when the body contains nothing to draw.
     pub fn is_empty(&self) -> bool {
-        is_empty(self.rows())
+        ansi::body(self.rows()).is_empty()
     }
 
     /// The rendered body as a single string, for checking chunked text against it.
@@ -1743,7 +1736,6 @@ mod tests {
         let rows = ansi::parse(b"\x1b[48;2;0;40;0m\x1b[0K\x1b[0m\n");
         let prepared = layout(&rows);
         assert_eq!(prepared.to_text(), "", "an erase fill contributes no selectable padding");
-        assert!(!is_empty(&rows));
         assert!(!prepared.is_empty(), "keep the navigation, Find and Copy controls");
     }
 

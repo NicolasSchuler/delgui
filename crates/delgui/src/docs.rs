@@ -973,6 +973,14 @@ pub fn reference() -> String {
     );
     let _ = writeln!(
         d,
+        "| Undo while typing | {} steps or {} in each panel | Each step is a copy of the whole \
+         text, so a full panel can go back about {} times. |",
+        app::UNDO_DEPTH,
+        bytes(app::UNDO_BYTES),
+        app::UNDO_BYTES / app::MAX_PANEL_BYTES - 1
+    );
+    let _ = writeln!(
+        d,
         "| Timeout for Git and delta | {} s, plus {} s per MB of input | A render that would \
          otherwise hang is stopped. The input is the two panels for Git and the patch for delta, \
          which is what grows when the two panels differ a lot. |",
@@ -1157,13 +1165,17 @@ pub fn reference() -> String {
     d
 }
 
+mod imports;
+
 #[cfg(test)]
 mod tests {
+    use super::imports::Sources;
     use super::*;
     use crate::app::{App, Catalogs, Launch};
     use delgui_core::delta::Delta;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable as _;
+    use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
@@ -1473,11 +1485,18 @@ mod tests {
         assert!(checked > 0, "no <kbd> found in README.md or docs/, so nothing was checked");
     }
 
-    /// The modules a part of the map in `ARCHITECTURE.md` lists, one per row.
-    /// A row that needs a second line indents it further.
-    fn rows(map: &str) -> Vec<&str> {
-        let names = map.lines().filter_map(|row| row.strip_prefix("    ")?.split(' ').next());
-        names.filter(|name| !name.is_empty()).collect()
+    /// The modules a part of the map in `ARCHITECTURE.md` lists, one per row, and
+    /// what it says of them. A row that needs a second line indents it further.
+    fn rows(map: &str) -> Vec<(&str, String)> {
+        let mut rows: Vec<(&str, String)> = Vec::new();
+        for line in map.lines().filter_map(|line| line.strip_prefix("    ")) {
+            match (line.split_once(' '), rows.last_mut()) {
+                (Some(("", more)), Some((_, text))) => *text += &format!(" {}", more.trim()),
+                (Some((name, text)), _) => rows.push((name, text.trim().to_owned())),
+                (None, _) => {}
+            }
+        }
+        rows
     }
 
     /// Changes are planned on the module map, so a module it leaves out or one
@@ -1488,7 +1507,8 @@ mod tests {
         let map = page.split("```").nth(1).expect("the module map is the first code block");
         let (core, gui) = map.split_once("\ncrates/delgui ").expect("the map has both crates");
         for (map, folder) in [(core, "crates/delgui-core/src"), (gui, "crates/delgui/src")] {
-            let (named, modules) = (rows(map), modules(folder));
+            let named: Vec<&str> = rows(map).into_iter().map(|(name, _)| name).collect();
+            let modules = modules(folder);
             let left_out: Vec<&String> = modules
                 .iter()
                 .filter(|module| *module != "lib" && !module.starts_with("app/tests"))
@@ -1500,34 +1520,142 @@ mod tests {
         }
     }
 
-    /// Both lists of a rule come from its sentence on the page, so the page and
+    /// Where the code does what `ARCHITECTURE.md` rules out, or no longer does
+    /// what it says. The lists of every rule come from the page, so the page and
     /// the code can only change together.
-    #[test]
-    fn the_modules_keep_to_the_dependency_rules() {
-        let page = read("ARCHITECTURE.md");
+    fn broken_rules(page: &str, core_manifest: &str, sources: &Sources) -> Vec<String> {
         let quoted = |text: &str| text.split('`').skip(1).step_by(2).map(str::to_owned).collect::<Vec<_>>();
-        let rules = [
-            ("Pure modules in `delgui-core` (", "crates/delgui-core/src"),
-            ("Leaf UI modules (", "crates/delgui/src"),
-        ];
-        for (rule, folder) in rules {
-            let sentence = page.split_once(rule).expect("the rule").1.split(". ").next().unwrap_or_default();
-            let (modules, others) = sentence.split_once(") never ").expect("what the rule forbids");
-            let others = quoted(others);
-            assert!(!others.is_empty(), "nothing is forbidden after {rule:?}");
-            for module in quoted(modules) {
-                let source = read(&format!("{folder}/{module}.rs"));
-                let code = source.lines().filter(|line| !line.trim_start().starts_with("//"));
-                let import = code.into_iter().find(|line| others.iter().any(|o| line.contains(&format!("crate::{o}"))));
-                assert_eq!(import, None, "ARCHITECTURE.md rules this out in {module}");
+        let rule = |start: &str| {
+            let rule = page.split_once(start).unwrap_or_else(|| panic!("the page has no {start:?}")).1;
+            rule.lines().next().unwrap_or_default().to_owned()
+        };
+        let map = page.split("```").nth(1).expect("the module map is the first code block");
+        let part = |start: &str| {
+            let part = map.split_once(&format!("\n  {start}")).unwrap_or_else(|| panic!("the map has no {start:?}")).1;
+            let part: Vec<&str> = part.lines().skip(1).take_while(|line| line.starts_with("    ")).collect();
+            rows(&part.join("\n")).into_iter().map(|(name, _)| name.to_owned()).collect::<Vec<_>>()
+        };
+        let mut broken = Vec::new();
+
+        let mut crates = BTreeSet::new();
+        let mut table = "";
+        for line in core_manifest.lines().filter(|line| !line.starts_with('#')) {
+            if let Some(header) = line.strip_prefix('[') {
+                table = header.trim_end_matches(']');
+                // `[dependencies.serde]` is a table of its own.
+                crates.extend(table.split_once("dependencies.").map(|(_, name)| name.to_owned()));
+            } else if table.ends_with("dependencies") && !table.ends_with("dev-dependencies") {
+                crates.extend(line.split(['.', ' ', '=']).next().filter(|name| !name.is_empty()).map(str::to_owned));
+            }
+        }
+        if crates != quoted(&rule("The only crates that `delgui-core` depends on are ")).into_iter().collect() {
+            broken.push(format!("delgui-core depends on {crates:?}"));
+        }
+
+        let state = part("Application state").into_iter().filter(|module| module != "app").collect::<Vec<_>>();
+        let views = rule("draws nothing. It never uses ");
+        let (views, data) = views.split_once(", except for ").expect("what the state may take from a view");
+        let mut never = vec![(state, quoted(views), quoted(data))];
+        for start in ["- Pure modules in `delgui-core` (", "- Leaf UI modules ("] {
+            let rule = rule(start);
+            let (modules, others) = rule.split_once(") never use ").expect("what the rule forbids");
+            never.push((quoted(modules), quoted(others), Vec::new()));
+        }
+        for (modules, others, allowed) in never {
+            assert!(!modules.is_empty() && !others.is_empty(), "a rule about {modules:?} and {others:?}");
+            for module in modules {
+                let names = sources.names(&module).into_iter().filter(|name| others.iter().any(|other| sources.is_from(name, other)));
+                let names = names.map(|name| name.join("::")).filter(|name| {
+                    !allowed.iter().any(|item| format!("{name}::").starts_with(&format!("delgui::{item}::")))
+                });
+                broken.extend(names.map(|name| format!("{module} uses {name}")));
             }
         }
 
-        let state = page.split_once("  Application state").expect("a block for the state").1;
-        let state = state.split_once("  Application views").expect("a block for the views").0;
-        for module in rows(state) {
-            let draws = read(&format!("crates/delgui/src/{module}.rs")).contains("egui::Ui");
-            assert_eq!(draws, ["app", "app/document"].contains(&module), "does {module} draw?");
+        let widgets = rule("- Widgets and painting are for ");
+        let (painters, harmless) = widgets.split_once(". All that other modules use of `egui` is ").expect("what is no widget");
+        let (painters, harmless) = ([quoted(painters), part("Application views")].concat(), quoted(harmless));
+        for module in sources.files().into_iter().filter(|module| !painters.iter().any(|painter| painter == module)) {
+            for name in sources.names(module) {
+                if let [first, item, ..] = &name[usize::from(name[0] == "eframe")..] && first == "egui" && !harmless.contains(item) {
+                    broken.push(format!("{module} uses {}", name.join("::")));
+                }
+            }
+        }
+
+        let used = sources.files();
+        for (module, text) in rows(map).into_iter().filter(|(module, _)| used.contains(module) && !["main", "app"].contains(module)) {
+            let arrow = sources.arrow(module);
+            if text.find("[->").map_or("", |at| &text[at..]) != arrow {
+                broken.push(format!("the row of {module} has to end in {arrow:?}"));
+            }
+        }
+        broken
+    }
+
+    #[test]
+    fn the_modules_keep_to_the_dependency_rules() {
+        let broken = broken_rules(&read("ARCHITECTURE.md"), &read("crates/delgui-core/Cargo.toml"), &Sources::new(read));
+        assert!(broken.is_empty(), "ARCHITECTURE.md says otherwise:\n  {}", broken.join("\n  "));
+    }
+
+    /// A rule is worth as much as what it notices.
+    #[test]
+    fn a_forbidden_import_is_noticed_however_it_is_written() {
+        let (page, manifest) = (read("ARCHITECTURE.md"), read("crates/delgui-core/Cargo.toml"));
+        let with = |module: &str, code: &str| {
+            let end = format!("/src/{module}.rs");
+            let sources = Sources::new(|path| if path.ends_with(&end) { format!("{}\n{code}\n", read(path)) } else { read(path) });
+            broken_rules(&page, &manifest, &sources)
+        };
+        for (module, code, noticed) in [
+            ("merge", "use crate::process::Cancel;", "merge uses delgui_core::process::Cancel"),
+            ("ansi", "use crate::{\n    language,\n    watch::{self as files, FileWatcher},\n};", "ansi uses delgui_core::watch"),
+            ("language", "use crate::Options as Choices;", "language uses delgui_core::delta::Options"),
+            ("markers", "fn planted() -> Option<crate::config::DeltaConfig> { None }", "markers uses delgui_core::config::DeltaConfig"),
+            ("merge", "use std::{cmp::Reverse, fs as disk};", "merge uses std::fs"),
+            ("ansi", "fn planted() { ::std::process::exit(1) }", "ansi uses std::process::exit"),
+            ("language", "use std::*;", "language uses std::*"),
+            ("language", "extern crate libc; fn planted() { libc::getpid(); }", "language uses libc::getpid"),
+            ("keys", "pub(crate) use crate::app::App;", "keys uses delgui::app::App"),
+            ("cli", "fn planted() { use super::app::{self}; app::title(0); }", "cli uses delgui::app::title"),
+            ("app/files", "use super::RichText;", "app/files uses egui::RichText"),
+            ("app/follow", "use super::*; fn planted() { RichText::new(\"\"); }", "app/follow uses egui::RichText::new"),
+            ("app/follow", "use super::*; fn planted(_: Frame) {}", "app/follow uses egui::Frame"),
+            ("app/result", "use super::*; use ui::card;", "app/result uses delgui::ui::card"),
+            ("app/navigation", "fn planted(ui: &mut egui::Ui) { ui.label(\"\"); }", "app/navigation uses egui::Ui"),
+            ("app/document", "use egui::*;", "app/document uses egui::*"),
+            ("settings", "use eframe::egui::{self as gui}; fn planted(_: &gui::Painter) {}", "settings uses eframe::egui::Painter"),
+            ("app/result", "use super::ui;", "app/result uses delgui::ui"),
+            ("app/messages", "use crate::ui::{Tone, banners};", "app/messages uses delgui::ui::banners"),
+            ("app/messages", "fn planted(_: crate::ui::Tones) {}", "app/messages uses delgui::ui::Tones"),
+            ("app/preferences", "const PLANTED: u8 = crate::theme::radius::CONTROL;", "app/preferences uses delgui::theme::radius::CONTROL"),
+            ("app/files", "use crate::desktop;", "the row of app/files has to end in \"[-> desktop]\""),
+            ("hotkey/linux", "use crate::render;", "the row of hotkey has to end in \"[-> app constants, desktop, keys, render]\""),
+            ("settings", "use crate::app::Launch;", "the row of settings has to end in \"[-> app, app constants, "),
+        ] {
+            let broken = with(module, code);
+            assert!(broken.iter().any(|line| line.starts_with(noticed)), "{code:?} in {module} went unnoticed: {broken:?}");
+        }
+        for code in [
+            "// use crate::process::Cancel;",
+            "/* use crate::process::Cancel; */",
+            "const PLANTED: &str = \"\\\"crate::process::Cancel\";",
+            "const PLANTED: &str = r#\"\"crate::process::Cancel\"#;",
+            "const PLANTED: (char, char, &str) = ('\"', '\\'', \"crate::process::Cancel\");",
+            "#[cfg(test)]\nmod planted { use crate::process::Cancel; }",
+            "#[cfg(all(test, unix))]\npub(crate) fn planted<A: Into<(u8, u8)>, B>(_: A) -> Option<B> { crate::process::x(); None }",
+            "#[test]\n#[ignore = \"slow\"]\nfn planted() { crate::process::x(); }",
+            "enum Planted { #[cfg(test)] A(crate::process::Cancel), #[cfg(test)] B(crate::process::Cancel) }",
+        ] {
+            assert_eq!(with("merge", code), Vec::<String>::new(), "{code:?} names nothing that merge uses");
+        }
+
+        let sources = Sources::new(read);
+        for table in ["serde = \"1\"", "egui.workspace = true", "[dependencies.serde]\nversion = \"1\"",
+            "[target.'cfg(unix)'.dependencies]\nclap = \"4\"", "[build-dependencies]\ndelgui = { path = \"../delgui\" }"] {
+            let planted = manifest.replace("\n[lints]", &format!("{table}\n\n[lints]"));
+            assert_eq!(broken_rules(&page, &planted, &sources).len(), 1, "{table:?} went unnoticed");
         }
     }
 

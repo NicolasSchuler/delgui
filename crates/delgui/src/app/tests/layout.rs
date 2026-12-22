@@ -468,9 +468,9 @@ fn compact_maximum_font_result_keeps_actions_and_one_editor_row_visible() {
         .1
         .bounds()
         .expect("Result editor bounds");
-    // TextEdit advertises its full six-row content rectangle inside a
-    // scroll viewport. Only the intersection must be on-screen, and it
-    // must contain at least one complete maximum-scale row.
+    // The editor advertises all of its text, of which a scroll viewport shows
+    // a part. Only the intersection must be on-screen, and it must contain at
+    // least one complete maximum-scale row.
     let visible_height = editor.y1.min(f64::from(screen.bottom()))
         - editor.y0.max(f64::from(screen.top()));
     assert!(visible_height >= 32.0, "only {visible_height} pt of the result editor is visible");

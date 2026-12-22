@@ -739,7 +739,7 @@ fn a_warning_from_a_successful_render_is_shown_once() {
         cached.warnings.iter().any(|w| w.contains("no-such-theme")),
         "delta's stderr was dropped: {:?}", cached.warnings,
     );
-    assert!(!render::is_empty(&cached.lines), "the diff is still drawn");
+    assert!(!cached.is_blank(), "the diff is still drawn");
     app.renders.complete(&app.current_key(), Ok(cached));
     app.poll();
     let warning = message(&mut app, "no-such-theme");

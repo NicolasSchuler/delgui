@@ -3,6 +3,7 @@ mod panel_view;
 mod diff_view;
 mod dialogs;
 mod document;
+mod editor;
 mod files;
 mod follow;
 mod merge_session;
@@ -34,7 +35,7 @@ use delgui_core::{Input, Line, delta::Cancel, merge};
 use egui::{Align, Color32, Frame, Key, Layout, Margin, RichText, Stroke, TextStyle, Vec2};
 
 use dialogs::Dialog;
-use document::{DocumentId, Edit, Panel, Reload};
+use document::{DocumentId, Panel, Reload};
 use files::{
     ReadFailure, SavedFileStamp, atomic_write, matches_snapshot, paths_refer_to_same_file,
     read_panel_text, same_entry, saved_file_stamp,
@@ -2101,7 +2102,7 @@ impl App {
         if self
             .renders.cache
             .get(&self.shown)
-            .is_some_and(|cached| !render::is_empty(&cached.lines))
+            .is_some_and(|cached| !cached.is_blank())
         {
             self.show_find = true;
             self.focus_find = true;
@@ -2828,6 +2829,7 @@ impl eframe::App for App {
         self.sync_watches(ctx);
         self.draw_drop_hint(ctx, ui);
         self.tick(ctx);
+        self.forget_gone_editors(ctx);
         let title = self.window_title();
         if self.last_window_title.as_ref() != Some(&title) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
@@ -2889,6 +2891,7 @@ fn forget_text_undo(ctx: &egui::Context, id: egui::Id) {
     if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
         state.clear_undoer();
         state.store(ctx, id);
+        ctx.data_mut(|data| data.remove::<editor::UndoSteps>(id));
     }
 }
 

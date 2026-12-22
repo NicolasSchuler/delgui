@@ -1,6 +1,5 @@
 //! One editable document. Panel order is presentation state, never document identity.
 
-use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use delgui_core::{Input, language};
 
 use super::files::{matches_snapshot, same_entry};
-use super::{ReadFailure, SavedFileStamp, read_panel_text, saved_file_stamp};
+use super::{MAX_PANEL_BYTES, ReadFailure, SavedFileStamp, read_panel_text, saved_file_stamp};
 
 /// What a panel was filled with: one paste, or one file however often it is read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -42,14 +41,9 @@ impl DocumentId {
     }
 }
 
-/// What became of a change made in a panel's editor.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Edit {
-    Unchanged,
-    Accepted,
-    /// The panel would hold more than it may, so it keeps the text it had.
-    TooLarge,
-}
+/// An edit would have made a panel larger than [`MAX_PANEL_BYTES`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TooLarge;
 
 /// What reading a panel's file again came to.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -195,26 +189,14 @@ impl Panel {
         self.resniff();
     }
 
-    /// Stage only actual edits. A paste can delete a selection before inserting
-    /// its replacement, so rejecting just the insertion would lose text.
-    pub(super) fn edit(
-        &mut self,
-        ui: &mut egui::Ui,
-        editor: impl for<'a> FnOnce(&'a mut dyn egui::TextBuffer, egui::Id) -> egui::TextEdit<'a>,
-    ) -> (egui::Response, Edit) {
-        let id = self.editor_id();
-        let mut text = Cow::Borrowed(self.text.as_str());
-        let response = ui.add(editor(&mut text, id));
-        if response.changed() && let Cow::Owned(text) = text {
-            if text.len() > super::MAX_PANEL_BYTES {
-                super::forget_text_undo(ui.ctx(), id);
-                ui.ctx().request_repaint();
-                return (response, Edit::TooLarge);
-            }
-            self.text = text;
-            return (response, Edit::Accepted);
+    /// Take over the text an editor has made of this one, unless that is more
+    /// than a panel may hold. The panel then keeps the text it had.
+    pub(super) fn accept_edit(&mut self, text: String) -> Result<(), TooLarge> {
+        if text.len() > MAX_PANEL_BYTES {
+            return Err(TooLarge);
         }
-        (response, Edit::Unchanged)
+        self.text = text;
+        Ok(())
     }
 
     pub(super) fn resniff(&mut self) {

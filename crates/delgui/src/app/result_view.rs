@@ -225,48 +225,12 @@ impl App {
                 |ui| self.result_controls(ui, &t, i, &mut act),
             );
         ui.add_space(6.0);
-        egui::ScrollArea::both()
-            .id_salt(("result-band", self.panels[i].id()))
-            .auto_shrink([false, false])
-            .min_scrolled_height(0.0)
-            .max_height(whole_rows(ui, EDITOR_PAD))
-            .show(ui, |ui| {
-                let editor_name = format!("Result editor, {}", self.panel_label(i));
-                let (response, edit) = self.panels[i].edit(ui, |text, id| {
-                    egui::TextEdit::multiline(text)
-                        // Addressable, so a take can clear the field's own undo
-                        // history rather than leave it describing a text that no
-                        // longer exists.
-                        .id(id)
-                        .font(TextStyle::Monospace)
-                        .frame(Frame::new().inner_margin(Margin::symmetric(8, 6)))
-                        .background_color(t.surface_sunken)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(6)
-                        .hint_text("Result editor — take differences from the diff, or type here")
-                });
-                ui.ctx().accesskit_node_builder(response.id, |node| {
-                    node.set_label(editor_name);
-                });
-                if self.focus_panel == Some(i) {
-                    response.request_focus();
-                    self.focus_panel = None;
-                }
-                if response.has_focus() {
-                    self.focused = i;
-                    ui.painter().rect_stroke(
-                        response.rect,
-                        radius::CONTROL,
-                        Stroke::new(2.0, t.accent),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                match edit {
-                    Edit::Unchanged => {}
-                    Edit::Accepted => self.result_edited(i),
-                    Edit::TooLarge => self.messages.too_large(),
-                }
-            });
+        let editor_name = format!("Result editor, {}", self.panel_label(i));
+        let hint = "Result editor — take differences from the diff, or type here";
+        let (_, changed) = self.editor(ui, i, editor_name, hint);
+        if changed {
+            self.result_edited(i);
+        }
         if let Some(action) = act.save {
             self.save_result(action);
         }

@@ -368,7 +368,9 @@ fn a_result_can_be_put_away_brought_back_and_started_over() {
     assert_eq!(names(&window, "Use B's version").len(), 2);
 
     // ⌘Z in the editor undoes typing. It must not reach back over a take.
-    type_into(&mut window, "Result editor", "typed ");
+    window.get_by_label_contains("Result editor").focus();
+    press(&mut window, Modifiers::COMMAND, Key::ArrowUp);
+    window.event(egui::Event::Text("typed ".into()));
     settle(&mut window);
     click(&mut window, "Use B's version at line 6");
     let taken = text(&window, result).to_owned();

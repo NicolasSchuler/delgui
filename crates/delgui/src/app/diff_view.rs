@@ -136,7 +136,7 @@ impl App {
         let alone = messages.len() == 1;
         messages.retain(|message| match message.about {
             // Without rows there is nothing to put it above: the card says it.
-            About::Comparison => self.shown_diff().is_some_and(|cached| !render::is_empty(&cached.lines)),
+            About::Comparison => self.shown_diff().is_some_and(|cached| !cached.is_blank()),
             // The result band says as much. So this gives way to any other
             // message, and to a diff that would otherwise not be in view.
             About::Merge => message.tone != Tone::Info || message.remedy.is_some() || (alone && spare >= row),
@@ -479,7 +479,7 @@ impl App {
             .show(ui, |ui| {
                 ui.set_min_height(ui.available_height());
                 match self.shown_diff() {
-                    Some(c) if !render::is_empty(&c.lines) => {
+                    Some(c) if !c.is_blank() => {
                         let stale = !self.is_fresh();
                         let Some(prepared) = self.prepared.as_ref() else {
                             return;

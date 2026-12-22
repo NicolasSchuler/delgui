@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use delgui_core::comparison::{self, Mode};
 use delgui_core::delta::{Cancel, Delta, DeltaError, Input, Options};
 use delgui_core::fit::Fit;
-use delgui_core::{Hunk, Line};
+use delgui_core::{Hunk, Line, ansi};
 
 use super::document::SourceId;
 use super::{ABANDON_AFTER, Context, DocumentId, Panel, QUICK_COMPARISON};
@@ -79,6 +79,15 @@ pub(super) struct Cached {
     /// How long Git and delta took. Measured by the worker, because a window
     /// that is covered may look at the result much later.
     pub(super) took: Duration,
+}
+
+impl Cached {
+    /// True when delta printed neither text nor a background fill.
+    ///
+    /// The comparison's patch determines equality independently of the rendering.
+    pub(super) fn is_blank(&self) -> bool {
+        ansi::body(&self.lines).is_empty()
+    }
 }
 
 pub(super) fn comparison_mode(merging: bool) -> Mode {

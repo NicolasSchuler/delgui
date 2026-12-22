@@ -266,6 +266,21 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   to a document ID and checks its before and after text. Programmatic result writes clear
   the editor undo stack. Opening a document, discarding edits or reseeding changes the
   editor ID. Typing in the result clears the take history.
+- **Typing history has a budget in bytes.** Every step that egui keeps for a text field is a copy of
+  the whole text, and it keeps a hundred: 400 MB for one panel of 4 MB. `limit_undo` allows as many
+  as fit into `UNDO_BYTES`, at least 10 and at most 100. The number never rises while a history
+  lasts, because the copies of a longer text are still in it after most of that was cut. egui also
+  never drops a field's state, so `forget_gone_editors` does it once the document is gone.
+- **A long text waits for its new width.** Wrapping 440 KB again takes about 50 ms, and dragging the
+  window's edge brings another width with every frame. So `wrap_width` keeps the lines of a text
+  over `HELD_WRAP_BYTES` as they are until the view has had one width for `RESIZE_DEBOUNCE`. The
+  whole field keeps the old width and not only its layout: the caret, the selection and the pointer
+  then go by the lines on screen, and egui still makes its own layout job.
+- **An editor is as high as its view, and never higher while its text fits.** Otherwise a click under
+  a short text reaches nothing. The view ends with a whole row (`whole_rows`), so the margin under
+  the last row of a text that just fits is out of view. `App::editor` leaves that margin out of what
+  it tells the scroll area, or it would show a scrollbar for nothing. The focus ring goes around the
+  view, because the field's own lower edge may be scrolled away.
 - **Preserve user choices.** `Preferences` derives effective options without saving
   temporary merge overrides. Its ordered preset list incorporates `DELTA_FEATURES` once.
   Inheritance can be paused across restarts. Failed discovery keeps saved preferences.
