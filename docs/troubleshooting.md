@@ -81,6 +81,9 @@ was there before stays on screen. delta usually objects to a value in your `[del
 regular expression in Settings › Differences › **Ignore lines matching**. Fix the value. After a
 change in your gitconfig, choose **Try again**.
 
+Status 101 means that delta itself crashed, which it can where it breaks a long line in two. Turn off
+**Wrap** or **Side by side** in the toolbar.
+
 ## delta did not finish within … seconds
 
 The message goes on: "delta's time grows with how much it has to draw: choose Differences only in

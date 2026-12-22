@@ -35,7 +35,8 @@ const LIGHT_LINE: f32 = 0.08;
 /// column at the end of such a row, but several columns after some ten thousand.
 const ORDINARY_ROW: usize = 1_000;
 
-/// How many plain characters of any other row are moved to their columns at once.
+/// How many plain characters of any other row are moved to their columns at once,
+/// or more if a ligature is where they end.
 const STRETCH: usize = 20;
 
 /// The arms of `─` to `╿` that are plain lines, two bits each for left, up,
@@ -121,7 +122,15 @@ impl Cells {
         // in pixels, and the same sums have the same rounding errors. And how far
         // the last piece went from there.
         let (mut cursor, mut moved) = (0.0, 0.0);
-        for &(kind, chars, columns) in &cut.pieces {
+        let mut pieces = cut.pieces.iter().copied().peekable();
+        while let Some((kind, mut chars, mut columns)) = pieces.next() {
+            // Some fonts draw `->` as one character of two columns with an empty glyph
+            // behind it. Between two stretches that would go to the second alone.
+            while kind == Kind::Plain && glyphs.get(first + chars).is_some_and(|next| next.advance_width == 0.0)
+                && let Some((_, more, wider)) = pieces.next_if(|(next, ..)| *next == Kind::Plain)
+            {
+                (chars, columns) = (chars + more, columns + wider);
+            }
             let after = glyphs.get(first + chars).map_or(visuals.glyph_vertex_range.end, |next| next.first_vertex as usize);
             let Some(drawn) = glyphs.get_mut(first..first + chars) else { break };
             let natural = cursor / self.pixels_per_point;
@@ -1340,6 +1349,28 @@ mod tests {
         });
         ctx.end_pass().textures_delta.clear();
         changed
+    }
+
+    /// Some fonts draw `->` as one character of two columns, with an empty glyph behind
+    /// it. That can be where one stretch ends and the next one begins.
+    #[test]
+    fn a_ligature_between_two_stretches_moves_nothing_behind_it() {
+        for before in [STRETCH - 2, STRETCH - 1, STRETCH, 2 * STRETCH - 1] {
+            let text = format!("{}->{}│", "x".repeat(before), "y".repeat(STRETCH));
+            let (apart, _) = reshaped(&text, |_| ());
+            let (row, cells) = reshaped(&text, |glyphs| {
+                let [arrow, empty] = &mut glyphs[before..before + 2] else { panic!("two characters") };
+                arrow.advance_width += empty.advance_width;
+                (empty.advance_width, empty.uv_rect.max) = (0.0, empty.uv_rect.min);
+            });
+            for (n, (glyph, same)) in row.glyphs.iter().zip(&apart.glyphs).enumerate() {
+                assert_eq!(cells[n], n as i32..n as i32 + 1, "{before} before the arrow");
+                if let (Some(picture), Some(expected)) = (drawn_at(&row, glyph), drawn_at(&apart, same)) {
+                    let off = (picture.left() - expected.left()).abs().max((picture.right() - expected.right()).abs());
+                    assert!(off <= 1.0, "{before} before the arrow: character {n} is {off} off");
+                }
+            }
+        }
     }
 
     /// An OpenType font draws ำ in two parts. The shaper makes a glyph of each, and

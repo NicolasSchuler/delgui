@@ -678,7 +678,7 @@ impl App {
         } = launch;
         // Before anything below repairs it: a repair is a change this session
         // made, and has to win over the stale value still in the file.
-        let mut last_saved = settings_before_repairs.unwrap_or_else(|| settings.clone());
+        let last_saved = settings_before_repairs.unwrap_or_else(|| settings.clone());
         let mut panels = vec![Panel::empty(), Panel::empty()];
         let mut messages = Messages::default();
         let mut mergetool_load_failed = false;
@@ -759,7 +759,7 @@ impl App {
             startup_notices.push(message.clone());
         }
         let show_settings = settings.settings_open;
-        let preferences = Preferences::load(settings, &mut last_saved, themes, gitconfig, &mut startup_notices);
+        let preferences = Preferences::load(settings, themes, gitconfig, &mut startup_notices);
         for notice in startup_notices {
             messages.report(About::Note, Tone::Warning, notice, None);
         }
@@ -2215,7 +2215,9 @@ impl App {
 
     /// Stop inheriting from the gitconfig if it would turn on again what was just turned
     /// off. `side_by_side` and `line_numbers` are what the two were before.
-    fn take_view_control(&mut self, (side_by_side, line_numbers): (bool, bool)) {
+    fn take_view_control(&mut self, before: (bool, bool)) {
+        self.preferences.view_modes_pressed(before);
+        let (side_by_side, line_numbers) = before;
         let inherited = self.preferences.gitconfig.inherited_view_modes(self.preferences.features.iter().map(String::as_str));
         // Turning side-by-side off also removes our empty number-column
         // override, so a Numbers-off choice must remain effective in unified.
@@ -2722,7 +2724,7 @@ impl App {
 
     fn poll_catalog(&mut self, ctx: &egui::Context) {
         self.ensure_catalog(ctx);
-        if let Some(notices) = self.preferences.poll_retry(&mut self.last_saved) {
+        if let Some(notices) = self.preferences.poll_retry() {
             self.messages.reopen();
             for notice in notices {
                 self.messages.report(About::Note, Tone::Warning, notice, None);

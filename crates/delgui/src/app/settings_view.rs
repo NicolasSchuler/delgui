@@ -358,13 +358,7 @@ impl App {
                                      name. delta ignores it.".into()
                                 });
                             if check(ui, &mut on, &name, &hover, None) {
-                                if on {
-                                    self.preferences.features.push(name.clone());
-                                    // A preset can force a view mode too.
-                                    self.preferences.adopt_inherited_view_modes();
-                                } else {
-                                    self.preferences.features.retain(|selected| selected != &name);
-                                }
+                                self.preferences.choose_feature(&name, on);
                                 dirty = true;
                             }
                         }
@@ -431,8 +425,8 @@ impl App {
     fn reset_row(&mut self, ui: &mut egui::Ui) {
         // A reset can change how many rows there are above this one. egui counts them
         // for the ids of what follows, and the keyboard is to stay in this row.
-        let row = egui::UiBuilder::new().id(egui::Id::new("reset-row")).layout(Layout::left_to_right(Align::Center).with_main_wrap(true));
-        ui.scope_builder(row, |ui| {
+        let named = egui::UiBuilder::new().id(egui::Id::new("reset-row"));
+        ui.scope_builder(named, |ui| ui.horizontal_wrapped(|ui| {
             // First in the row, and so under the id that the other button has without
             // it: when the question closes, the keyboard is here.
             if self.preferences.can_undo_reset()
@@ -448,7 +442,7 @@ impl App {
                 reset.request_focus();
                 self.dialog = Some(Dialog::ResetSettings { changes });
             }
-        });
+        }));
     }
 
     /// The shape of the owned Git-to-delta pipeline. Snapshot descriptors are

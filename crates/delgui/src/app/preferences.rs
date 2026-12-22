@@ -66,19 +66,32 @@ pub(crate) fn render_options(settings: &Settings, merging: bool) -> Options {
     options
 }
 
+/// View modes that are on although nobody chose them here.
+#[derive(Clone, Copy, Default)]
+struct Raised {
+    side_by_side: bool,
+    line_numbers: bool,
+}
+
 /// Raise the toolbar's toggles to what the gitconfig will draw regardless.
+/// `raised` are those it has switched on before, and the outcome is those that
+/// are on because of it now.
 ///
 /// delta has no flag that says no to an inherited `side-by-side`, nor to
 /// inherited line numbers outside it, so with inheritance on an "off"
 /// button there is not a choice -- it is a wrong label. Wrap is left alone:
 /// both of its positions are stated to delta outright.
-fn raise_inherited_view_modes(gitconfig: &DeltaConfig, features: &[String], settings: &mut Settings) {
+fn raise_inherited_view_modes(gitconfig: &DeltaConfig, features: &[String], settings: &mut Settings, raised: Raised) -> Raised {
     if !settings.inherit_gitconfig {
-        return;
+        return Raised::default();
     }
     let inherited = gitconfig.inherited_view_modes(features.iter().map(String::as_str));
-    settings.side_by_side |= inherited.side_by_side;
-    settings.line_numbers |= !settings.side_by_side && inherited.line_numbers;
+    let side_by_side = inherited.side_by_side && (raised.side_by_side || !settings.side_by_side);
+    settings.side_by_side |= side_by_side;
+    let line_numbers = inherited.line_numbers
+        && (raised.line_numbers || !(settings.line_numbers || settings.side_by_side));
+    settings.line_numbers |= line_numbers;
+    Raised { side_by_side, line_numbers }
 }
 
 /// The extensions and whole file names delta knows, in lower case and sorted.
@@ -209,16 +222,15 @@ pub(super) struct Preferences {
     pub(super) config_available: bool,
     pub(super) themes_available: bool,
     retry: Option<Receiver<Catalogs>>,
+    raised: Raised,
     /// The choices before the last reset and right after it, for as long as it can
     /// be undone.
     reset: Option<Box<(Settings, Settings)>>,
 }
 
 impl Preferences {
-    /// `saved` is what the preferences file holds, as far as this window knows.
     pub(super) fn load(
         mut settings: Settings,
-        saved: &mut Settings,
         themes: Result<Vec<(String, bool)>, DeltaError>,
         config: Result<DeltaConfig, DeltaError>,
         notices: &mut Vec<String>,
@@ -251,11 +263,7 @@ impl Preferences {
                 features.retain(|name| selectable.contains(name));
             }
         }
-        // In `saved` as well: what only the gitconfig switches on is not a choice made
-        // here, and the next start may be in a repository that says nothing about it.
-        for settings in [&mut settings, saved] {
-            raise_inherited_view_modes(&gitconfig, &features, settings);
-        }
+        let raised = raise_inherited_view_modes(&gitconfig, &features, &mut settings, Raised::default());
         Self {
             appearance: None,
             ignore_draft: settings.ignore_matching.clone(),
@@ -266,6 +274,7 @@ impl Preferences {
             config_available,
             themes_available,
             retry: None,
+            raised,
             reset: None,
         }
     }
@@ -335,7 +344,7 @@ impl Preferences {
 
     /// Once a retry is over, the choices it could not keep. Whether the lists
     /// are there now is in `themes_available` and `config_available`.
-    pub(super) fn poll_retry(&mut self, saved: &mut Settings) -> Option<Vec<String>> {
+    pub(super) fn poll_retry(&mut self) -> Option<Vec<String>> {
         let catalogs = match self.retry.as_ref()?.try_recv() {
             Ok(catalogs) => catalogs,
             Err(TryRecvError::Empty) => return None,
@@ -348,7 +357,7 @@ impl Preferences {
         // changes made while the worker was running. Keep uncommitted text.
         let mut notices = Vec::new();
         let mut updated = Self::load(
-            self.persisted(self.settings.settings_open), saved, catalogs.themes, catalogs.config, &mut notices,
+            self.persisted(self.settings.settings_open), catalogs.themes, catalogs.config, &mut notices,
         );
         updated.ignore_draft = std::mem::take(&mut self.ignore_draft);
         updated.appearance = self.appearance;
@@ -358,6 +367,8 @@ impl Preferences {
     }
 
     pub(super) fn pause_features(&mut self) {
+        // What is on screen stays, and nothing but the settings keeps it there now.
+        self.raised = Raised::default();
         if self.config_available {
             self.settings.features = Some(std::mem::take(&mut self.features));
         } else {
@@ -376,7 +387,24 @@ impl Preferences {
     }
 
     pub(super) fn adopt_inherited_view_modes(&mut self) {
-        raise_inherited_view_modes(&self.gitconfig, &self.features, &mut self.settings);
+        self.raised = raise_inherited_view_modes(&self.gitconfig, &self.features, &mut self.settings, self.raised);
+    }
+
+    /// Tick or untick a preset. It can force a view mode as well.
+    pub(super) fn choose_feature(&mut self, name: &str, on: bool) {
+        if on {
+            self.features.push(name.into());
+        } else {
+            self.features.retain(|selected| selected != name);
+        }
+        self.adopt_inherited_view_modes();
+    }
+
+    /// Someone may have pressed the button of a view mode, which makes it a choice.
+    /// The arguments are what Side by side and Numbers were `before`.
+    pub(super) fn view_modes_pressed(&mut self, (side_by_side, line_numbers): (bool, bool)) {
+        self.raised.side_by_side &= self.settings.side_by_side == side_by_side;
+        self.raised.line_numbers &= self.settings.line_numbers == line_numbers;
     }
 
     /// The choices a reset leads to: the default for everything that the Settings
@@ -388,14 +416,18 @@ impl Preferences {
             // Without a choice of features the gitconfig's own are used. Where some
             // are ticked they are written out, so that the same ones compare equal.
             after.features = now.features.is_some().then(|| self.gitconfig.active.clone());
-            raise_inherited_view_modes(&self.gitconfig, &self.gitconfig.active, &mut after);
         }
         after
     }
 
     /// What a reset would change now, by the names the window has for it.
     pub(super) fn changes_of_reset(&self) -> Vec<&'static str> {
-        self.persisted(self.settings.settings_open).differences(&self.after_reset())
+        let (mut now, mut after) = (self.persisted(self.settings.settings_open), self.after_reset());
+        // By what the window shows, and that is not only what was chosen here.
+        for (settings, features) in [(&mut now, &self.features), (&mut after, &self.gitconfig.active)] {
+            raise_inherited_view_modes(&self.gitconfig, features, settings, Raised::default());
+        }
+        now.differences(&after)
     }
 
     pub(super) fn reset(&mut self) {
@@ -424,8 +456,10 @@ impl Preferences {
     fn replace(&mut self, settings: Settings) {
         self.ignore_draft.clone_from(&settings.ignore_matching);
         self.settings = settings;
+        self.raised = Raised::default();
         if self.settings.inherit_gitconfig {
             self.resume_features();
+            self.adopt_inherited_view_modes();
         } else {
             self.features.clear();
         }
@@ -439,8 +473,14 @@ impl Preferences {
         true
     }
 
+    /// The choices made here, as this window would save them now.
+    ///
+    /// A view mode that only the gitconfig has switched on is none of them, and the
+    /// next start may be in a repository that says nothing about it.
     pub(super) fn persisted(&self, settings_open: bool) -> Settings {
         Settings {
+            side_by_side: self.settings.side_by_side && !self.raised.side_by_side,
+            line_numbers: self.settings.line_numbers && !self.raised.line_numbers,
             features: if self.settings.inherit_gitconfig && self.config_available {
                 Some(self.features.clone())
             } else {

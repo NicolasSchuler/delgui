@@ -443,44 +443,115 @@ fn a_preset_without_a_section_says_whether_delta_knows_it() {
     assert!(hint("decorations").ends_with("delta ignores it."), "{:?}", hint("decorations"));
 }
 
+/// One column without numbers, and whatever else the gitconfig wants.
+fn one_column() -> Settings {
+    Settings { side_by_side: false, line_numbers: false, inherit_gitconfig: true, features: Some(Vec::new()), ..plain() }
+}
+
+/// A window that found `settings` in its preferences file, under this gitconfig. All
+/// of the Settings drawer has room in it.
+fn started_with(settings: &Settings, gitconfig: DeltaConfig, file: &Path) -> Window {
+    // A save writes only what has changed, so there must not be a file yet.
+    let _ = std::fs::remove_file(file);
+    settings.save_to(file, settings).unwrap();
+    let loaded = Settings::load(Some(file));
+    let launch = Launch { settings_file: Some(file.into()), settings_before_repairs: Some(loaded.original), ..Launch::default() };
+    show(App::new_with_environment(test_delta(), loaded.settings, launch, Vec::new(), gitconfig), Vec2::new(1240.0, 1400.0))
+}
+
+/// What the preferences file holds after the window has saved.
+fn saved(window: &mut Window) -> Settings {
+    eframe::App::save(&mut **window.state_mut(), &mut TestStorage::default());
+    let file = window.state().settings_file.clone();
+    Settings { settings_open: false, ..Settings::load(file.as_deref()).original }
+}
+
+/// Whether Side by side and Numbers are on, as their buttons say.
+fn view_modes(window: &Window) -> [bool; 2] {
+    ["Side by side", "Numbers"].map(|name| is_on(window, name))
+}
+
 /// delta has no option that turns an inherited view mode off, so a button that says "off"
 /// beside two columns is a wrong label. It took Wrap with it, and the count of cut lines.
 #[test]
 fn a_view_mode_from_the_gitconfig_shows_from_the_first_frame_and_is_not_saved_as_a_choice() {
-    let one_column = Settings {
-        side_by_side: false, line_numbers: false, inherit_gitconfig: true, features: Some(Vec::new()), ..plain()
-    };
     for (key, expected) in [("side-by-side", [true, false]), ("line-numbers", [false, true])] {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("app.ron");
-        one_column.save_to(&file, &one_column).unwrap();
-        let loaded = Settings::load(Some(&file));
         let mut gitconfig = DeltaConfig::default();
         gitconfig.settings.insert(key.into(), "true".into());
-        let launch = Launch {
-            settings_file: Some(file.clone()), settings_before_repairs: Some(loaded.original), ..Launch::default()
-        };
-        let mut window = show(
-            App::new_with_environment(test_delta(), loaded.settings, launch, Vec::new(), gitconfig), Vec2::new(1240.0, 860.0),
-        );
-        let on = |window: &Window| ["Side by side", "Numbers"].map(|name| is_on(window, name));
-        let saved = |window: &mut Window| {
-            eframe::App::save(&mut **window.state_mut(), &mut TestStorage::default());
-            Settings::load(Some(&file)).original
-        };
-        assert_eq!(on(&window), expected, "{key}");
+        let mut window = started_with(&one_column(), gitconfig, &dir.path().join("app.ron"));
+        assert_eq!(view_modes(&window), expected, "{key}");
         let options = window.state().effective_options();
         assert_eq!([options.side_by_side, options.line_numbers], expected);
 
         // Written down, it would hold in every other repository as well.
         window.state_mut().preferences.settings.mono_pt = 20.0;
-        assert_eq!(saved(&mut window), Settings { mono_pt: 20.0, ..one_column.clone() });
+        assert_eq!(saved(&mut window), Settings { mono_pt: 20.0, ..one_column() });
 
         // Turned off here, it is a choice.
         click(&mut window, if expected[0] { "Side by side" } else { "Numbers" });
-        assert_eq!(on(&window), [false, false]);
-        assert_eq!(saved(&mut window), Settings { mono_pt: 20.0, inherit_gitconfig: false, ..one_column.clone() });
+        assert_eq!(view_modes(&window), [false, false]);
+        assert_eq!(saved(&mut window), Settings { mono_pt: 20.0, inherit_gitconfig: false, ..one_column() });
     }
+}
+
+/// The next window has to look like this one did at the end.
+#[test]
+fn a_view_mode_is_saved_as_soon_as_it_no_longer_comes_from_the_gitconfig_alone() {
+    for (key, button, [side_by_side, line_numbers]) in [("side-by-side", "Side by side", [true, false]), ("line-numbers", "Numbers", [false, true])] {
+        let dir = tempfile::tempdir().unwrap();
+        let start = || {
+            let mut gitconfig = DeltaConfig::default();
+            gitconfig.settings.insert(key.into(), "true".into());
+            let settings = Settings { settings_open: true, ..one_column() };
+            started_with(&settings, gitconfig, &dir.path().join("app.ron"))
+        };
+        let on_without_the_gitconfig = Settings { side_by_side, line_numbers, inherit_gitconfig: false, ..one_column() };
+
+        // Off, which ends the inheritance, and on again before anything was saved.
+        let mut window = start();
+        click(&mut window, button);
+        click(&mut window, button);
+        assert_eq!(saved(&mut window), on_without_the_gitconfig, "{key}");
+
+        let mut window = start();
+        click(&mut window, "Use my [delta] gitconfig");
+        assert_eq!(view_modes(&window), [side_by_side, line_numbers]);
+        assert_eq!(saved(&mut window), on_without_the_gitconfig, "{key}");
+
+        // A reset is about what the drawer shows, so here the gitconfig is still the reason.
+        let mut window = start();
+        click(&mut window, "Reset to defaults…");
+        click(&mut window, "Reset settings");
+        assert_eq!(view_modes(&window), [side_by_side, line_numbers]);
+        let after = saved(&mut window);
+        assert_eq!((after.side_by_side, after.line_numbers, after.inherit_gitconfig), (false, false, true), "{key}");
+        click(&mut window, "Undo reset");
+        assert_eq!(view_modes(&window), [side_by_side, line_numbers]);
+        assert_eq!(saved(&mut window), one_column(), "{key}");
+    }
+}
+
+/// A preset is a choice, and what it brings along is not another one.
+#[test]
+fn a_view_mode_from_a_preset_is_saved_only_when_it_outlives_the_preset() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut gitconfig = DeltaConfig::default();
+    gitconfig.settings.insert("line-numbers".into(), "true".into());
+    gitconfig.features.insert("wide".into(), [("side-by-side".to_owned(), "true".to_owned())].into());
+    let mut window = started_with(&Settings { settings_open: true, ..one_column() }, gitconfig, &dir.path().join("app.ron"));
+    click(&mut window, "wide");
+    assert_eq!(view_modes(&window), [true, true]);
+    assert_eq!(saved(&mut window), Settings { features: Some(vec!["wide".into()]), ..one_column() });
+    click(&mut window, "wide");
+    assert_eq!(view_modes(&window), [true, true], "the view stays as it is");
+    assert_eq!(saved(&mut window), Settings { side_by_side: true, ..one_column() });
+
+    // Side by side has an override for the numbers, so these are off and on by choice.
+    click(&mut window, "Numbers");
+    assert_eq!(saved(&mut window), Settings { side_by_side: true, ..one_column() });
+    click(&mut window, "Numbers");
+    assert_eq!(saved(&mut window), Settings { side_by_side: true, line_numbers: true, ..one_column() });
 }
 
 #[test]

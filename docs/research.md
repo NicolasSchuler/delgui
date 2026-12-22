@@ -512,9 +512,11 @@ scripts anywhere in it, 338 ended that way with `.` and 300 with `\w+`. With `[^
 nothing, and `\w+` without accents and joiners at its beginning, 188 did. There the boundary is one
 of the syntax: the digit of `1️⃣` is a number in TOML and JSON, and a JavaScript template string is cut
 inside most emoji that consist of several characters, although both parts then get the same colour.
-Without syntax colours none of 700 such pairs panicked with either pattern. In text without such
-characters nothing changes: 150 random pairs, and twelve with every kind of line ending, gave the
-same bytes with `.` and with `[^\s\S]`.
+Without syntax colours none of 700 such pairs panicked with either pattern. It can still happen:
+where an invisible character such as U+200B or U+00AD stands before a wide one, both have become a
+word, and a row ends exactly there, delta panics with any pattern and without colours. That was 1 of
+1,400 other random drawings. In text without such characters nothing changes: 150 random pairs, and
+twelve with every kind of line ending, gave the same bytes with `.` and with `[^\s\S]`.
 
 Character granularity is the default. A one-character change — a `<` that became `<=`, one letter
 in an identifier — is the one a reader is most likely to miss, and word granularity hides it inside

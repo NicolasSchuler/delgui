@@ -453,29 +453,36 @@ fn nothing_moves_when_a_button_is_pointed_at() {
     }
 }
 
+/// `rows` has one text of each row, and how many the row has at least.
+fn assert_level(window: &Window, rows: &[(&str, usize)], window_is: &str) {
+    let texts = texts(window);
+    for (one, least) in rows {
+        let middle = texts.iter().find(|text| text.says == *one).unwrap_or_else(|| panic!("no {one:?}")).row.center().y;
+        let row: Vec<_> = texts.iter().filter(|text| text.row.y_range().contains(middle)).collect();
+        let said: Vec<_> = row.iter().map(|text| (&text.says, text.row.center().y, text.baseline)).collect();
+        assert!(row.len() >= *least, "{window_is}: only {said:?} beside {one:?}");
+        assert!(row.iter().all(|text| (text.row.center().y - middle).abs() <= 0.5), "{window_is}: {said:#?}");
+        // Texts of two sizes that share a middle have baselines this close.
+        let (low, high) = row.iter().fold((f32::MAX, f32::MIN), |(low, high), text| (low.min(text.baseline), high.max(text.baseline)));
+        assert!(high - low <= 2.0, "{window_is}: baselines {low} to {high} in {said:#?}");
+    }
+}
+
 #[test]
 fn the_texts_of_a_row_share_a_line() {
     let (_dir, files) = pair();
     for ui_pt in [*UI_PT.start(), 13.0, *UI_PT.end()] {
-        for (size, combine) in [(WIDE, false), (WIDE, true), (SMALL, false), (SMALL, true)] {
-            let launch = Launch { files: files.clone(), combine, ..Launch::default() };
-            let window = open_sized(size, Settings { ui_pt, ..plain() }, launch);
-            let texts = texts(&window);
-            // One text of each row, and how many the row has at least.
-            let rows: &[(&str, usize)] = if combine {
-                &[("Compare", 5), ("A", 6), ("Stop building", 5), ("Copy diff", 4), ("Copy", 4)]
-            } else {
-                &[("Compare", 5), ("A", 6), ("Swap", 5), ("Copy diff", 4)]
+        for size in [WIDE, SMALL] {
+            let window = |files: &[PathBuf], combine| {
+                open_sized(size, Settings { ui_pt, ..plain() }, Launch { files: files.to_vec(), combine, ..Launch::default() })
             };
-            for (one, least) in rows {
-                let middle = texts.iter().find(|text| text.says == *one).unwrap_or_else(|| panic!("no {one:?}")).row.center().y;
-                let row: Vec<_> = texts.iter().filter(|text| text.row.y_range().contains(middle)).collect();
-                let said: Vec<_> = row.iter().map(|text| (&text.says, text.row.center().y, text.baseline)).collect();
-                assert!(row.len() >= *least, "{ui_pt} pt, {size:?}: only {said:?} beside {one:?}");
-                assert!(row.iter().all(|text| (text.row.center().y - middle).abs() <= 0.5), "{ui_pt} pt, {size:?}: {said:#?}");
-                // Texts of two sizes that share a middle have baselines this close.
-                let (low, high) = row.iter().fold((f32::MAX, f32::MIN), |(low, high), text| (low.min(text.baseline), high.max(text.baseline)));
-                assert!(high - low <= 2.0, "{ui_pt} pt, {size:?}: baselines {low} to {high} in {said:#?}");
+            let window_is = format!("{ui_pt} pt, {size:?}");
+            assert_level(&window(&files, false), &[("Compare", 5), ("A", 6), ("Swap", 5), ("Copy diff", 4)], &window_is);
+            let building = [("Compare", 5), ("A", 6), ("Stop building", 5), ("Copy diff", 4), ("Copy", 4)];
+            assert_level(&window(&files, true), &building, &window_is);
+            // In a small window these rows can be out of view.
+            if size == WIDE {
+                assert_level(&window(&[], false), &[("paste into a new panel", 2), ("compare", 2)], &window_is);
             }
         }
     }

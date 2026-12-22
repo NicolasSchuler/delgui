@@ -40,6 +40,21 @@ fn controls(window: &Window) -> Vec<String> {
     all[place("Close settings")..=place("Reset to defaults…")].to_vec()
 }
 
+/// A window with room to spare changes nothing in the drawer. A row that centres
+/// itself in all the room that is left would be far below the others.
+#[test]
+fn a_tall_window_does_not_pull_the_rows_of_the_drawer_apart() {
+    let rows = |height: f32| {
+        let settings = Settings { settings_open: true, ..plain() };
+        let mut window = open_sized(Vec2::new(1240.0, height), settings, Launch::default());
+        settle(&mut window);
+        controls(&window).into_iter()
+            .map(|name| (window.get_all_by_label(&name).map(|node| node.rect()).collect::<Vec<_>>(), name))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(2100.0), rows(860.0));
+}
+
 fn focused(window: &Window) -> Option<String> {
     window.query_by(|node| node.is_focused()).and_then(|node| node.accesskit_node().label())
 }
