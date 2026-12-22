@@ -20,11 +20,11 @@ mod settings_view;
 use std::fs::File;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use delgui_core::ansi;
@@ -36,6 +36,7 @@ use delgui_core::{Input, Line, delta::Cancel, merge};
 use egui::{Align, Color32, Frame, Key, Layout, Margin, RichText, Stroke, TextStyle, Vec2};
 
 use dialogs::Dialog;
+pub(crate) use document::Tag;
 use document::{DocumentId, Panel, Reload, TextStamp};
 use files::{
     ReadFailure, SavedFileStamp, atomic_write, matches_snapshot, paths_refer_to_same_file,
@@ -52,6 +53,7 @@ use render_controller::{Cached, RenderController, RenderKey, SourcePair, compari
 #[cfg(test)]
 use render_controller::{describe_render_failure, render_job};
 use result::{NotTaken, ResultState};
+use settings_view::DrawerFocus;
 
 use crate::desktop;
 use crate::fonts::{self, Family, FontSet, Probe};
@@ -183,11 +185,12 @@ const VIEW_OVERRIDES_GITCONFIG: &str =
 
 /// Why `+ Panel` and `Combine…` are disabled at [`MAX_PANELS`]. One string, so
 /// the two controls that need a free slot give the same reason for lacking one.
-const PANELS_FULL: &str = "All six panels are in use";
+static PANELS_FULL: LazyLock<String> = LazyLock::new(|| format!("All {MAX_PANELS} panels are in use"));
 
 /// Why a drop without a position has nowhere to go: the panels are full, and the
 /// one on screen is the result, which no file may replace.
-const NO_PANEL_CHOSEN: &str = "All six panels are in use. Select the tab of the one to replace, then drop again.";
+static NO_PANEL_CHOSEN: LazyLock<String> =
+    LazyLock::new(|| format!("{}. Select the tab of the one to replace, then drop again.", *PANELS_FULL));
 
 /// Why Wrap is disabled in one column: delta wraps side by side only.
 const ONE_COLUMN_NEVER_WRAPS: &str =
@@ -333,7 +336,7 @@ fn drop_too_large_notice(files: usize, slots: usize, aimed: bool) -> String {
 fn drop_caption(files: usize, targets: &[usize]) -> String {
     let letters: Vec<String> = targets.iter().map(|i| title(*i).to_string()).collect();
     match letters.as_slice() {
-        [] => NO_PANEL_CHOSEN.to_owned(),
+        [] => NO_PANEL_CHOSEN.clone(),
         _ if letters.len() < files => format!("There is room for {} of these {files} files", letters.len()),
         [first @ .., last] if !first.is_empty() => format!("Drop to open in panels {} and {last}", first.join(", ")),
         one => format!("Drop to open in panel {}", one.concat()),
@@ -477,6 +480,7 @@ pub struct App {
     /// What `delta --list-languages` accepts, once something has asked.
     known_languages: Languages,
     show_settings: bool,
+    drawer_focus: DrawerFocus,
 
     renders: RenderController,
     /// One slot, not a map keyed by panel: only `shown` is ever drawn, so every
@@ -741,6 +745,7 @@ impl App {
             fonts_replaced: None,
             known_languages: Languages::Idle,
             show_settings,
+            drawer_focus: DrawerFocus::default(),
             renders: RenderController::new(),
             prepared: None,
             find_matches: None,
@@ -1496,7 +1501,7 @@ impl App {
         if self.mergetool_load_failed {
             Some("A Git merge input failed to load. Close this window and retry the merge.")
         } else if self.result_panel().is_none() && self.panels.len() >= MAX_PANELS {
-            Some(PANELS_FULL)
+            Some(&PANELS_FULL)
         } else {
             None
         }
@@ -1947,7 +1952,7 @@ impl App {
         let at = drag_position(ctx);
         let targets = self.drop_targets(at, files.len());
         if targets.is_empty() {
-            let text = if at.is_some() { "Drop files onto a panel to load them." } else { NO_PANEL_CHOSEN };
+            let text = if at.is_some() { "Drop files onto a panel to load them." } else { NO_PANEL_CHOSEN.as_str() };
             self.messages.report(About::Placing, Tone::Warning, text, None);
             return;
         }
@@ -2001,22 +2006,7 @@ impl App {
     /// had caused the override, beside a diff drawn in the gitconfig's.
     fn resume_gitconfig(&mut self) {
         self.preferences.resume_features();
-        self.adopt_inherited_view_modes();
-    }
-
-    /// Raise the toolbar's toggles to what the gitconfig will draw regardless.
-    ///
-    /// delta has no flag that says no to an inherited `side-by-side`, nor to
-    /// inherited line numbers outside it, so with inheritance on an "off"
-    /// button there is not a choice -- it is a wrong label. Wrap is left alone:
-    /// both of its positions are stated to delta outright.
-    fn adopt_inherited_view_modes(&mut self) {
-        if !self.preferences.settings.inherit_gitconfig {
-            return;
-        }
-        let inherited = self.preferences.gitconfig.inherited_view_modes(self.preferences.features.iter().map(String::as_str));
-        self.preferences.settings.side_by_side |= inherited.side_by_side;
-        self.preferences.settings.line_numbers |= !self.preferences.settings.side_by_side && inherited.line_numbers;
+        self.preferences.adopt_inherited_view_modes();
     }
 
     fn capture_keys(&self, ctx: &egui::Context) -> Vec<Action> {
@@ -2062,7 +2052,7 @@ impl App {
             Action::Compare if self.panels[reference].is_empty() && self.panels[shown].is_empty() => {
                 "Both panels are empty".into()
             }
-            Action::AddPanel if self.panels.len() >= MAX_PANELS => PANELS_FULL.into(),
+            Action::AddPanel if self.panels.len() >= MAX_PANELS => PANELS_FULL.clone(),
             Action::RemovePanel if self.panels.len() <= 2 && holds_nothing(shown) => {
                 format!("{} is already empty", name(shown))
             }
@@ -2189,8 +2179,19 @@ impl App {
                 }
             }
         }
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+    }
+
+    /// Esc closes one thing at a time: a menu, which does so by itself and may be
+    /// gone by now, then the Find bar, then Settings. The Esc that leaves a text
+    /// field does not close Settings as well.
+    fn escape(&mut self, ctx: &egui::Context, menu_was_open: bool) {
+        if menu_was_open || self.modal_active() || !ctx.input(|i| i.key_pressed(Key::Escape)) {
+            return;
+        }
+        if self.show_find {
             self.show_find = false;
+        } else if !self.drawer_focus.was_typing(ctx) {
+            self.set_settings_open(false, ctx);
         }
     }
 
@@ -2378,10 +2379,14 @@ impl App {
         }
         self.show_settings = open;
         self.font_list = None;
+        self.drawer_focus.moved(open, ctx);
         if open {
             self.ensure_catalog(ctx);
-        } else if self.preferences.commit_ignore() {
-            self.touch();
+        } else {
+            self.preferences.forget_reset();
+            if self.preferences.commit_ignore() {
+                self.touch();
+            }
         }
         ctx.request_repaint();
     }
@@ -2406,7 +2411,7 @@ impl App {
             for notice in notices {
                 self.messages.report(About::Note, Tone::Warning, notice, None);
             }
-            self.adopt_inherited_view_modes();
+            self.preferences.adopt_inherited_view_modes();
             self.touch();
         }
         if let Some(rx) = &self.catalog_rx {
@@ -2539,7 +2544,7 @@ impl App {
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         if ui::ghost_enabled(ui, ADD_PANEL, can_add_panel)
-                            .on_disabled_hover_text(PANELS_FULL)
+                            .on_disabled_hover_text(PANELS_FULL.as_str())
                             .clicked()
                         {
                             add_panel = true;
@@ -2956,6 +2961,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
+        let menu_was_open = egui::Popup::is_any_open(ctx);
         self.now = ctx.input(|input| input.time);
         self.sync_appearance(ctx);
         if !self.show_settings && self.preferences.commit_ignore() {
@@ -3096,10 +3102,12 @@ impl eframe::App for App {
         }
 
         self.handle_keys(ctx, actions);
+        self.escape(ctx, menu_was_open);
         // Each returns at once unless `dialog` is its own. The save question
         // comes last: the two before it raise it.
         self.quit_guard(ctx);
         self.destructive_modal(ctx);
+        self.reset_settings_modal(ctx);
         self.help_modal(ctx);
         self.seed_save_modal(ctx);
         self.accept_drops(ctx);
@@ -3107,6 +3115,7 @@ impl eframe::App for App {
         self.draw_drop_hint(ctx, ui);
         self.tick(ctx);
         self.forget_gone_editors(ctx);
+        self.drawer_focus.settle(ctx);
         let title = self.window_title();
         if self.last_window_title.as_ref() != Some(&title) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));

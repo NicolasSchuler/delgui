@@ -67,7 +67,6 @@ fn edge(rect: Rect, side: Vec2) -> Pos2 {
     rect.center() + side * rect.size() / 2.0
 }
 
-/// Everything on screen that has a place: what it is, its name or text, and where.
 /// A box without its tick is nothing but an outline, and it is drawn on another
 /// ground in each of these places.
 #[test]
@@ -77,7 +76,7 @@ fn boxes_and_circles_can_be_seen_ticked_or_not_and_in_every_state() {
         for (menu, controls) in [
             ("Panel B options", &["Follow changes on disk"][..]),
             ("Result options", &["Bottom", "Left"]),
-            ("Settings", &["Ignore blank lines"]),
+            ("Settings", &["Use my [delta] gitconfig"]),
         ] {
             let launch = Launch { files: files.clone(), combine: true, ..Launch::default() };
             let mut window = open_sharp(SMALL, Settings { theme, ..plain() }, launch);
@@ -133,16 +132,46 @@ fn the_blue_button_shows_the_pointer_and_the_keyboard() {
     }
 }
 
-/// Walks the window with Tab. The ring lies outside its control, where the edge of
-/// a panel or a scrolling row would cut it off.
+/// Fails unless the control called `name` has a whole ring around it. The ring lies
+/// outside its control, where the edge of a panel or a scrolling row would cut it off.
+fn check_ring(window: &Window, name: &str, control: Rect) {
+    let ring = rectangles(window).into_iter().find(|(_, shape)| {
+        shape.stroke.color == Tokens::dark().accent && shape.stroke.width == 2.0
+            && shape.rect.contains_rect(control) && control.expand(3.5).contains_rect(shape.rect)
+    });
+    let Some((clip, ring)) = ring else { panic!("no ring around {name:?} at {control:?}") };
+    let reach = |rect: Rect| [-rect.left(), -rect.top(), rect.right(), rect.bottom()];
+    for ((control, ring), clip) in reach(control).into_iter().zip(reach(ring.rect)).zip(reach(clip)) {
+        // A button wider than the row it scrolls in is cut off itself, and a row
+        // that has scrolled to one may stop a fraction of a point short of it.
+        assert!(control > clip || ring <= clip + 0.5, "the ring around {name:?} ends at {ring}, cut off at {clip}");
+    }
+}
+
+/// Everything the keyboard can be on, except for the editors, the lists that scroll
+/// and the handles that resize: those have marks of their own.
+fn is_control(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Button | Role::RadioButton | Role::Tab | Role::CheckBox | Role::ComboBox | Role::Slider | Role::SpinButton | Role::TextInput
+    )
+}
+
+/// Walks the window with Tab.
 #[test]
-fn a_whole_ring_surrounds_every_button_the_keyboard_reaches() {
+fn a_whole_ring_surrounds_every_control_the_keyboard_reaches() {
     let (_dir, files) = pair();
-    let accent = Tokens::dark().accent;
-    for (size, combine, ui_pt) in [(WIDE, false, 13.0), (WIDE, true, 13.0), (SMALL, false, 20.0)] {
+    for (size, combine, ui_pt, settings_open) in [
+        (WIDE, false, 13.0, false), (WIDE, true, 13.0, false), (SMALL, false, 20.0, false),
+        (WIDE, false, 13.0, true), (WIDE, true, 10.0, true), (SMALL, false, 20.0, true),
+    ] {
         let launch = Launch { files: files.clone(), combine, ..Launch::default() };
-        let mut window = open_sized(size, Settings { ui_pt, ..plain() }, launch);
+        let mut window = open_sized(size, Settings { ui_pt, settings_open, ..plain() }, launch);
+        // Brings the button to try again into Settings.
+        window.state_mut().preferences.themes_available = false;
+        settle(&mut window);
         let mut reached = Vec::new();
+        let mut roles = Vec::new();
         loop {
             window.key_press(Key::Tab);
             settle(&mut window);
@@ -152,22 +181,106 @@ fn a_whole_ring_surrounds_every_button_the_keyboard_reaches() {
             if reached.contains(&name) {
                 break;
             }
-            if matches!(role, Role::Button | Role::RadioButton | Role::Tab) {
-                let ring = rectangles(&window).into_iter().find(|(_, shape)| {
-                    shape.stroke.color == accent && shape.stroke.width == 2.0
-                        && shape.rect.contains_rect(control) && control.expand(3.5).contains_rect(shape.rect)
-                });
-                let Some((clip, ring)) = ring else { panic!("no ring around {name:?} at {control:?}") };
-                let reach = |rect: Rect| [-rect.left(), -rect.top(), rect.right(), rect.bottom()];
-                for ((control, ring), clip) in reach(control).into_iter().zip(reach(ring.rect)).zip(reach(clip)) {
-                    // A button wider than the row it scrolls in is cut off itself, and a row
-                    // that has scrolled to one may stop a fraction of a point short of it.
-                    assert!(control > clip || ring <= clip + 0.5, "the ring around {name:?} ends at {ring}, cut off at {clip}");
-                }
+            if is_control(role) {
+                check_ring(&window, &name, control);
             }
             reached.push(name);
+            roles.push(role);
         }
         assert!(reached.len() >= 20, "the keyboard only reached {reached:?}");
+        if settings_open {
+            let met = |role| roles.contains(&role);
+            assert!(met(Role::CheckBox) && met(Role::ComboBox) && met(Role::Slider), "{reached:?}");
+            for name in ["Interface size in points", "Retry theme and Git discovery", "Diagnostics"] {
+                assert!(reached.iter().any(|reached| reached == name), "{name} is not among {reached:?}");
+            }
+            assert_eq!(reached.iter().any(|name| name.starts_with("Ignore lines matching")), !combine, "{reached:?}");
+        }
+    }
+}
+
+/// Of the line that has the keyboard egui changes only the fill, at 1.24:1.
+#[test]
+fn a_ring_marks_the_line_of_a_menu_that_has_the_keyboard() {
+    let (_dir, files) = pair();
+    for (combine, menu, least) in [
+        (false, "Panel B options", 5), (false, "Panel B language: ", 2), (false, "Combine…", 3), (true, "Result options", 8),
+        (false, "Syntax theme", 3),
+    ] {
+        let launch = Launch { files: files.clone(), combine, ..Launch::default() };
+        let mut window = open(Settings { settings_open: menu == "Syntax theme", ..plain() }, launch);
+        window.state_mut().preferences.themes = vec![("Nord".into(), true), ("GitHub".into(), false)];
+        settle(&mut window);
+        let controls = |window: &Window| places(window).into_iter().filter(|(role, ..)| is_control(*role)).collect::<Vec<_>>();
+        let before = controls(&window);
+        click(&mut window, menu);
+        let lines: Vec<_> = controls(&window).into_iter().filter(|control| !before.contains(control)).collect();
+        assert!(lines.len() >= least, "{menu} has only {lines:?}");
+        for (_, line, place) in lines {
+            // Some are called the same as a button outside the menu.
+            let control = window.query_all_by(|node| node.label().as_deref() == Some(line.as_str()))
+                .find(|control| control.rect() == place).unwrap_or_else(|| panic!("{line:?} has moved"));
+            if control.accesskit_node().is_disabled() {
+                continue;
+            }
+            control.focus();
+            settle(&mut window);
+            let control = window.get_by(|node| node.is_focused());
+            assert_eq!(control.rect(), place, "{menu}: the keyboard is not on {line:?}");
+            check_ring(&window, &line, place);
+        }
+    }
+}
+
+/// A number starts out selected when the keyboard comes to it. Its text has to stand
+/// out from the colour of a selection.
+#[test]
+fn a_number_can_be_read_while_it_is_typed() {
+    for (theme, _) in THEMES {
+        let mut window = open_sharp(WIDE, Settings { theme, settings_open: true, ..plain() }, Launch::default());
+        window.get_by_label("Interface size in points").focus();
+        settle(&mut window);
+        let number = place_of(&window, "Interface size in points");
+        let picture = Picture::of(&mut window, number.expand(8.0));
+        let row = texts(&window).into_iter().find(|text| number.contains(text.row.center())).expect("the number").row;
+        // Left of the first digit there is only the selection.
+        let ground = picture.at(row.left_center());
+        let digits = picture.strongest(ground, row.left_center(), Vec2::RIGHT, 0.0, row.width());
+        assert!(digits >= 4.5, "{theme:?}: {digits:.2}:1");
+    }
+}
+
+/// Both show the same size. Where the labels are above their controls, nothing else
+/// says that the two belong together.
+#[test]
+fn the_number_of_a_slider_is_beside_it_whatever_the_size() {
+    for (size, ui_pt) in [(WIDE, *UI_PT.start()), (WIDE, *UI_PT.end()), (SMALL, *UI_PT.end())] {
+        let window = open_sized(size, Settings { ui_pt, settings_open: true, ..plain() }, Launch::default());
+        for name in ["Interface size", "Diff size"] {
+            let rail = places(&window).into_iter().find(|(role, label, _)| *role == Role::Slider && label == name).expect("a slider").2;
+            let number = place_of(&window, &format!("{name} in points"));
+            let apart = (number.center().y - rail.center().y).abs();
+            assert!(number.left() > rail.right() && apart <= 0.5, "{name} at {ui_pt} pt: {rail:?}, and its number {number:?}");
+        }
+    }
+}
+
+/// The box of a list is as high as the arrow in it, which has a size of its own.
+#[test]
+fn the_labels_in_settings_are_level_with_their_controls() {
+    for ui_pt in [*UI_PT.start(), 13.0] {
+        let window = open(Settings { ui_pt, settings_open: true, ..plain() }, Launch::default());
+        let texts = texts(&window);
+        for label in ["App theme", "Interface font", "Interface size", "Diff font", "Diff size", "Syntax theme"] {
+            let label = texts.iter().find(|text| text.says == label).unwrap_or_else(|| panic!("no {label:?}"));
+            let level: Vec<_> = texts.iter()
+                .filter(|text| text.row.left() > label.row.right() && text.row.y_range().contains(label.row.center().y)).collect();
+            assert!(!level.is_empty(), "{ui_pt} pt: nothing is beside {:?}", label.says);
+            for text in level {
+                let apart = text.row.center().y - label.row.center().y;
+                assert!(apart.abs() <= 0.5, "{ui_pt} pt: {:?} is {apart} lower than {:?}", text.says, label.says);
+            }
+        }
     }
 }
 

@@ -312,6 +312,14 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
 - **Preserve user choices.** `Preferences` derives effective options without saving
   temporary merge overrides. Its ordered preset list incorporates `DELTA_FEATURES` once.
   Inheritance can be paused across restarts. Failed discovery keeps saved preferences.
+- **One value that cannot be read costs one preference.** serde gives up on the whole struct at the
+  first word it does not know, and a newer version's file is full of such words for an older one.
+  So `settings::Fields` reads one preference at a time, and only what a window changed is written
+  over what is there. A value this version cannot read stays until that preference is chosen again,
+  and is replaced only once there is a copy of the file. A file that is damaged as a whole is read
+  the same way, copied, and written again. A notice uses the labels of the window (`NAMES`).
+- **A reset covers what the Settings drawer shows.** `Settings::reset` names every field without
+  `..`, so a new one does not compile before it is on one side or the other.
 - **A take must not move the diff under the pointer.** `ScrollArea` keeps a pixel offset, and a
   take deletes rows above it. `take_hunk` records the taken hunk's box and puts the offset back,
   or the next difference slides out from under the cursor on every single take.

@@ -147,7 +147,7 @@ impl App {
             .min_size(Vec2::splat(26.0));
         let menu = egui::containers::menu::MenuButton::from_button(menu);
         ui::menu(ui, menu, "Result options", |ui| {
-            if !first_save && ui.button(self.alternate_result_save_label()).clicked() {
+            if !first_save && ui::menu_item(ui, self.alternate_result_save_label()).clicked() {
                 act.save = Some(self.alternate_save_action());
                 ui.close();
             }
@@ -169,21 +169,21 @@ impl App {
                     continue;
                 }
                 let label = format!("{} · {}", title(j), self.panel_label(j));
-                if ui.button(label).clicked() {
+                if ui::menu_item(ui, label).clicked() {
                     act.seed = Some(Seed::Panel(j));
                     ui.close();
                 }
             }
-            if ui.button("Start empty").clicked() {
+            if ui::menu_item(ui, "Start empty").clicked() {
                 act.seed = Some(Seed::Empty);
                 ui.close();
             }
             ui.separator();
-            if self.result.building && ui.button("Stop building").clicked() {
+            if self.result.building && ui::menu_item(ui, "Stop building").clicked() {
                 act.stop = true;
                 ui.close();
             }
-            if self.panels.len() > 2 && ui.button("Remove the result panel").clicked() {
+            if self.panels.len() > 2 && ui::menu_item(ui, "Remove the result panel").clicked() {
                 act.remove = true;
                 ui.close();
             }

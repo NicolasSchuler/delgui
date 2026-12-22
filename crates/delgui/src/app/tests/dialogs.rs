@@ -436,7 +436,7 @@ fn the_settings_drawer_aligns_its_fields_at_its_default_width() {
     }
     assert!(update.nodes.iter().any(|(_, node)| {
         node.role() == egui::accesskit::Role::RadioButton
-            && node.label() == Some("Appearance theme: System")
+            && node.label() == Some("App theme: System")
             && node.toggled() == Some(egui::accesskit::Toggled::True)
     }));
     // A plain label's text is its node's *value*; a button's is its name.
@@ -449,10 +449,9 @@ fn the_settings_drawer_aligns_its_fields_at_its_default_width() {
             .min_by(|a, b| a.y0.total_cmp(&b.y0))
             .unwrap_or_else(|| panic!("no node saying {text:?}"))
     };
-    // The first "Theme" is the appearance one; its control is the theme
-    // choice, whose first button is `ThemeChoice::System`.
-    let label = first("Theme");
-    let control = first(&format!("Appearance theme: {}", ThemeChoice::ALL[0].label()));
+    // The control is the theme choice, whose first button is `ThemeChoice::System`.
+    let label = first("App theme");
+    let control = first(&format!("App theme: {}", ThemeChoice::ALL[0].label()));
     assert!(
         label.y0 < control.y1 && control.y0 < label.y1,
         "the label spans {}..{} and its control {}..{}: stacked, not aligned",

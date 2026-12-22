@@ -135,7 +135,7 @@ focused, <kbd>⌘⇧V</kbd> or <kbd>Ctrl+Shift+V</kbd> pastes into a fresh panel
 ## Characters show as boxes, or the columns do not line up
 
 Both come from the diff font, which the panels use too. Choose another in Settings › Appearance ›
-**Diff**.
+**Diff font**.
 
 - **Boxes** are characters the font lacks. The default fonts have no Chinese, Japanese or Korean
   characters, so pick an installed font that has them.
@@ -155,8 +155,8 @@ not, open Settings › delta:
 - **A feature preset is unticked.** delgui ticks the presets `delta.features` names on first run,
   then remembers your choice, so a preset added to your gitconfig later starts unticked.
 - **delgui states it itself** on every render: the width, wrapping, the file header, light or dark
-  (Settings › Appearance › **Theme**) and within-line highlighting (**Highlight**). A syntax theme
-  picked in Settings › Syntax replaces yours, and `hunk-header-style` applies only while **Hunk
+  (Settings › Appearance › **App theme**) and within-line highlighting (**Highlight**). A syntax
+  theme picked in Settings › Syntax replaces yours, and `hunk-header-style` applies only while **Hunk
   headers** is on. Side by side with **Wrap** on, a line can be longer than your `max-line-length`.
 - **Your syntax theme does not suit the window.** A dark theme in a light window, or a name delta
   does not know, gives way to delta's default theme. Settings › Syntax says which one. Pick yours
@@ -164,17 +164,25 @@ not, open Settings › delta:
 - **It is in one repository's config.** delta reads that only inside the repository, so start
   delgui from there.
 
-Settings › render pipeline shows the arguments delgui passes for the comparison on screen; the
+Settings › Diagnostics shows the arguments delgui passes for the comparison on screen; the
 [reference](reference.md#the-pipeline) explains every one.
 
 ## The saved preferences could not be read
 
-The notice goes on "so delgui started with its defaults. The unreadable file was kept as" and a
-path ending in `app.unreadable.ron` (or `app.unreadable.2.ron` and so on). Something damaged the
-file, such as a hand edit that broke its syntax. delgui has started over and left the old file
-untouched beside the new one ([where](reference.md#settings-file-and-privacy)): recover what you
-need from it, then delete it. Notices about text sizes, a syntax theme or a feature preset mean
-delgui repaired that one setting and kept the rest.
+Something damaged the file, such as a hand edit that broke its syntax. delgui keeps every setting
+it can still read. "Part of the saved preferences could not be read" means that the rest are at
+their defaults, so check your settings. If delgui can read nothing at all, it starts with its
+defaults. Either way it keeps the damaged file beside the new one
+([where](reference.md#settings-file-and-privacy)), and the notice ends with its name:
+`app.unreadable.ron`, or `app.unreadable.2.ron` and so on. Recover what you need from it, then
+delete it.
+
+"This version of delgui cannot read the saved value for" a setting means that another version of
+delgui saved it, or that it was mistyped by hand. That one setting is at its default, and the saved
+value stays in the file until you choose another. Your other settings are not affected.
+
+Notices about text sizes, a syntax theme or a feature preset mean delgui repaired that one setting
+and kept the rest.
 
 ## Frequently asked questions
 
@@ -210,6 +218,6 @@ change it, open Settings (<kbd>⌘,</kbd> or <kbd>Ctrl+,</kbd>) › delta › **
 the exact error message, and the output of `delgui --version`, `delta --version` and
 `git --version`. If possible, include a small example with invented text.
 
-For rendering problems, **Settings → render pipeline → Copy pipeline shape** copies
+For rendering problems, **Settings → Diagnostics → Copy pipeline shape** copies
 the command arguments. [Check for private details](privacy.md#clipboard-and-diagnostics)
 such as ignore patterns, paths and preset names before sharing anything.

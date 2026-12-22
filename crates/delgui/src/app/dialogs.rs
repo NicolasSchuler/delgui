@@ -37,6 +37,9 @@ pub(super) enum Dialog {
     },
     /// A save of the untouched Git seed needs an explicit decision first.
     SaveUnchanged { path: PathBuf, action: SaveAction, then: Then },
+    /// Resetting the settings throws choices away. These are the names of those that
+    /// would change.
+    ResetSettings { changes: Vec<&'static str> },
 }
 
 /// What the save was asked for in the middle of, and goes back to.
@@ -284,7 +287,7 @@ impl App {
         let then = match self.dialog.take() {
             Some(Dialog::Discard { action, .. }) => Then::Discard(action),
             Some(Dialog::Quit { .. }) => Then::AskToQuit,
-            Some(Dialog::Help | Dialog::SaveUnchanged { .. }) | None => Then::Stay,
+            Some(Dialog::Help | Dialog::SaveUnchanged { .. } | Dialog::ResetSettings { .. }) | None => Then::Stay,
         };
         self.dialog = Some(Dialog::SaveUnchanged { path, action, then });
     }
@@ -423,6 +426,34 @@ impl App {
                 }
                 Then::Quit if saved => self.close(ctx),
                 Then::Quit | Then::AskToQuit => self.ask_to_quit(refused),
+            }
+        }
+    }
+
+    pub(super) fn reset_settings_modal(&mut self, ctx: &egui::Context) {
+        let Some(Dialog::ResetSettings { changes }) = &self.dialog else { return };
+        let changes = changes.join(", ");
+        let modal_id = egui::Id::new("reset-settings");
+        let shown = Card {
+            id: modal_id, role: egui::accesskit::Role::AlertDialog,
+            name: "Reset settings?", heading: "Reset settings?",
+            body_name: "Settings that would change", tall: false, way_out: "Cancel",
+        }.show(ctx, |ui, t| {
+            let rule = "Everything in Settings goes back to its default. Only these change:";
+            ui.label(RichText::new(rule).color(t.text_secondary));
+            ui.add_space(6.0);
+            ui.label(RichText::new(changes).color(t.warning));
+            ui.add_space(6.0);
+            ui.label(RichText::new("You can undo this until you close Settings.").color(t.text_secondary));
+        }, &[Answer { tone: Tone::Destructive, label: "Reset settings", shortcut: "", choice: () }]);
+        self.enter_modal_focus(ctx, modal_id, shown.way_out, None);
+        let confirm = shown.choice.is_some();
+        if confirm || shown.dismissed {
+            self.dialog = None;
+            self.leave_modal_focus(ctx, modal_id);
+            if confirm {
+                self.preferences.reset();
+                self.touch();
             }
         }
     }

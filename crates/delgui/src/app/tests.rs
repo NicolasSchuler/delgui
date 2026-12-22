@@ -5,6 +5,7 @@ mod closing;
 mod columns;
 mod comparison;
 mod dialogs;
+mod drawer;
 mod editor;
 mod following;
 mod font_list;

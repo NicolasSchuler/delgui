@@ -4,6 +4,7 @@
 //! The fonts are the bundled ones, written to files under other names.
 
 use egui::Modifiers;
+use egui::accesskit::Role;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
 
 use super::window::{Window, click, file, names, open, plain, press, says, settle};
@@ -46,6 +47,11 @@ fn offered(window: &Window) -> Vec<String> {
         .collect();
     lines.sort_by(|a, b| a.0.total_cmp(&b.0));
     lines.into_iter().map(|(_, name)| name).collect()
+}
+
+/// The button that opens the list for the diff. Its row is called the same.
+fn diff_font(window: &Window) -> egui_kittest::Node<'_> {
+    window.get_by_role_and_label(Role::ComboBox, "Diff font")
 }
 
 fn mono_font(window: &Window) -> Option<&str> {
@@ -94,7 +100,7 @@ fn the_list_for_the_interface_begins_with_the_font_used_without_a_choice() {
 fn a_font_is_found_and_chosen_with_the_keyboard_alone() {
     let dir = tempfile::tempdir().unwrap();
     let mut window = settings_open(dir.path());
-    window.get_by_label("Diff font").focus();
+    diff_font(&window).focus();
     window.step();
     press(&mut window, Modifiers::NONE, Key::Enter);
     window.event(egui::Event::Text("mono 1".into()));
@@ -107,8 +113,8 @@ fn a_font_is_found_and_chosen_with_the_keyboard_alone() {
     press(&mut window, Modifiers::NONE, Key::Enter);
     assert_eq!(mono_font(&window), Some("Mono 10"));
     assert_eq!(offered(&window), [""; 0], "the list has closed");
-    assert!(window.get_by_label("Diff font").is_focused(), "and the keyboard is where it was");
-    assert_eq!(window.get_by_label("Diff font").value().as_deref(), Some("Mono 10"));
+    assert!(diff_font(&window).is_focused(), "and the keyboard is where it was");
+    assert_eq!(diff_font(&window).value().as_deref(), Some("Mono 10"));
 
     // Opened again, it begins at that font and not at the top.
     press(&mut window, Modifiers::NONE, Key::Enter);
@@ -126,7 +132,7 @@ fn esc_closes_the_font_list_and_nothing_else() {
     press(&mut window, Modifiers::NONE, Key::Escape);
     assert_eq!(offered(&window), [""; 0]);
     assert_eq!(mono_font(&window), None);
-    assert!(window.get_by_label("Diff font").is_focused());
+    assert!(diff_font(&window).is_focused());
     assert!(window.state().show_find && window.state().show_settings);
     press(&mut window, Modifiers::NONE, Key::Escape);
     assert!(!window.state().show_find, "the next one is for the window again");

@@ -250,7 +250,7 @@ fn settings_chosen_by_clicking_are_there_after_a_restart() {
         node.toggled() == Some(egui::accesskit::Toggled::True) || node.is_selected() == Some(true)
     };
     let chosen = [
-        "Appearance theme: Light", "Show context: Whole file", "Whitespace: Ignore all", "Ignore blank lines",
+        "App theme: Light", "Show context: Whole file", "Whitespace: Ignore all", "Ignore blank lines",
         "Ignore Windows line endings", "Highlight: Words", "Hunk headers",
     ];
     let mut window = start();

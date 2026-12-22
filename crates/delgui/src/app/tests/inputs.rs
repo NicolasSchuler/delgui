@@ -248,7 +248,7 @@ fn a_shortcut_that_can_do_nothing_says_why() {
         (&filled, Modifiers::COMMAND, Key::Z, "Nothing to undo"),
         (&filled, SHIFT, Key::Z, "Nothing to redo"),
         (&one_column, SHIFT, Key::L, ONE_COLUMN_NEVER_WRAPS),
-        (&full, Modifiers::COMMAND, Key::N, PANELS_FULL),
+        (&full, Modifiers::COMMAND, Key::N, PANELS_FULL.as_str()),
         (&building, SHIFT, Key::R, "The result is the baseline while you build it. Choose Stop building to swap."),
         (&building, Modifiers::COMMAND, Key::Num3, "The result is the baseline. The others are compared with it."),
         (&building, Modifiers::COMMAND, Key::Z, "Nothing taken yet"),
@@ -450,7 +450,7 @@ fn a_drop_that_no_panel_can_take_says_how_to_choose_one() {
         click(&mut window, button);
     }
 
-    let way_out = "All six panels are in use. Select the tab of the one to replace, then drop again.";
+    let way_out = super::super::NO_PANEL_CHOSEN.as_str();
     drag_over(&mut window, None, 1);
     assert!(says(&window, way_out) && outlined(&window).is_empty());
     drop_at(&mut window, None, &dropped);

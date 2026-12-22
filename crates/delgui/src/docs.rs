@@ -129,34 +129,27 @@ fn describe_context(context: Context) -> &'static str {
     }
 }
 
-fn describe_whitespace(whitespace: Whitespace) -> (&'static str, &'static str) {
+fn describe_whitespace(whitespace: Whitespace) -> &'static str {
     match whitespace {
-        Whitespace::Exact => ("Exact", "Every difference in whitespace counts. Git's default."),
-        Whitespace::Amount => (
-            "Ignore amount",
-            "Changed indentation and trailing spaces are not differences, but space added where there was none still is. Git's `-b` (`--ignore-space-change`).",
-        ),
-        Whitespace::All => (
-            "Ignore all",
-            "Whitespace is never a difference, indentation included. Git's `-w` (`--ignore-all-space`).",
-        ),
+        Whitespace::Exact => "Every difference in whitespace counts. Git's default.",
+        Whitespace::Amount => {
+            "Changed indentation and trailing spaces are not differences, but space added where there was none still is. Git's `-b` (`--ignore-space-change`)."
+        }
+        Whitespace::All => {
+            "Whitespace is never a difference, indentation included. Git's `-w` (`--ignore-all-space`)."
+        }
     }
 }
 
-fn describe_granularity(granularity: Granularity) -> (&'static str, &'static str) {
+fn describe_granularity(granularity: Granularity) -> &'static str {
     match granularity {
-        Granularity::Character => (
-            "Characters",
-            "Only the characters that actually differ are picked out, because a difference of one character is the one a reader is most likely to miss. delta's `--word-diff-regex=.`.",
-        ),
-        Granularity::Word => (
-            "Words",
-            "A word that differs is marked whole. delta's default, `--word-diff-regex=\\w+`.",
-        ),
-        Granularity::Line => (
-            "Whole lines",
-            "Nothing is picked out within a line: removed and added lines are coloured as wholes, the way `diff` has always looked. delta's `--max-line-distance=0`.",
-        ),
+        Granularity::Character => {
+            "Only the characters that actually differ are picked out, because a difference of one character is the one a reader is most likely to miss. delta's `--word-diff-regex=.`."
+        }
+        Granularity::Word => "A word that differs is marked whole. delta's default, `--word-diff-regex=\\w+`.",
+        Granularity::Line => {
+            "Nothing is picked out within a line: removed and added lines are coloured as wholes, the way `diff` has always looked. delta's `--max-line-distance=0`."
+        }
     }
 }
 
@@ -406,7 +399,8 @@ pub fn reference() -> String {
         d,
         "## Keyboard\n\n\
          Open the shortcut list with `{}` on macOS, `{}` on Linux or the **?** button. \
-         Press Esc to close it or the Find bar. Paste, undo and redo act on the focused text field.\n\n\
+         Press Esc to close it, the Find bar or Settings. In a text field of Settings, the first Esc only \
+         leaves the field. Paste, undo and redo act on the focused text field.\n\n\
          [File](#file) · [Compare](#compare) · [Panels](#panels) · [Result](#result) · \
          [View](#view) · [Global capture](#clipboard-capture-from-other-apps)\n\n",
         help.0, help.1
@@ -476,7 +470,8 @@ pub fn reference() -> String {
         "## Settings\n\n\
          Open the settings drawer with {} or the **Settings** button. Every setting is \
          remembered across restarts. See [Settings file and privacy](#settings-file-and-privacy).\n\n\
-         [Appearance](#appearance) · [Syntax](#syntax) · [Differences](#differences) · [delta](#delta)\n\n",
+         [Appearance](#appearance) · [Syntax](#syntax) · [Differences](#differences) · [delta](#delta) · \
+         [Diagnostics](#diagnostics) · [Reset to defaults](#reset-to-defaults)\n\n",
         both(Action::ToggleSettings)
     );
 
@@ -484,7 +479,7 @@ pub fn reference() -> String {
     for t in ThemeChoice::ALL {
         let _ = writeln!(
             d,
-            "| Theme | {}{} | {} |",
+            "| App theme | {}{} | {} |",
             t.label(),
             the_default(t == theme),
             describe_theme(t)
@@ -492,7 +487,7 @@ pub fn reference() -> String {
     }
     let _ = writeln!(
         d,
-        "| Interface | any installed font family with letters; System Font on macOS and {} on \
+        "| Interface font | any installed font family with letters; System Font on macOS and {} on \
          Linux by default | The font of labels and controls. Type to search the list. A font \
          file that cannot be read is refused when you pick it, because loading it would crash \
          the app a moment later. |",
@@ -507,7 +502,7 @@ pub fn reference() -> String {
     );
     let _ = writeln!(
         d,
-        "| Diff | any installed font family with letters, the fixed-width ones first; {} by \
+        "| Diff font | any installed font family with letters, the fixed-width ones first; {} by \
          default | The font of the panels and the diff. Measured when you pick it: a family that \
          is not really monospaced is flagged, because delta lays its output out in columns. \
          Chinese, Japanese, Korean and emoji line up in every monospaced one. |",
@@ -521,14 +516,14 @@ pub fn reference() -> String {
         MONO_PT.end()
     );
     d.push_str(
-        "Theme sets delta's colours as well as the window's, so the diff cannot disagree with \
-         the window around it.\n\n",
+        "The app theme sets delta's colours as well as the window's, so the diff cannot disagree \
+         with the window around it.\n\n",
     );
 
     d.push_str("### Syntax\n\n| setting | choice | what it does |\n| --- | --- | --- |\n");
     let _ = writeln!(
         d,
-        "| Theme | any theme `delta --list-syntax-themes` lists, each labelled light or dark; {} | \
+        "| Syntax theme | any theme `delta --list-syntax-themes` lists, each labelled light or dark; {} | \
          The colours of the code. Picking a theme made for the other appearance offers a \
          one-click switch to match, rather than leaving a light diff on dark chrome. |\n\n\
          A theme from your gitconfig or `BAT_THEME` is used if delta knows it and it was made for \
@@ -566,9 +561,8 @@ pub fn reference() -> String {
             describe_context(c)
         );
     }
-    for w in [Whitespace::Exact, Whitespace::Amount, Whitespace::All] {
-        let (label, meaning) = describe_whitespace(w);
-        let _ = writeln!(d, "| Whitespace | {label}{} | {meaning} |", the_default(w == whitespace));
+    for (w, label) in settings::WHITESPACE {
+        let _ = writeln!(d, "| Whitespace | {label}{} | {} |", the_default(w == whitespace), describe_whitespace(w));
     }
     let _ = writeln!(
         d,
@@ -595,23 +589,22 @@ pub fn reference() -> String {
         }
     );
     d.push_str(
-        "While a result is being built, all of these except Show are off and Show is Differences \
-         only: a take copies a difference's lines exactly, so nothing may be left out of one. \
-         Your settings are untouched; see [Forced while building a \
+        "While a result is being built, these are greyed out. Show is Differences only, Whitespace \
+         is Exact and the others are off: a take copies a difference's lines exactly, so nothing \
+         may be left out of one. Your choices come back afterwards; see [Forced while building a \
          result](#forced-while-building-a-result).\n\n",
     );
 
     d.push_str("### delta\n\n| setting | choice | what it does |\n| --- | --- | --- |\n");
-    for (g, _) in settings::GRANULARITIES {
-        let (label, meaning) = describe_granularity(g);
-        let _ = writeln!(d, "| Highlight | {label}{} | {meaning} |", the_default(g == granularity));
+    for (g, label) in settings::GRANULARITIES {
+        let _ = writeln!(d, "| Highlight | {label}{} | {} |", the_default(g == granularity), describe_granularity(g));
     }
     let _ = writeln!(
         d,
         "| Hunk headers | {} | On: delta's header above each difference, a boxed line number \
          unless your gitconfig styles it otherwise. Off: no header, since the panel headers \
-         already say what is being compared. While a result is being built, each header is \
-         replaced by the control that takes it. |",
+         already say what is being compared. Greyed out while a result is being built, because \
+         each header is then replaced by the control that takes it. |",
         by_default(hunk_headers)
     );
     let _ = writeln!(
@@ -623,7 +616,7 @@ pub fn reference() -> String {
     );
     let _ = writeln!(
         d,
-        "| Feature presets | one checkbox per `[delta \"name\"]` section, plus anything named in \
+        "| Features from your gitconfig | one checkbox per `[delta \"name\"]` section, plus anything named in \
          `delta.features`; {} | Later choices take precedence. Unticking every box turns them all off. \
          Turning inheritance off pauses the selection, including across restarts. |\n",
         match features {
@@ -644,6 +637,19 @@ pub fn reference() -> String {
          turns off **Use my `[delta]` gitconfig**, and delgui says so; turning it back on \
          restores the presets you had ticked. Numbers off in side-by-side view, and both \
          positions of Wrap, work either way, because delgui can state them to delta outright.\n\n"
+    );
+    d.push_str(
+        "### Diagnostics\n\n\
+         Folded until you open it. It shows [the Git and delta command](#the-pipeline) for the \
+         comparison on screen, with **Copy pipeline shape**, and the versions of delgui and delta. \
+         Nothing here is a setting.\n\n\
+         ### Reset to defaults\n\n\
+         **Reset to defaults…** gives everything in the settings drawer its default, and nothing \
+         else: the toolbar, the [result's placement](#result-placement), your panels and the \
+         window's size stay as they are. It lists what would change and asks first. **Undo reset** puts your \
+         choices back until you close Settings. What you changed after the reset is kept.\n\n\
+         If your gitconfig turns on side-by-side or line numbers and **Use my `[delta]` gitconfig** \
+         comes back on, the toolbar follows it. The list names that too.\n\n",
     );
 
     // ---- Toolbar ------------------------------------------------------------
@@ -695,21 +701,12 @@ pub fn reference() -> String {
          | Clear panel | Empties the panel and detaches its file. |\n\
          | Remove panel | Closes this panel if more than two are open. |\n\n\
          The header tells you which version delgui is comparing.\n\n\
-         | tag | meaning |\n| --- | --- |\n\
-         | BASELINE | Every other panel is compared against this one. |\n\
-         | EDITED | The text here no longer matches the file. What you see is what gets \
-         compared. |\n\
-         | FOLLOWING | Changes saved to this file on disk are reloaded automatically. |\n\
-         | FOLLOW PAUSED | Following is paused while this panel has edits, so a disk change \
-         cannot overwrite them. |\n\
-         | CHANGED ON DISK | The file was written to after you edited this panel. Your text is \
-         what gets compared; Discard my edits loads the newer file. |\n\
-         | RELOAD FAILED | The file could not be reloaded. The previous snapshot is still here; \
-         Reload from disk retries it. |\n\
-         | NOT TEXT | Git handed over a file that is not text, so there is nothing to show on \
-         this side. |\n\n\
-         When unsure, delgui leaves pasted text as `prose` without syntax highlighting.\n\n",
+         | tag | meaning |\n| --- | --- |\n",
     );
+    for tag in app::Tag::ALL {
+        let _ = writeln!(d, "| {} | {} |", tag.label().to_uppercase(), tag.meaning());
+    }
+    d.push_str("\nWhen unsure, delgui leaves pasted text as `prose` without syntax highlighting.\n\n");
     d.push_str(
         "### Result panel\n\n\
          The result sits in its own band, with **Save** (**Save…** before the first save) and \
@@ -808,15 +805,16 @@ pub fn reference() -> String {
         "It is a plain-text RON file. If you changed a setting, delgui writes it within 30 seconds \
          or when you quit. Window size and position are kept beside it in `window.ron`. An empty `app.lock` \
          beside them stops two windows from saving at the same time.\n\n\
-         **To reset every preference**, quit delgui, then move `app.ron` aside. Move `window.ron` \
-         too to forget the window's size and position. The next start uses the defaults.\n\n",
+         [Reset to defaults](#reset-to-defaults) is enough for everything in the settings drawer. **To \
+         reset every preference**, quit delgui, then move `app.ron` aside. Move `window.ron` too to \
+         forget the window's size and position. The next start uses the defaults.\n\n",
     );
     d.push_str("| field | holds |\n| --- | --- |\n");
     for (field, holds) in [
-        ("theme", "Appearance › Theme"),
-        ("ui_font", "Appearance › Interface"),
+        ("theme", "Appearance › App theme"),
+        ("ui_font", "Appearance › Interface font"),
         ("ui_font_strong", "the heavier cut of the interface font, when its family has one"),
-        ("mono_font", "Appearance › Diff"),
+        ("mono_font", "Appearance › Diff font"),
         ("ui_pt", "Appearance › Interface size"),
         ("mono_pt", "Appearance › Diff size"),
         ("side_by_side", "Toolbar › Side by side"),
@@ -829,9 +827,9 @@ pub fn reference() -> String {
         ("ignore_blank_lines", "Differences › Ignore blank lines"),
         ("ignore_cr_at_eol", "Differences › Ignore Windows line endings"),
         ("ignore_matching", "Differences › Ignore lines matching"),
-        ("syntax_theme", "Syntax › Theme"),
+        ("syntax_theme", "Syntax › Syntax theme"),
         ("inherit_gitconfig", "delta › Use my `[delta]` gitconfig"),
-        ("features", "delta › Feature presets"),
+        ("features", "delta › Features from your gitconfig"),
         (
             "settings_open",
             if settings_open {
@@ -847,10 +845,13 @@ pub fn reference() -> String {
     d.push_str(
         "\nThe preferences exclude panel text and paths, the baseline, the selected comparison, \
          follow flags, Find queries, the result and undo history.\n\n\
-         delgui tolerates unknown or missing fields. It tries to keep an unreadable file \
-         as `app.unreadable.ron` or a numbered copy and reports what happened. It can repair \
-         text sizes, drop missing syntax themes and disable missing presets. Unreadable fonts \
-         fall back to the defaults.\n\n\
+         A field that is missing has its default. A value this version cannot read, such as one \
+         that a newer version saved, leaves only its own setting at the default: delgui names the \
+         setting, and keeps the value in the file until you choose another. If the file itself is \
+         damaged, delgui keeps every setting it can still read, writes a clean file and keeps the \
+         damaged one as `app.unreadable.ron` or a numbered copy.\n\n\
+         delgui can also repair text sizes, drop missing syntax themes and disable missing presets. \
+         Unreadable fonts fall back to the defaults. A message says what happened.\n\n\
          Each save locks, rereads and atomically replaces the file, keeping preferences this \
          window left alone so two windows do not undo each other’s changes.\n\n",
     );
@@ -1003,9 +1004,8 @@ pub fn reference() -> String {
     d.push_str(
         "## Appendix: how delgui runs delta\n\n\
          You do not need this to use delgui. It records what delgui passes to Git and delta and \
-         why, for comparing its output with your terminal's. The settings drawer's *render \
-         pipeline* section shows the same command for the comparison on screen, with **Copy \
-         pipeline shape**.\n\n",
+         why, for comparing its output with your terminal's. **Diagnostics** at the end of the \
+         settings drawer shows the same command for the comparison on screen.\n\n",
     );
     let _ = write!(
         d,
@@ -1367,18 +1367,15 @@ mod tests {
         for t in ThemeChoice::ALL {
             assert!(doc.contains(describe_theme(t)), "{:?} undocumented", t);
         }
-        for w in [Whitespace::Exact, Whitespace::Amount, Whitespace::All] {
-            assert!(
-                doc.contains(describe_whitespace(w).1),
-                "{:?} undocumented",
-                w
-            );
+        for (w, label) in settings::WHITESPACE {
+            assert!(doc.contains(label) && doc.contains(describe_whitespace(w)), "{w:?} undocumented");
         }
-        for (g, _) in settings::GRANULARITIES {
-            assert!(
-                doc.contains(describe_granularity(g).1),
-                "{g:?} undocumented"
-            );
+        for (g, label) in settings::GRANULARITIES {
+            assert!(doc.contains(label) && doc.contains(describe_granularity(g)), "{g:?} undocumented");
+        }
+        for tag in app::Tag::ALL {
+            let row = format!("| {} | {} |", tag.label().to_uppercase(), tag.meaning());
+            assert!(doc.contains(&row), "{tag:?} undocumented");
         }
         for a in [Appearance::Dark, Appearance::Light] {
             assert!(doc.contains(describe_appearance(a)), "{a:?} undocumented");

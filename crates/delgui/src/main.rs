@@ -1,7 +1,7 @@
 //! delgui, a GUI frontend for the real delta binary: paste or open two versions,
 //! see delta's diff, and merge them a difference at a time.
 //!
-//! It opens two editable panels by default and up to six; one is the reference,
+//! It opens two editable panels by default and up to [`app::MAX_PANELS`]; one is the reference,
 //! and each of the others is diffed against it as its own pair. Every render
 //! runs `git diff --no-index` over the pair, pipes that patch through delta,
 //! and parses delta's ANSI output back into styled spans for egui. Because the

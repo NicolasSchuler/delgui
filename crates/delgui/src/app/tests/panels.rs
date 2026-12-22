@@ -10,6 +10,39 @@ fn panel_line_detail_is_updated_with_content_metadata() {
     assert_eq!(panel.detail().as_deref(), Some("3 lines"));
 }
 
+/// The header draws them and the reference explains them, both from this list.
+#[test]
+fn every_tag_of_a_panel_has_a_state_that_shows_it() {
+    type Change = fn(&mut Panel);
+    let states: [(&str, Change, &[Tag]); 8] = [
+        ("untouched", |_| {}, &[]),
+        ("edited", |panel| panel.edited = true, &[Tag::Edited]),
+        ("followed", |panel| panel.watch = true, &[Tag::Following]),
+        ("followed and edited", |panel| (panel.watch, panel.edited) = (true, true), &[Tag::Edited, Tag::FollowPaused]),
+        (
+            "and its file written to since",
+            |panel| (panel.watch, panel.edited, panel.changed_on_disk) = (true, true, true),
+            &[Tag::Edited, Tag::FollowPaused, Tag::ChangedOnDisk],
+        ),
+        ("unreadable", |panel| panel.disk_stale = Some("It is gone.".into()), &[Tag::ReloadFailed]),
+        (
+            "followed and unreadable",
+            |panel| (panel.watch, panel.disk_stale) = (true, Some("It is gone.".into())),
+            &[Tag::ReloadFailed],
+        ),
+        ("a picture", |panel| panel.not_text = Some("logo.png".into()), &[Tag::NotText]),
+    ];
+    let mut shown = vec![Tag::Baseline];
+    for (state, change, expected) in states {
+        let mut panel = Panel::empty();
+        change(&mut panel);
+        assert_eq!(panel.tags(false).collect::<Vec<_>>(), expected, "{state}");
+        assert_eq!(panel.tags(true).collect::<Vec<_>>(), [&[Tag::Baseline], expected].concat(), "{state}, the baseline");
+        shown.extend(expected);
+    }
+    assert!(Tag::ALL.iter().all(|tag| shown.contains(tag)), "{shown:?}");
+}
+
 #[test]
 fn launch_initializes_line_counts_and_syntax_for_both_paste_and_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -931,7 +964,7 @@ fn combine_is_disabled_with_the_add_panel_reason_when_no_slot_is_free() {
     for (i, p) in app.panels.iter_mut().enumerate() {
         p.text = format!("quote {i}\n");
     }
-    assert_eq!(app.combine_unavailable_reason(), Some(PANELS_FULL));
+    assert_eq!(app.combine_unavailable_reason(), Some(PANELS_FULL.as_str()));
 
     let ctx = egui::Context::default();
     ctx.set_fonts(crate::fonts::test_definitions());

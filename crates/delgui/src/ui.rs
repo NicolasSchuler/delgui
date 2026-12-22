@@ -206,6 +206,21 @@ pub fn ringed(ui: &mut Ui, corner: CornerRadius, add: impl FnOnce(&mut Ui) -> eg
     response
 }
 
+/// One line of a menu. Of the line the keyboard is on egui changes only the fill,
+/// by a shade that is easily missed.
+pub fn menu_item(ui: &mut Ui, label: impl Into<egui::WidgetText>) -> egui::Response {
+    ringed(ui, radius::CONTROL, |ui| ui.button(label.into()))
+}
+
+/// Add a field to type in, with the ring around it while the keyboard is in it. The
+/// line egui draws along its edge then would say the same a second time.
+pub fn typed(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> egui::Response) -> egui::Response {
+    let line = std::mem::take(&mut ui.visuals_mut().selection.stroke.width);
+    let response = ringed(ui, radius::CONTROL, add);
+    ui.visuals_mut().selection.stroke.width = line;
+    response
+}
+
 /// Draw the handle that resizes `panel`: a hairline along its edge with a short
 /// grip, both in the accent colour while the handle is pointed at, dragged or has
 /// the keyboard.
@@ -431,7 +446,8 @@ fn marked(ui: &mut Ui, on: bool, add: impl FnOnce(&mut Ui) -> egui::Response) ->
     response
 }
 
-/// Make a [`egui::Slider`] visible. Call on the `Ui` the slider is added to.
+/// Add a slider that can be seen, called `name`, with the ring around it while the
+/// keyboard is on it.
 ///
 /// A slider is the one control whose *fill* is the affordance -- a button has
 /// its label and a checkbox its mark, but a track with no contrast is just an
@@ -445,13 +461,37 @@ fn marked(ui: &mut Ui, on: bool, add: impl FnOnce(&mut Ui) -> egui::Response) ->
 ///
 /// So: a rail that contrasts with any surface, and the trailing fill turned on,
 /// which is what makes the current value readable at a glance rather than only
-/// from the number beside it. `selection.bg_fill` is scoped rather than themed
-/// because it is also the text-selection colour everywhere else.
-pub fn slider_visuals(ui: &mut Ui, t: &Tokens) {
-    let visuals = ui.visuals_mut();
-    visuals.widgets.inactive.bg_fill = t.border_strong;
-    visuals.selection.bg_fill = t.accent;
-    visuals.slider_trailing_fill = true;
+/// from the number beside it. That fill takes the colour of selected text, which
+/// is why the number is a control of its own and not the slider's: a number that
+/// is being typed starts out selected.
+pub fn slider(ui: &mut Ui, t: &Tokens, name: &str, slider: egui::Slider) -> egui::Response {
+    let selected = std::mem::replace(&mut ui.visuals_mut().selection.bg_fill, t.accent);
+    let slider = slider.show_value(false).trailing_fill(true);
+    let response = dressed(ui, |widgets| widgets.inactive.bg_fill = t.border_strong, |ui| ui.add(slider));
+    ui.visuals_mut().selection.bg_fill = selected;
+    focus_ring(ui, &response, radius::CONTROL);
+    ui.ctx().accesskit_node_builder(response.id, |node| node.set_label(name));
+    response
+}
+
+/// Add a list to choose from, called `name`, as wide as a drawer's other controls and
+/// with the ring around it while the keyboard is on it.
+pub fn combo<R>(
+    ui: &mut Ui,
+    combo: egui::ComboBox,
+    name: &str,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let combo = combo.width(control_width(ui));
+    // egui keeps 16 pt for the arrow. With smaller text that makes the box taller
+    // than its row, and its text no longer level with the label.
+    let icon = ui.spacing().icon_width;
+    ui.spacing_mut().icon_width = icon.min(ui.text_style_height(&TextStyle::Button));
+    let list = dressed(ui, |_| {}, |ui| combo.show_ui(ui, add));
+    ui.spacing_mut().icon_width = icon;
+    focus_ring(ui, &list.response, radius::CONTROL);
+    ui.ctx().accesskit_node_builder(list.response.id, |node| node.set_label(name));
+    list
 }
 
 /// One button of a track. The ring of a focused one has no gap: it fills the two
@@ -528,7 +568,8 @@ pub fn segmented(ui: &mut Ui, t: &Tokens, modes: &mut [Mode]) -> bool {
 /// `hint` gives an option its tooltip and accessible description. A function of
 /// the value rather than a third tuple field, because some option lists are
 /// shared consts that `docs.rs` also reads -- `settings::GRANULARITIES` -- and
-/// their shape is not this control's to change.
+/// their shape is not this control's to change. On a disabled choice it can say
+/// why, since the tooltip is there all the same.
 pub fn choice<T: PartialEq + Copy>(
     ui: &mut Ui,
     t: &Tokens,
@@ -564,7 +605,7 @@ pub fn choice<T: PartialEq + Copy>(
                         }
                     });
                     if let Some(hint) = hint {
-                        response = response.on_hover_text(hint);
+                        response = response.on_hover_text(hint).on_disabled_hover_text(hint);
                     }
                     if response.clicked() && *current != *value {
                         *current = *value;
@@ -995,11 +1036,10 @@ fn identical_scroll(
 /// so short-labelled drawers still align on the familiar 112 and a drawer whose
 /// labels outgrow it widens rather than stacking.
 const FIELD_LABEL_MIN_WIDTH: f32 = 112.0;
-/// What the widest control in the drawer needs. The two size fields set
-/// `slider_width = 112` and add a `Slider` with a `" pt"` suffix and a
-/// drag-value box beside it, which lands near 175. Lowering this would let a
-/// drawer go inline in a state where those sliders overflow it -- widen the
-/// drawer instead.
+/// What the widest control in the drawer needs. The two size fields have a
+/// slider of 112 with a number such as `12.5 pt` beside it, which lands near
+/// 175. Lowering this would let a drawer go inline in a state where those
+/// sliders overflow it -- widen the drawer instead.
 const FIELD_CONTROL_MIN_WIDTH: f32 = 180.0;
 
 pub fn control_width(ui: &Ui) -> f32 {

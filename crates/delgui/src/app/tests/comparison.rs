@@ -98,23 +98,21 @@ fn the_pipeline_in_settings_has_the_limits_of_the_diff_on_screen() {
     app.preferences.settings.inherit_gitconfig = false;
     app.panels[0].text = "first\n".into();
     app.panels[1].text = format!("first\n{}\n", "word ".repeat(620));
-    let limits = |app: &mut App| {
-        // Once as the label, and once more per text run, which can be cut short.
-        let pipeline = settings_texts(app).into_iter().filter(|text| text.contains(" | delta "))
-            .max_by_key(String::len).expect("the pipeline in Settings");
+    let limits = |app: &App| {
+        let pipeline = app.command_line();
         ["--wrap-max-lines=", "--max-line-length="].map(|flag| {
             pipeline.split(' ').find_map(|word| word.trim_matches('\'').strip_prefix(flag)?.parse::<u32>().ok())
         })
     };
-    assert_eq!(limits(&mut app), [Some(MIN_WRAP_LINES), None], "nothing is drawn yet");
+    assert_eq!(limits(&app), [Some(MIN_WRAP_LINES), None], "nothing is drawn yet");
 
     render_test_pair(&mut app, &delta);
     let shown = app.shown_diff().unwrap().fit.limits;
     assert!(shown.wrap_lines > MIN_WRAP_LINES && shown.length.is_some(), "the line was meant to need more: {shown:?}");
-    assert_eq!(limits(&mut app), [Some(shown.wrap_lines), shown.length]);
+    assert_eq!(limits(&app), [Some(shown.wrap_lines), shown.length]);
 
     app.touch_edit(1);
-    assert_eq!(limits(&mut app), [Some(MIN_WRAP_LINES), None], "limits of a diff that is out of date");
+    assert_eq!(limits(&app), [Some(MIN_WRAP_LINES), None], "limits of a diff that is out of date");
 }
 
 /// An empty delta render means equality only for the exact revision that

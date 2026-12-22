@@ -107,11 +107,8 @@ impl App {
                                 }
 
                                 let panel = &self.panels[i];
-                                let edited = panel.edited;
+                                let tags: Vec<_> = panel.tags(is_ref).collect();
                                 let unreadable = panel.unreadable();
-                                let changed_on_disk = panel.changed_on_disk;
-                                let not_text = panel.not_text.is_some();
-                                let following = panel.watch;
                                 let detail = panel.detail();
                                 let mut place = panel.header_tooltip(&panel_label);
                                 // The name and the metadata get boxes as tall as the
@@ -122,31 +119,14 @@ impl App {
                                     if let Some(request) = self.panel_menu(ui, i, &t) {
                                         menu_request = Some((i, request));
                                     }
-                                    let mut metadata = Vec::new();
-                                    if edited {
-                                        metadata.push((ui::micro(ui, "edited").color(t.warning),
-                                            "The text here no longer matches the file. What you see is what gets compared."));
-                                    }
-                                    if following && edited {
-                                        metadata.push((ui::micro(ui, "follow paused").color(t.warning),
-                                            "Following is paused while this panel has edits, so a disk change cannot overwrite them."));
-                                        if changed_on_disk {
-                                            metadata.push((ui::micro(ui, "changed on disk").color(t.warning),
-                                                "The file was written to after you edited this panel. Your text is what gets compared; Discard my edits loads the newer file."));
-                                        }
-                                    } else if following && unreadable.is_none() {
-                                        metadata.push((ui::micro(ui, "following").color(t.accent),
-                                            "Changes saved to this file on disk are reloaded automatically."));
-                                    }
-                                    if let Some(reason) = &unreadable {
-                                        metadata.push((ui::micro(ui, "reload failed").color(t.danger), reason.as_str()));
-                                    }
-                                    if not_text {
-                                        metadata.push((ui::micro(ui, "not text").color(t.warning),
-                                            "Git handed over a file that is not text, so there is nothing to show on this side."));
-                                    }
-                                    let mut metadata: Vec<_> = metadata.into_iter()
-                                        .map(|(text, hint)| (ui::laid_out(ui, text), hint)).collect();
+                                    let mut metadata: Vec<_> = tags.into_iter().map(|tag| {
+                                        let (colour, hint) = match tag {
+                                            Tag::Baseline | Tag::Following => (t.accent, tag.meaning()),
+                                            Tag::Edited | Tag::FollowPaused | Tag::ChangedOnDisk | Tag::NotText => (t.warning, tag.meaning()),
+                                            Tag::ReloadFailed => (t.danger, unreadable.as_deref().unwrap_or(tag.meaning())),
+                                        };
+                                        (ui::laid_out(ui, ui::micro(ui, tag.label()).color(colour)), hint)
+                                    }).collect();
                                     let gap = ui.spacing().item_spacing.x;
                                     let widths = |row: &[(Arc<egui::Galley>, &str)]| {
                                         row.iter().map(|(text, _)| text.size().x + gap).sum::<f32>()
@@ -160,11 +140,8 @@ impl App {
                                     let name_width = ui::text_width(ui, &panel_label);
                                     let least_name = name_width.min(ui::least_name_width(ui));
                                     let chip_width = self.language_label(i).map_or(0.0, |label| language_width(ui, &label) + gap);
-                                    if is_ref {
-                                        let tag = ui::laid_out(ui, ui::micro(ui, "baseline").color(t.accent));
-                                        if widths(&metadata) + tag.size().x + gap + chip_width + least_name <= room {
-                                            metadata.insert(0, (tag, ""));
-                                        }
+                                    if is_ref && widths(&metadata) + chip_width + least_name > room {
+                                        metadata.remove(0);
                                     }
                                     if let Some(detail) = detail {
                                         let count = ui::laid_out(ui, ui::small(&detail).color(t.text_muted));
@@ -292,20 +269,20 @@ impl App {
             // too wide to fit and came off in a staircase. Everything else a
             // panel can do was already here; leaving one action outside was
             // what kept the header growing.
-            if ui.button("Open…").clicked() {
+            if ui::menu_item(ui, "Open…").clicked() {
                 request = Some(PanelRequest::Open);
                 ui.close();
             }
-            if i != self.reference && ui.button("Make baseline").clicked() {
+            if i != self.reference && ui::menu_item(ui, "Make baseline").clicked() {
                 request = Some(PanelRequest::MakeReference);
                 ui.close();
             }
             if has_file {
-                if ui.button("Reload from disk").clicked() {
+                if ui::menu_item(ui, "Reload from disk").clicked() {
                     request = Some(PanelRequest::Reload);
                     ui.close();
                 }
-                if self.panels[i].edited && ui.button("Discard my edits").clicked() {
+                if self.panels[i].edited && ui::menu_item(ui, "Discard my edits").clicked() {
                     request = Some(PanelRequest::Reload);
                     ui.close();
                 }
@@ -323,11 +300,11 @@ impl App {
                 }
             }
             ui.separator();
-            if ui.button("Clear panel").clicked() {
+            if ui::menu_item(ui, "Clear panel").clicked() {
                 request = Some(PanelRequest::Clear);
                 ui.close();
             }
-            if self.panels.len() > 2 && ui.button("Remove panel").clicked() {
+            if self.panels.len() > 2 && ui::menu_item(ui, "Remove panel").clicked() {
                 request = Some(PanelRequest::Remove);
                 ui.close();
             }
@@ -392,7 +369,7 @@ impl App {
                     let widgets = &mut ui.visuals_mut().widgets;
                     widgets.inactive.bg_stroke = Stroke::new(1.0, t.text_muted);
                     widgets.hovered.bg_stroke = Stroke::new(1.0, t.text_primary);
-                    ui.add(
+                    ui::typed(ui, |ui| ui.add(
                         egui::TextEdit::singleline(&mut text)
                             // Its own id, not one counted from the widgets
                             // above it. The sentence above is drawn only until
@@ -404,7 +381,7 @@ impl App {
                             .id(self.panels[i].language_id())
                             .desired_width(140.0)
                             .hint_text("rs, py, json…"),
-                    )
+                    ))
                 }).inner;
                 ui.ctx().accesskit_node_builder(language.id, |node| {
                     node.set_label(format!("Language of panel {}", title(i)));
@@ -415,7 +392,7 @@ impl App {
                 }
                 // Keep the button above the asynchronous lookup result so a
                 // warning arriving during a click cannot move its target.
-                if ui.button("Detect automatically").clicked() {
+                if ui::menu_item(ui, "Detect automatically").clicked() {
                     self.panels[i].language = None;
                     self.touch_panel(i);
                     ui.close();
@@ -427,7 +404,7 @@ impl App {
                     self.look_up_languages(ui.ctx());
                     if matches!(self.known_languages, Languages::Failed) {
                         ui.label("Could not ask delta which languages it knows.");
-                        if ui.button("Try again").clicked() {
+                        if ui::menu_item(ui, "Try again").clicked() {
                             self.known_languages = Languages::Idle;
                             self.look_up_languages(ui.ctx());
                         }
@@ -746,12 +723,12 @@ impl App {
                         let response = ui::ringed(ui, radius::CONTROL, |ui| menu.ui(ui, |ui| {
                             ui.label(ui::micro(ui, "start a result from").color(t.text_muted));
                             for (i, label) in &seeds {
-                                if ui.button(label).clicked() {
+                                if ui::menu_item(ui, label).clicked() {
                                     seed = Some(Some(*i));
                                     ui.close();
                                 }
                             }
-                            if ui.button("Start empty").clicked() {
+                            if ui::menu_item(ui, "Start empty").clicked() {
                                 seed = Some(None);
                                 ui.close();
                             }

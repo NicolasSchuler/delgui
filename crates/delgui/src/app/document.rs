@@ -76,6 +76,58 @@ pub(super) enum Reload {
     Failed,
 }
 
+/// What the header of a panel can say about its text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tag {
+    Baseline,
+    Edited,
+    Following,
+    FollowPaused,
+    ChangedOnDisk,
+    ReloadFailed,
+    NotText,
+}
+
+impl Tag {
+    /// In the order they are drawn in. One that is missing here is never used, which
+    /// the compiler reports.
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Baseline, Self::Edited, Self::Following, Self::FollowPaused, Self::ChangedOnDisk, Self::ReloadFailed, Self::NotText,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline",
+            Self::Edited => "edited",
+            Self::Following => "following",
+            Self::FollowPaused => "follow paused",
+            Self::ChangedOnDisk => "changed on disk",
+            Self::ReloadFailed => "reload failed",
+            Self::NotText => "not text",
+        }
+    }
+
+    /// Its tooltip, and what the reference says about it.
+    pub(crate) fn meaning(self) -> &'static str {
+        match self {
+            Self::Baseline => "Every other panel is compared against this one.",
+            Self::Edited => "The text here no longer matches the file. What you see is what gets compared.",
+            Self::Following => "Changes saved to this file on disk are reloaded automatically.",
+            Self::FollowPaused => {
+                "Following is paused while this panel has edits, so a disk change cannot overwrite them."
+            }
+            Self::ChangedOnDisk => {
+                "The file was written to after you edited this panel. Your text is what gets compared; Discard my edits loads the newer file."
+            }
+            // The header has the reason at hand and says that instead.
+            Self::ReloadFailed => {
+                "The file could not be read again. The last version that could be read is still shown; Reload from disk tries again."
+            }
+            Self::NotText => "Git handed over a file that is not text, so there is nothing to show on this side.",
+        }
+    }
+}
+
 pub(super) struct Panel {
     id: DocumentId,
     pub(super) text: String,
@@ -328,6 +380,19 @@ impl Panel {
     pub(super) fn unreadable(&self) -> Option<String> {
         let reason = self.disk_stale.as_ref()?;
         Some(format!("{reason} The last version that could be read is still shown."))
+    }
+
+    /// What the header says about this panel.
+    pub(super) fn tags(&self, is_baseline: bool) -> impl Iterator<Item = Tag> {
+        Tag::ALL.into_iter().filter(move |tag| match tag {
+            Tag::Baseline => is_baseline,
+            Tag::Edited => self.edited,
+            Tag::Following => self.watch && !self.edited && self.disk_stale.is_none(),
+            Tag::FollowPaused => self.watch && self.edited,
+            Tag::ChangedOnDisk => self.watch && self.edited && self.changed_on_disk,
+            Tag::ReloadFailed => self.disk_stale.is_some(),
+            Tag::NotText => self.not_text.is_some(),
+        })
     }
 
     /// The one-line subtitle under the name. Lines, not bytes: a diff is counted

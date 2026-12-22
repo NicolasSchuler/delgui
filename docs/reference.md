@@ -22,7 +22,7 @@ A **difference** is a run of lines in which the two texts are not the same. [Sho
 
 ## Keyboard
 
-Open the shortcut list with `⌘/` on macOS, `Ctrl+/` on Linux or the **?** button. Press Esc to close it or the Find bar. Paste, undo and redo act on the focused text field.
+Open the shortcut list with `⌘/` on macOS, `Ctrl+/` on Linux or the **?** button. Press Esc to close it, the Find bar or Settings. In a text field of Settings, the first Esc only leaves the field. Paste, undo and redo act on the focused text field.
 
 [File](#file) · [Compare](#compare) · [Panels](#panels) · [Result](#result) · [View](#view) · [Global capture](#clipboard-capture-from-other-apps)
 
@@ -99,27 +99,27 @@ If the global shortcut is unavailable, including on Wayland, use `⌘⇧V` on ma
 
 Open the settings drawer with `⌘,` (`Ctrl+,` on Linux) or the **Settings** button. Every setting is remembered across restarts. See [Settings file and privacy](#settings-file-and-privacy).
 
-[Appearance](#appearance) · [Syntax](#syntax) · [Differences](#differences) · [delta](#delta)
+[Appearance](#appearance) · [Syntax](#syntax) · [Differences](#differences) · [delta](#delta) · [Diagnostics](#diagnostics) · [Reset to defaults](#reset-to-defaults)
 
 ### Appearance
 
 | setting | choice | what it does |
 | --- | --- | --- |
-| Theme | System, the default | Follow the OS, and keep following it when it changes. |
-| Theme | Light | Stay light whatever the OS is doing. |
-| Theme | Dark | Stay dark whatever the OS is doing. |
-| Interface | any installed font family with letters; System Font on macOS and Ubuntu Light (bundled) on Linux by default | The font of labels and controls. Type to search the list. A font file that cannot be read is refused when you pick it, because loading it would crash the app a moment later. |
+| App theme | System, the default | Follow the OS, and keep following it when it changes. |
+| App theme | Light | Stay light whatever the OS is doing. |
+| App theme | Dark | Stay dark whatever the OS is doing. |
+| Interface font | any installed font family with letters; System Font on macOS and Ubuntu Light (bundled) on Linux by default | The font of labels and controls. Type to search the list. A font file that cannot be read is refused when you pick it, because loading it would crash the app a moment later. |
 | Interface size | 10–20 pt; 13 pt by default | The text size of labels and controls. |
-| Diff | any installed font family with letters, the fixed-width ones first; Hack (bundled) by default | The font of the panels and the diff. Measured when you pick it: a family that is not really monospaced is flagged, because delta lays its output out in columns. Chinese, Japanese, Korean and emoji line up in every monospaced one. |
+| Diff font | any installed font family with letters, the fixed-width ones first; Hack (bundled) by default | The font of the panels and the diff. Measured when you pick it: a family that is not really monospaced is flagged, because delta lays its output out in columns. Chinese, Japanese, Korean and emoji line up in every monospaced one. |
 | Diff size | 9–24 pt; 12.5 pt by default | The text size of the diff, which also decides how many columns fit. |
 
-Theme sets delta's colours as well as the window's, so the diff cannot disagree with the window around it.
+The app theme sets delta's colours as well as the window's, so the diff cannot disagree with the window around it.
 
 ### Syntax
 
 | setting | choice | what it does |
 | --- | --- | --- |
-| Theme | any theme `delta --list-syntax-themes` lists, each labelled light or dark; by default from your gitconfig, or delta's default when gitconfig is off | The colours of the code. Picking a theme made for the other appearance offers a one-click switch to match, rather than leaving a light diff on dark chrome. |
+| Syntax theme | any theme `delta --list-syntax-themes` lists, each labelled light or dark; by default from your gitconfig, or delta's default when gitconfig is off | The colours of the code. Picking a theme made for the other appearance offers a one-click switch to match, rather than leaving a light diff on dark chrome. |
 
 A theme from your gitconfig or `BAT_THEME` is used if delta knows it and it was made for the window's background. Otherwise the window uses delta's default for that background, Monokai Extended or GitHub, and this section names the theme it left out. A theme you pick here is always used.
 
@@ -139,7 +139,7 @@ These decide what counts as a difference. Whatever is left out is printed beside
 | Ignore Windows line endings | on or off (default off) | A file saved with Windows line endings no longer differs on every line from the same file saved with Unix ones. Git's `--ignore-cr-at-eol`. |
 | Ignore lines matching | a regular expression; empty by default | A difference whose lines all match, such as a timestamp or a build number, does not count. Applied when you press Return or leave the field. Git's `--ignore-matching-lines`. |
 
-While a result is being built, all of these except Show are off and Show is Differences only: a take copies a difference's lines exactly, so nothing may be left out of one. Your settings are untouched; see [Forced while building a result](#forced-while-building-a-result).
+While a result is being built, these are greyed out. Show is Differences only, Whitespace is Exact and the others are off: a take copies a difference's lines exactly, so nothing may be left out of one. Your choices come back afterwards; see [Forced while building a result](#forced-while-building-a-result).
 
 ### delta
 
@@ -148,13 +148,23 @@ While a result is being built, all of these except Show are off and Show is Diff
 | Highlight | Characters, the default | Only the characters that actually differ are picked out, because a difference of one character is the one a reader is most likely to miss. delta's `--word-diff-regex=.`. |
 | Highlight | Words | A word that differs is marked whole. delta's default, `--word-diff-regex=\w+`. |
 | Highlight | Whole lines | Nothing is picked out within a line: removed and added lines are coloured as wholes, the way `diff` has always looked. delta's `--max-line-distance=0`. |
-| Hunk headers | on or off (default off) | On: delta's header above each difference, a boxed line number unless your gitconfig styles it otherwise. Off: no header, since the panel headers already say what is being compared. While a result is being built, each header is replaced by the control that takes it. |
+| Hunk headers | on or off (default off) | On: delta's header above each difference, a boxed line number unless your gitconfig styles it otherwise. Off: no header, since the panel headers already say what is being compared. Greyed out while a result is being built, because each header is then replaced by the control that takes it. |
 | Use my `[delta]` gitconfig | on or off (default on) | On: your gitconfig's `[delta]` settings, `DELTA_FEATURES` and `BAT_THEME` apply, as in your terminal. Off: delta's defaults, and a diff that does not depend on your gitconfig or on the folder delgui was started in. |
-| Feature presets | one checkbox per `[delta "name"]` section, plus anything named in `delta.features`; seeded from your gitconfig on first run | Later choices take precedence. Unticking every box turns them all off. Turning inheritance off pauses the selection, including across restarts. |
+| Features from your gitconfig | one checkbox per `[delta "name"]` section, plus anything named in `delta.features`; seeded from your gitconfig on first run | Later choices take precedence. Unticking every box turns them all off. Turning inheritance off pauses the selection, including across restarts. |
 
 Highlight colours part of a changed line and never decides which lines are changed. That is why it is here and not under Differences, and why it stays as you set it while a result is being built. When two changed lines are too long for delta to compare that closely, more than about 3000 characters each, Characters and Words both mark whole words in that comparison, together with the spaces and punctuation after them.
 
 If your gitconfig turns on side-by-side, or line numbers in the unified view, delta has no flag to turn them off again. So switching one of those off in the toolbar also turns off **Use my `[delta]` gitconfig**, and delgui says so; turning it back on restores the presets you had ticked. Numbers off in side-by-side view, and both positions of Wrap, work either way, because delgui can state them to delta outright.
+
+### Diagnostics
+
+Folded until you open it. It shows [the Git and delta command](#the-pipeline) for the comparison on screen, with **Copy pipeline shape**, and the versions of delgui and delta. Nothing here is a setting.
+
+### Reset to defaults
+
+**Reset to defaults…** gives everything in the settings drawer its default, and nothing else: the toolbar, the [result's placement](#result-placement), your panels and the window's size stay as they are. It lists what would change and asks first. **Undo reset** puts your choices back until you close Settings. What you changed after the reset is kept.
+
+If your gitconfig turns on side-by-side or line numbers and **Use my `[delta]` gitconfig** comes back on, the toolbar follows it. The list names that too.
 
 ## Toolbar
 
@@ -195,7 +205,7 @@ The header tells you which version delgui is comparing.
 | FOLLOWING | Changes saved to this file on disk are reloaded automatically. |
 | FOLLOW PAUSED | Following is paused while this panel has edits, so a disk change cannot overwrite them. |
 | CHANGED ON DISK | The file was written to after you edited this panel. Your text is what gets compared; Discard my edits loads the newer file. |
-| RELOAD FAILED | The file could not be reloaded. The previous snapshot is still here; Reload from disk retries it. |
+| RELOAD FAILED | The file could not be read again. The last version that could be read is still shown; Reload from disk tries again. |
 | NOT TEXT | Git handed over a file that is not text, so there is nothing to show on this side. |
 
 When unsure, delgui leaves pasted text as `prose` without syntax highlighting.
@@ -282,14 +292,14 @@ Preferences include **Ignore lines matching**. [Check what goes to disk or the c
 
 It is a plain-text RON file. If you changed a setting, delgui writes it within 30 seconds or when you quit. Window size and position are kept beside it in `window.ron`. An empty `app.lock` beside them stops two windows from saving at the same time.
 
-**To reset every preference**, quit delgui, then move `app.ron` aside. Move `window.ron` too to forget the window's size and position. The next start uses the defaults.
+[Reset to defaults](#reset-to-defaults) is enough for everything in the settings drawer. **To reset every preference**, quit delgui, then move `app.ron` aside. Move `window.ron` too to forget the window's size and position. The next start uses the defaults.
 
 | field | holds |
 | --- | --- |
-| `theme` | Appearance › Theme |
-| `ui_font` | Appearance › Interface |
+| `theme` | Appearance › App theme |
+| `ui_font` | Appearance › Interface font |
 | `ui_font_strong` | the heavier cut of the interface font, when its family has one |
-| `mono_font` | Appearance › Diff |
+| `mono_font` | Appearance › Diff font |
 | `ui_pt` | Appearance › Interface size |
 | `mono_pt` | Appearance › Diff size |
 | `side_by_side` | Toolbar › Side by side |
@@ -302,15 +312,17 @@ It is a plain-text RON file. If you changed a setting, delgui writes it within 3
 | `ignore_blank_lines` | Differences › Ignore blank lines |
 | `ignore_cr_at_eol` | Differences › Ignore Windows line endings |
 | `ignore_matching` | Differences › Ignore lines matching |
-| `syntax_theme` | Syntax › Theme |
+| `syntax_theme` | Syntax › Syntax theme |
 | `inherit_gitconfig` | delta › Use my `[delta]` gitconfig |
-| `features` | delta › Feature presets |
+| `features` | delta › Features from your gitconfig |
 | `settings_open` | whether the settings drawer was open; it starts closed |
 | `result_placement` | the result's placement |
 
 The preferences exclude panel text and paths, the baseline, the selected comparison, follow flags, Find queries, the result and undo history.
 
-delgui tolerates unknown or missing fields. It tries to keep an unreadable file as `app.unreadable.ron` or a numbered copy and reports what happened. It can repair text sizes, drop missing syntax themes and disable missing presets. Unreadable fonts fall back to the defaults.
+A field that is missing has its default. A value this version cannot read, such as one that a newer version saved, leaves only its own setting at the default: delgui names the setting, and keeps the value in the file until you choose another. If the file itself is damaged, delgui keeps every setting it can still read, writes a clean file and keeps the damaged one as `app.unreadable.ron` or a numbered copy.
+
+delgui can also repair text sizes, drop missing syntax themes and disable missing presets. Unreadable fonts fall back to the defaults. A message says what happened.
 
 Each save locks, rereads and atomically replaces the file, keeping preferences this window left alone so two windows do not undo each other’s changes.
 
@@ -359,7 +371,7 @@ If either is missing or unsupported, delgui prints why to stderr and exits 1. St
 
 ## Appendix: how delgui runs delta
 
-You do not need this to use delgui. It records what delgui passes to Git and delta and why, for comparing its output with your terminal's. The settings drawer's *render pipeline* section shows the same command for the comparison on screen, with **Copy pipeline shape**.
+You do not need this to use delgui. It records what delgui passes to Git and delta and why, for comparing its output with your terminal's. **Diagnostics** at the end of the settings drawer shows the same command for the comparison on screen.
 
 ### The pipeline
 

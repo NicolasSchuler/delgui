@@ -29,7 +29,7 @@ crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
     cli          OS-string argument parser (literal paths, --, --mergetool)
   Application state & coordination:
     app          frame loop, UI composition, scheduling, focus, close guards (delegates state and views)
-    app/document         Panel buffers, DocumentId, revisions, snapshots [-> files,
+    app/document         Panel buffers, their header tags, DocumentId, revisions, snapshots [-> files,
                          delgui-core::{delta, language}]
     app/result           ResultState, seed, bounded take undo/redo, saved or copied since [-> document, delgui-core::merge]
     app/merge_session    Git MERGED destination, expected bytes, exit resolution [-> document, files]
@@ -40,23 +40,23 @@ crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
                          settings, delgui-core::{ansi, comparison, delta, fit, merge}]
     app/messages         what went wrong or is left to do, and the button for it [-> desktop, document, ui]
     app/navigation       per-pair hunk, Find, and scroll positions [-> document]
-    app/preferences      committed settings, drafts, discovery, effective Options [-> render_controller,
+    app/preferences      committed settings, drafts, reset, discovery, effective Options [-> render_controller,
                          settings, delgui-core::{config, delta}]
     app/reader_tree      frames that go without an accessibility tree
   Application views (impl App; draw one area of the window and turn clicks into App calls):
-    app/panel_view       input panels, their headers and menus, the comparison strip [-> desktop, keys,
-                         messages, preferences, theme, ui]
+    app/panel_view       input panels, their headers and menus, the comparison strip [-> desktop, document,
+                         keys, messages, preferences, theme, ui]
     app/diff_view        diff, navigation row, Find bar, take controls, empty states [-> desktop, dialogs,
                          document, keys, messages, render, settings, theme, ui, delgui-core::{ansi,
                          merge}]
     app/result_view      the band the result is edited in [-> keys, merge_session, settings, theme, ui]
     app/editor           the text editor of the input panels and of the result, its line width, focus
                          ring and undo history [-> document, theme, ui]
-    app/settings_view    settings drawer [-> font_list, fonts, preferences, settings, theme, ui,
-                         delgui-core::delta]
+    app/settings_view    settings drawer, and where the keyboard goes when it closes [-> dialogs, font_list,
+                         fonts, preferences, settings, theme, ui, delgui-core::delta]
     app/font_list        the open list a font is chosen from, and the thread that draws its names
                          [-> fonts, theme, ui]
-    app/dialogs          help and the questions before discarding, quitting or saving [-> desktop,
+    app/dialogs          help and the questions before discarding, resetting, quitting or saving [-> desktop,
                          document, files, hotkey, keys, merge_session, messages, theme, ui]
   Presentation & platform leaves:
     theme        colour/spacing/type Tokens -> egui Visuals [-> fonts]

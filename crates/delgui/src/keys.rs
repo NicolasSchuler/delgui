@@ -662,7 +662,7 @@ mod tests {
             .iter()
             .filter(|b| matches!(b.action, Action::ShowDiff(_)))
             .count();
-        assert_eq!(n, 6, "panel-selection chords should match MAX_PANELS");
+        assert_eq!(n, crate::app::MAX_PANELS, "every panel that can be opened needs a chord");
     }
 
     /// Bindings all carry a modifier, so typing into a panel cannot trigger one.

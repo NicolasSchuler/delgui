@@ -66,6 +66,21 @@ pub(crate) fn render_options(settings: &Settings, merging: bool) -> Options {
     options
 }
 
+/// Raise the toolbar's toggles to what the gitconfig will draw regardless.
+///
+/// delta has no flag that says no to an inherited `side-by-side`, nor to
+/// inherited line numbers outside it, so with inheritance on an "off"
+/// button there is not a choice -- it is a wrong label. Wrap is left alone:
+/// both of its positions are stated to delta outright.
+fn raise_inherited_view_modes(gitconfig: &DeltaConfig, features: &[String], settings: &mut Settings) {
+    if !settings.inherit_gitconfig {
+        return;
+    }
+    let inherited = gitconfig.inherited_view_modes(features.iter().map(String::as_str));
+    settings.side_by_side |= inherited.side_by_side;
+    settings.line_numbers |= !settings.side_by_side && inherited.line_numbers;
+}
+
 /// The extensions and whole file names delta knows, in lower case and sorted.
 /// Only asked for once there is a name to look up: see `App::look_up_languages`.
 /// Failed discovery is sticky until the user explicitly retries.
@@ -194,6 +209,9 @@ pub(super) struct Preferences {
     pub(super) config_available: bool,
     pub(super) themes_available: bool,
     retry: Option<Receiver<Catalogs>>,
+    /// The choices before the last reset and right after it, for as long as it can
+    /// be undone.
+    reset: Option<Box<(Settings, Settings)>>,
 }
 
 impl Preferences {
@@ -241,6 +259,7 @@ impl Preferences {
             config_available,
             themes_available,
             retry: None,
+            reset: None,
         }
     }
 
@@ -326,6 +345,7 @@ impl Preferences {
         );
         updated.ignore_draft = std::mem::take(&mut self.ignore_draft);
         updated.appearance = self.appearance;
+        updated.reset = self.reset.take();
         *self = updated;
         Some(notices)
     }
@@ -346,6 +366,62 @@ impl Preferences {
         self.features = self.settings.features.take().unwrap_or_else(|| self.gitconfig.active.clone());
         let selectable = self.gitconfig.selectable_features();
         self.features.retain(|name| selectable.contains(name));
+    }
+
+    pub(super) fn adopt_inherited_view_modes(&mut self) {
+        raise_inherited_view_modes(&self.gitconfig, &self.features, &mut self.settings);
+    }
+
+    /// The choices a reset leads to: the default for everything that the Settings
+    /// drawer shows.
+    fn after_reset(&self) -> Settings {
+        let now = self.persisted(self.settings.settings_open);
+        let mut after = now.reset();
+        if self.config_available {
+            // Without a choice of features the gitconfig's own are used. Where some
+            // are ticked they are written out, so that the same ones compare equal.
+            after.features = now.features.is_some().then(|| self.gitconfig.active.clone());
+            raise_inherited_view_modes(&self.gitconfig, &self.gitconfig.active, &mut after);
+        }
+        after
+    }
+
+    /// What a reset would change now, by the names the window has for it.
+    pub(super) fn changes_of_reset(&self) -> Vec<&'static str> {
+        self.persisted(self.settings.settings_open).differences(&self.after_reset())
+    }
+
+    pub(super) fn reset(&mut self) {
+        let before = self.persisted(self.settings.settings_open);
+        self.replace(self.after_reset());
+        self.reset = Some(Box::new((before, self.persisted(self.settings.settings_open))));
+    }
+
+    pub(super) fn can_undo_reset(&self) -> bool {
+        self.reset.is_some()
+    }
+
+    /// Put back what the last reset changed. What was chosen since then stays.
+    pub(super) fn undo_reset(&mut self) {
+        let Some((before, after)) = self.reset.take().map(|reset| *reset) else { return };
+        if let Ok(settings) = before.with_changes(&after, &self.persisted(after.settings_open)) {
+            self.replace(settings);
+        }
+    }
+
+    /// Keep the last reset for good.
+    pub(super) fn forget_reset(&mut self) {
+        self.reset = None;
+    }
+
+    fn replace(&mut self, settings: Settings) {
+        self.ignore_draft.clone_from(&settings.ignore_matching);
+        self.settings = settings;
+        if self.settings.inherit_gitconfig {
+            self.resume_features();
+        } else {
+            self.features.clear();
+        }
     }
 
     pub(super) fn commit_ignore(&mut self) -> bool {
