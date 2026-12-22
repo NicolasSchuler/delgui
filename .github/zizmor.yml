@@ -11,6 +11,3 @@ rules:
   unpinned-images:
     ignore:
       - release.yml
-  unpinned-uses:
-    ignore:
-      - release.yml

@@ -94,6 +94,17 @@ dist init --yes      # after a dist version bump
 dist generate        # after any config change
 ```
 
+The workflow names its actions by commit, because the release job holds the
+write tokens and a tag can be moved. The commits are in `dist-workspace.toml`
+under `[dist.github-action-commits]`, so Dependabot does not update them. Look
+at them whenever you raise the dist version:
+
+```sh
+git ls-remote --tags https://github.com/actions/checkout 'refs/tags/v6*'
+```
+
+If a tag is listed twice, take the commit from the line that ends in `^{}`.
+
 The generated workflow runs `dist plan` on every pull request (a tag runs
 `dist host` instead), and that fails if the committed workflow does not match
 the config. A config change pushed straight to `main` is checked by nothing
