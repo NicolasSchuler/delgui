@@ -34,6 +34,7 @@ use delgui_core::fit::{LONG_LINE_TOKENS, MAX_LINE_LENGTH, MAX_WRAP_LINES, MIN_LI
 use delgui_core::merge::HUNK_LABEL;
 
 use crate::app;
+use crate::fonts::Purpose;
 use crate::hotkey;
 use crate::keys::{self, Action};
 use crate::settings::{self, Context, MONO_PT, ResultPlacement, Settings, ThemeChoice, UI_PT};
@@ -264,9 +265,9 @@ fn capitalised(text: &str) -> String {
 /// The first binding for `action`, in both spellings, for prose that names it.
 fn chord(action: Action) -> (&'static str, &'static str) {
     keys::bindings()
-        .into_iter()
+        .iter()
         .find(|b| b.action == action)
-        .map(|b| (b.mac, b.other))
+        .map(|b| (b.mac.as_str(), b.other.as_str()))
         .expect("every action the reference names has a binding")
 }
 
@@ -416,10 +417,10 @@ pub fn reference() -> String {
         let mut seen: Vec<&str> = Vec::new();
         let mut described: Vec<Action> = Vec::new();
         for b in keys::bindings().iter().filter(|b| b.group == group) {
-            if seen.contains(&b.mac) {
+            if seen.contains(&b.mac.as_str()) {
                 continue;
             }
-            seen.push(b.mac);
+            seen.push(&b.mac);
             // A second chord for the same action points at the first rather
             // than repeating its description word for word.
             let details = if described.contains(&b.action) {
@@ -491,9 +492,11 @@ pub fn reference() -> String {
     }
     let _ = writeln!(
         d,
-        "| Interface | any installed font family; System Font on macOS and Hack (bundled) on \
-         Linux by default | The font of labels and controls. A font file that cannot be read is \
-         refused when you pick it, because loading it would crash the app a moment later. |"
+        "| Interface | any installed font family with letters; System Font on macOS and {} on \
+         Linux by default | The font of labels and controls. Type to search the list. A font \
+         file that cannot be read is refused when you pick it, because loading it would crash \
+         the app a moment later. |",
+        Purpose::Interface.name_of(None)
     );
     let _ = writeln!(
         d,
@@ -504,10 +507,11 @@ pub fn reference() -> String {
     );
     let _ = writeln!(
         d,
-        "| Diff | any installed font family; Hack (bundled) by default | The font of the diff. \
-         Measured when you pick it: a family that is not really monospaced is flagged, because \
-         delta lays its output out in columns, and so is one without double-width CJK, where \
-         lines containing CJK drift. |"
+        "| Diff | any installed font family with letters, the fixed-width ones first; {} by \
+         default | The font of the panels and the diff. Measured when you pick it: a family that \
+         is not really monospaced is flagged, because delta lays its output out in columns. \
+         Chinese, Japanese, Korean and emoji line up in every monospaced one. |",
+        Purpose::Diff.name_of(None)
     );
     let _ = writeln!(
         d,
@@ -1310,7 +1314,7 @@ mod tests {
         let doc = reference();
         for b in keys::bindings() {
             assert!(
-                doc.contains(b.mac) && doc.contains(b.other),
+                doc.contains(&b.mac) && doc.contains(&b.other),
                 "{} is missing from the reference",
                 b.describe
             );
@@ -1329,12 +1333,12 @@ mod tests {
         let doc = reference();
         for b in keys::bindings() {
             assert!(
-                doc.contains(b.mac),
+                doc.contains(&b.mac),
                 "{} lost its macOS spelling",
                 b.describe
             );
             assert!(
-                doc.contains(b.other),
+                doc.contains(&b.other),
                 "{} lost its non-macOS spelling",
                 b.describe
             );

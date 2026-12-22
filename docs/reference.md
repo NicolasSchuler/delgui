@@ -108,9 +108,9 @@ Open the settings drawer with `⌘,` (`Ctrl+,` on Linux) or the **Settings** but
 | Theme | System, the default | Follow the OS, and keep following it when it changes. |
 | Theme | Light | Stay light whatever the OS is doing. |
 | Theme | Dark | Stay dark whatever the OS is doing. |
-| Interface | any installed font family; System Font on macOS and Hack (bundled) on Linux by default | The font of labels and controls. A font file that cannot be read is refused when you pick it, because loading it would crash the app a moment later. |
+| Interface | any installed font family with letters; System Font on macOS and Ubuntu Light (bundled) on Linux by default | The font of labels and controls. Type to search the list. A font file that cannot be read is refused when you pick it, because loading it would crash the app a moment later. |
 | Interface size | 10–20 pt; 13 pt by default | The text size of labels and controls. |
-| Diff | any installed font family; Hack (bundled) by default | The font of the diff. Measured when you pick it: a family that is not really monospaced is flagged, because delta lays its output out in columns, and so is one without double-width CJK, where lines containing CJK drift. |
+| Diff | any installed font family with letters, the fixed-width ones first; Hack (bundled) by default | The font of the panels and the diff. Measured when you pick it: a family that is not really monospaced is flagged, because delta lays its output out in columns. Chinese, Japanese, Korean and emoji line up in every monospaced one. |
 | Diff size | 9–24 pt; 12.5 pt by default | The text size of the diff, which also decides how many columns fit. |
 
 Theme sets delta's colours as well as the window's, so the diff cannot disagree with the window around it.

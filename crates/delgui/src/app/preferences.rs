@@ -244,6 +244,13 @@ impl Preferences {
         }
     }
 
+    /// How many columns delta gives a tab with these choices.
+    pub(super) fn tab_width(&self) -> usize {
+        let mut options = Options { features: self.features.clone(), ..preferred_options(&self.settings) };
+        self.inherit(&mut options);
+        options.tab_width()
+    }
+
     /// Whether a syntax theme suits the window. `None` while either is unknown.
     pub(super) fn theme_fit(&self, name: &str) -> Option<ThemeFit> {
         let dark = self.appearance?.is_dark();

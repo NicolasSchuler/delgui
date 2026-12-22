@@ -29,6 +29,7 @@ mod desktop;
 #[cfg(test)]
 mod docs;
 mod fonts;
+mod grid;
 mod hotkey;
 mod keys;
 #[cfg(target_os = "macos")]
@@ -43,7 +44,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use delgui_core::config::{self, DeltaConfig};
-use delgui_core::delta::{self, Delta, DeltaError};
+use delgui_core::delta::{self, DEFAULT_TAB_WIDTH, Delta, DeltaError};
 
 use app::Catalogs;
 use cli::{Command, Inputs};
@@ -211,11 +212,7 @@ fn run() -> End {
                 settings::Settings::load(settings_file.as_deref());
             // Fonts before the theme: the type scale names a font family that
             // only exists once the faces are registered.
-            cc.egui_ctx.set_fonts(fonts::definitions(
-                settings.ui_font.as_ref(),
-                settings.ui_font_strong.as_ref(),
-                settings.mono_font.as_ref(),
-            ));
+            cc.egui_ctx.set_fonts(settings.font_set(DEFAULT_TAB_WIDTH).definitions());
             theme::install(&cc.egui_ctx, settings.ui_pt, settings.mono_pt);
             cc.egui_ctx.set_theme(settings.theme.preference());
             let hotkey = want_hotkey.then(|| hotkey::Hotkey::register(cc).map_err(|reason| {

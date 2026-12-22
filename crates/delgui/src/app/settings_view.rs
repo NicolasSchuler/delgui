@@ -3,11 +3,12 @@
 //! Drawing only. `Preferences` owns the values and what is done with them.
 
 use delgui_core::delta::Whitespace;
-use egui::{Align, Frame, Layout, Margin, RichText, Stroke};
+use egui::{Align, FontFamily, Frame, Layout, Margin, RichText, Stroke};
 
 use super::App;
+use super::font_list::{FontList, Left};
 use super::preferences::ThemeFit;
-use crate::fonts::Face;
+use crate::fonts::Purpose;
 use crate::settings::{Context, MONO_PT, ThemeChoice, UI_PT};
 use crate::theme::radius;
 use crate::ui;
@@ -77,7 +78,7 @@ impl App {
 
                 let catalog_ready = self.catalog_started && self.catalog_rx.is_none();
                 ui::field(ui, &t, fields, "Interface", |ui| {
-                    self.font_combo(ui, false, catalog_ready);
+                    self.font_combo(ui, Purpose::Interface, catalog_ready);
                 });
                 ui::field(ui, &t, fields, "Interface size", |ui| {
                     ui.spacing_mut().slider_width = 112.0;
@@ -91,7 +92,7 @@ impl App {
                 });
                 ui.add_space(6.0);
                 ui::field(ui, &t, fields, "Diff", |ui| {
-                    self.font_combo(ui, true, catalog_ready);
+                    self.font_combo(ui, Purpose::Diff, catalog_ready);
                 });
                 ui::field(ui, &t, fields, "Diff size", |ui| {
                     ui.spacing_mut().slider_width = 112.0;
@@ -103,26 +104,15 @@ impl App {
                         node.set_label("Diff font size");
                     });
                 });
-                if let Some(p) = self.probe {
-                    if !p.fixed_pitch {
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(
-                                "That font is not monospaced. delta lays its output out in \
-                             columns, so the diff will not line up.",
-                            )
-                            .color(t.warning),
-                        );
-                    } else if !p.cjk_aligns() {
-                        ui.add_space(6.0);
-                        ui.label(
-                            ui::small(
-                                "No double-width CJK in this font, so lines containing CJK will \
-                             drift. delta pads them to two columns.",
-                            )
-                            .color(t.text_muted),
-                        );
-                    }
+                if self.probe.is_some_and(|probe| !probe.fixed_pitch) {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "That font is not monospaced. delta lays its output out in \
+                         columns, so the diff will not line up.",
+                        )
+                        .color(t.warning),
+                    );
                 }
 
                 ui.add_space(16.0);
@@ -444,7 +434,8 @@ impl App {
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
                         ui.add(
-                            egui::Label::new(ui::chord(argv.clone()).color(t.text_secondary))
+                            // Told from `l` and `1` only in a fixed-width face.
+                            egui::Label::new(ui::small(argv.clone()).family(FontFamily::Monospace).color(t.text_secondary))
                                 .selectable(true)
                                 .wrap(),
                         );
@@ -502,64 +493,45 @@ impl App {
         format!("git {git} | delta {delta}")
     }
 
-    fn font_combo(&mut self, ui: &mut egui::Ui, mono: bool, ready: bool) {
-        /// What `None` actually selects, said the same way in both pickers.
-        ///
-        /// It used to read "Default" in the interface picker, which was the one
-        /// label it could not be: `Settings::default` sets `ui_font` to
-        /// [`fonts::default_ui_face`] -- the system font -- while `None` means
-        /// egui's bundled families with `Hack` pushed to the *front* of the
-        /// proportional chain (`fonts::definitions`). Picking "Default" therefore
-        /// put every label, heading and button in the app into a monospace face,
-        /// which is the opposite of the default and reads as an unfinished app.
-        /// The real default is reachable by name: `fonts::scan` lists the same
-        /// face as "System Font", and it compares equal, so it shows as selected.
-        const BUNDLED: &str = "Hack (bundled)";
-
-        let current = if mono {
-            self.preferences.settings.mono_font.clone()
-        } else {
-            self.preferences.settings.ui_font.clone()
+    fn font_combo(&mut self, ui: &mut egui::Ui, purpose: Purpose, ready: bool) {
+        let settings = &self.preferences.settings;
+        let (salt, name, current) = match purpose {
+            Purpose::Interface => ("font-ui", "Interface font", settings.ui_font.clone()),
+            Purpose::Diff => ("font-mono", "Diff font", settings.mono_font.clone()),
         };
-        let label = current
-            .as_ref()
-            .map(|f| f.family.clone())
-            .unwrap_or_else(|| BUNDLED.into());
-        let salt = if mono { "font-mono" } else { "font-ui" };
         let combo = egui::ComboBox::from_id_salt(salt)
-            .selected_text(label)
+            .selected_text(purpose.name_of(current.as_ref()))
             .width(ui::control_width(ui))
+            .truncate()
+            // Only the fonts scroll. The search field above them stays.
+            .height(f32::INFINITY)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show_ui(ui, |ui| {
-                let mut pick: Option<Option<(Face, Option<Face>)>> = None;
-                if ui.selectable_label(current.is_none(), BUNDLED).clicked() {
-                    pick = Some(None);
-                }
-                if !ready {
-                    ui.label(ui::small("Looking for installed fonts…"));
-                }
-                for family in &self.catalog {
-                    let selected = current.as_ref() == Some(&family.regular);
-                    if ui.selectable_label(selected, family.name()).clicked() {
-                        pick = Some(Some((family.regular.clone(), family.strong.clone())));
-                    }
-                }
-                if let Some(choice) = pick {
-                    match (mono, choice) {
-                        (true, c) => self.preferences.settings.mono_font = c.map(|(r, _)| r),
-                        (false, Some((regular, strong))) => {
-                            self.preferences.settings.ui_font = Some(regular);
-                            self.preferences.settings.ui_font_strong = strong;
-                        }
-                        (false, None) => {
-                            self.preferences.settings.ui_font = None;
-                            self.preferences.settings.ui_font_strong = None;
-                        }
-                    }
-                }
+                let list = self.font_list.take().filter(|list| list.purpose() == purpose)
+                    .unwrap_or_else(|| FontList::new(purpose, current.clone()));
+                self.font_list.insert(list).show(ui, &self.catalog, ready, current.as_ref())
             });
         ui.ctx().accesskit_node_builder(combo.response.id, |node| {
-            node.set_label(if mono { "Diff font" } else { "Interface font" });
+            node.set_label(name);
+            node.set_value(purpose.name_of(current.as_ref()));
         });
+        let left = match combo.inner {
+            Some(None) => return, // still open
+            Some(Some(left)) => Some(left),
+            None => None,
+        };
+        if self.font_list.as_ref().is_some_and(|list| list.purpose() == purpose) {
+            self.font_list = None;
+        }
+        let Some(left) = left else { return };
+        combo.response.request_focus();
+        let Left::Chosen(family) = left else { return };
+        let (regular, strong) = family.map(|family| (family.regular, family.strong)).unzip();
+        let settings = &mut self.preferences.settings;
+        match purpose {
+            Purpose::Interface => (settings.ui_font, settings.ui_font_strong) = (regular, strong.flatten()),
+            Purpose::Diff => settings.mono_font = regular,
+        }
     }
 }
 

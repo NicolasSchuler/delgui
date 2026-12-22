@@ -10,11 +10,12 @@ use std::sync::{
 use delgui_core::ansi::{self, Color, Line, Style};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Color32, Context, Event, EventFilter, FontId, Galley, Id, Key, Modifiers,
+    epaint, Color32, Context, Event, EventFilter, FontId, Galley, Id, Key, Modifiers,
     Rect, Response, Sense, Stroke, Ui, UiBuilder, Vec2, WidgetInfo, WidgetType,
 };
 use unicode_width::UnicodeWidthStr;
 
+use crate::grid::{self, Cells, Edge, Mark, MarkKind};
 use crate::theme::Tokens;
 
 /// Resolve delta's colours against a palette.
@@ -66,18 +67,6 @@ fn xterm256(i: u8, ansi16: &[Color32; 16]) -> Color32 {
             Color32::from_rgb(v, v, v)
         }
     }
-}
-
-/// The visual tail requested by ANSI erase-to-end-of-line (`ESC[K`).
-///
-/// It is metadata rather than spaces in the laid-out text: terminal erase cells
-/// are paint, not file content, and must not turn into trailing whitespace when
-/// the user copies a selection.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct EraseFill {
-    pub row: usize,
-    pub from_column: usize,
-    pub background: Color32,
 }
 
 /// Large enough to keep widget overhead low, small enough that scrolling only
@@ -481,13 +470,6 @@ impl ChunkSlot {
     }
 }
 
-/// What a chunk is once shaped: built the first time it is drawn, and dropped
-/// again once it is far from view (see [`RETAIN_VIEWPORTS`]).
-struct ShapedChunk {
-    galley: Arc<Galley>,
-    erase_fills: Vec<EraseFill>,
-}
-
 /// A run of rows drawn together beneath a control row [`PreparedLayout::gap`]
 /// pixels tall. A plain diff is one section with no gap; merge mode makes one
 /// per hunk, so that its take control sits directly above the rows it acts on.
@@ -554,11 +536,12 @@ pub struct PreparedLayout {
     palette: Palette,
     line_height: f32,
     height: f32,
-    /// One slot per chunk, `Some` while that chunk is shaped. Behind a
-    /// `RefCell` because shaping happens while drawing, and the drawing is done
+    /// One slot per chunk, `Some` while that chunk is shaped: from the first
+    /// time it is drawn until it is far from view (see [`RETAIN_VIEWPORTS`]).
+    /// Behind a `RefCell` because shaping happens while drawing, and the drawing is done
     /// from a shared borrow: merge mode's control rows borrow the app the
     /// layout lives in.
-    shaped: RefCell<Vec<Option<Arc<ShapedChunk>>>>,
+    shaped: RefCell<Vec<Option<Arc<Galley>>>>,
     /// The widest chunk shaped so far. Rows can run past `columns` -- delta
     /// does not truncate a unified diff -- and how far is not known until the
     /// row is shaped, so the horizontal extent grows as wider rows come into
@@ -725,15 +708,14 @@ impl PreparedLayout {
                 // Anything painted needs its galley. In the app that is never
                 // more than `drawn`; a test that draws without a scroll area
                 // can put more of the layout inside the clip rect than that.
-                let shaped = needs_galley.then(|| self.shaped(ui.ctx(), index));
+                let galley = needs_galley.then(|| self.shaped(ui.ctx(), index));
                 let was_drawn = previous_accessibility.drawn.binary_search(&index).is_ok();
                 self.draw_chunk(
                     ui,
                     index,
                     response,
                     rect,
-                    shaped.as_deref(),
-                    column_width,
+                    galley,
                     ChunkFrame {
                         mount: plan.mount(index, id),
                         publish_accessibility: seed_accessibility || drawn || was_drawn,
@@ -888,13 +870,13 @@ impl PreparedLayout {
     }
 
     /// The chunk's galley, shaping it first if it is not resident.
-    fn shaped(&self, ctx: &Context, index: usize) -> Arc<ShapedChunk> {
+    fn shaped(&self, ctx: &Context, index: usize) -> Arc<Galley> {
         let resident = self.shaped.borrow()[index].clone();
-        if let Some(shaped) = resident {
-            return shaped;
+        if let Some(galley) = resident {
+            return galley;
         }
         let rows = &self.rows()[self.chunks[index].rows.clone()];
-        let shaped = Arc::new(shape_chunk(
+        let galley = Arc::new(shape_chunk(
             ctx,
             rows,
             self.columns,
@@ -903,18 +885,18 @@ impl PreparedLayout {
             self.line_height,
         ));
         debug_assert!(
-            (shaped.galley.size().y - self.chunks[index].height).abs() < 1.0,
+            (galley.size().y - self.chunks[index].height).abs() < 1.0,
             "a chunk of {} rows shaped to {} px, not {} px: the row height is not \
              snapped to the pixel grid, and every position below it is off",
             rows.len(),
-            shaped.galley.size().y,
+            galley.size().y,
             self.chunks[index].height,
         );
         self.widest
-            .set(self.widest.get().max(shaped.galley.size().x));
+            .set(self.widest.get().max(galley.size().x));
         self.shapes.set(self.shapes.get() + 1);
-        self.shaped.borrow_mut()[index] = Some(shaped.clone());
-        shaped
+        self.shaped.borrow_mut()[index] = Some(galley.clone());
+        galley
     }
 
     /// Drop every galley outside `keep` that was not drawn this frame.
@@ -1010,15 +992,13 @@ impl PreparedLayout {
 
     /// Everything a chunk does once it has a `Response`. The order of the
     /// steps below is load-bearing; each says why.
-    #[allow(clippy::too_many_arguments)]
     fn draw_chunk(
         &self,
         ui: &Ui,
         index: usize,
         response: Response,
         rect: Rect,
-        shaped: Option<&ShapedChunk>,
-        column_width: f32,
+        galley: Option<Arc<Galley>>,
         frame: ChunkFrame,
     ) {
         let galley_pos = rect.left_top();
@@ -1055,36 +1035,11 @@ impl PreparedLayout {
         }
 
         // Not shaped means not drawn: there is nothing to paint or hit-test.
-        let Some(shaped) = shaped else {
+        let Some(galley) = galley else {
             return;
         };
-        let galley = shaped.galley.clone();
 
-        if visible {
-            for fill in &shaped.erase_fills {
-                let Some(row) = galley.rows.get(fill.row) else {
-                    continue;
-                };
-                let row_rect = row.rect().translate(galley_pos.to_vec2());
-                let start =
-                    (galley_pos.x + fill.from_column as f32 * column_width).max(row_rect.right());
-                let end = galley_pos.x + self.columns as f32 * column_width;
-                if start < end {
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_max(
-                            egui::pos2(start, row_rect.top()),
-                            egui::pos2(end, row_rect.bottom()),
-                        ),
-                        0.0,
-                        fill.background,
-                    );
-                }
-            }
-        }
-
-        // This is what paints the galley (`label_text_selection.rs:187`), so it
-        // has to come after the erase fills or the background would be painted
-        // over the text.
+        // This is what paints the galley (`label_text_selection.rs:187`).
         if visible || frame.mount == Mount::Anchored {
             egui::text_selection::LabelSelectionState::label_text_selection(
                 ui,
@@ -1133,7 +1088,7 @@ impl PreparedLayout {
     }
 
     #[cfg(test)]
-    fn shaped_chunk(&self, ctx: &Context, index: usize) -> Arc<ShapedChunk> {
+    pub(crate) fn shaped_chunk(&self, ctx: &Context, index: usize) -> Arc<Galley> {
         self.shaped(ctx, index)
     }
 }
@@ -1291,8 +1246,12 @@ pub fn prepare_layout(
     }
 }
 
-/// Shape one chunk's rows. Has to run on the UI thread, because font shaping
-/// belongs to egui's [`Context`].
+/// Shape one chunk's rows and put them on the grid. Has to run on the UI thread,
+/// because font shaping belongs to egui's [`Context`].
+///
+/// The galley holds the rows' own characters and nothing else. The tail that
+/// `ESC[K` paints up to the right edge is not file content, and must not turn
+/// into trailing whitespace when the user copies a selection.
 fn shape_chunk(
     ctx: &Context,
     rows: &[Line],
@@ -1300,7 +1259,7 @@ fn shape_chunk(
     font: FontId,
     palette: &Palette,
     line_height: f32,
-) -> ShapedChunk {
+) -> Galley {
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
     job.keep_trailing_whitespace = true;
@@ -1310,38 +1269,63 @@ fn shape_chunk(
         line_height: Some(line_height),
         ..Default::default()
     };
-    let mut erase_fills = Vec::new();
+    let mut marks: Vec<Mark> = Vec::new();
 
     for (row, line) in rows.iter().enumerate() {
         if row > 0 {
             job.append("\n", 0.0, plain.clone());
         }
-        let mut used = 0usize;
+        let mut from = Edge::default();
+        let mut mark = |kind, from, to, color| {
+            let mark = Mark { row, kind, from, to, color };
+            match marks.last_mut() {
+                // One colour behind the many spans of a highlighted line.
+                Some(last) if *last == (Mark { from: last.from, to: Some(from), ..mark }) => last.to = to,
+                _ if color == Color32::TRANSPARENT => {}
+                _ => marks.push(mark),
+            }
+        };
         // Keep OSC 8 text selectable. This build has no URL opener, and even
         // a file link can name the /dev/fd pipe used to feed Git a snapshot.
         for span in &line.spans {
-            used += UnicodeWidthStr::width(span.text.as_str());
-            job.append(
-                &span.text,
-                0.0,
-                format_for(&span.style, font.clone(), palette, line_height),
-            );
+            let mut format = format_for(&span.style, font.clone(), palette, line_height);
+            let to = Edge {
+                chars: from.chars + span.text.chars().count(),
+                columns: from.columns + span.text.width(),
+            };
+            // epaint would start and end these at the characters' pictures.
+            mark(MarkKind::Background, from, Some(to), std::mem::take(&mut format.background));
+            mark(MarkKind::Underline, from, Some(to), std::mem::take(&mut format.underline).color);
+            mark(MarkKind::Strikethrough, from, Some(to), std::mem::take(&mut format.strikethrough).color);
+            grid::append(&mut job, &span.text, &format);
+            from = to;
         }
-        if let Some(bg) = line.fill_to_eol
-            && columns > used
-        {
-            erase_fills.push(EraseFill {
-                row,
-                from_column: used,
-                background: palette.resolve(bg),
-            });
+        if let Some(bg) = line.fill_to_eol {
+            mark(MarkKind::Background, from, None, palette.resolve(bg));
         }
     }
 
-    ShapedChunk {
-        galley: ctx.fonts_mut(|fonts| fonts.layout_job(job)),
-        erase_fills,
-    }
+    let pixels_per_point = ctx.pixels_per_point();
+    ctx.fonts_mut(|fonts| {
+        let cells = Cells::new(fonts, &font, columns, pixels_per_point);
+        // Around the galley cache: it would hand out rows that it keeps as well,
+        // so that every one of them had to be copied before it is changed.
+        let mut galley = epaint::text::layout(fonts.fonts, pixels_per_point, Arc::new(job));
+        let mut marks = marks.as_slice();
+        let mut scratch = String::new();
+        for (index, (placed, line)) in galley.rows.iter_mut().zip(rows).enumerate() {
+            let row = Arc::make_mut(&mut placed.row);
+            let text = row_text(line, &mut scratch);
+            if !grid::is_plain(text) {
+                cells.place(row, text);
+            }
+            let own = marks.iter().take_while(|mark| mark.row == index).count();
+            cells.paint(row, &marks[..own]);
+            marks = &marks[own..];
+        }
+        grid::remeasure(&mut galley);
+        galley
+    })
 }
 
 /// True when *any* label selection exists, in any viewport -- including the
@@ -1568,14 +1552,7 @@ mod tests {
             }];
             let prepared = layout_with(&rows, Sections::Whole, 8);
             assert_eq!(prepared.to_text(), "abc");
-            assert_eq!(
-                prepared.shaped_chunk(ui.ctx(), 0).erase_fills,
-                &[EraseFill {
-                    row: 0,
-                    from_column: 3,
-                    background: Color32::BLACK,
-                }]
-            );
+            assert_eq!(prepared.shaped_chunk(ui.ctx(), 0).text(), "abc");
             let before = ui.min_rect();
             show(&prepared, ui, ui.max_rect(), 7.0);
             assert!(ui.min_rect().union(before).width() >= 56.0);
@@ -1596,7 +1573,7 @@ mod tests {
             }];
             let prepared = layout_with(&rows, Sections::Whole, 8);
             assert_eq!(prepared.to_text(), "αβγ!");
-            assert_eq!(prepared.shaped_chunk(ui.ctx(), 0).galley.text(), "αβγ!");
+            assert_eq!(prepared.shaped_chunk(ui.ctx(), 0).text(), "αβγ!");
         });
     }
 
@@ -1754,11 +1731,11 @@ mod tests {
             for (index, chunk) in prepared.chunks.iter().enumerate() {
                 // What AccessKit is told and what is painted are one text.
                 let shaped = prepared.shaped_chunk(ui.ctx(), index);
-                assert_eq!(shaped.galley.text(), prepared.chunk_text(index));
-                let first = shaped.galley.text().lines().next().unwrap();
+                assert_eq!(shaped.text(), prepared.chunk_text(index));
+                let first = shaped.text().lines().next().unwrap();
                 assert_eq!(lines[chunk.rows.start], first);
-                counted += shaped.galley.text().lines().count();
-                assert_eq!(shaped.galley.size().y, chunk.height);
+                counted += shaped.text().lines().count();
+                assert_eq!(shaped.size().y, chunk.height);
             }
             assert_eq!(counted, rows.len());
         });
@@ -1787,7 +1764,7 @@ mod tests {
         );
         let mut output = ctx.run_ui(Default::default(), |ui| {
             assert_eq!(
-                prepared.shaped_chunk(ui.ctx(), 0).galley.size().y,
+                prepared.shaped_chunk(ui.ctx(), 0).size().y,
                 PREPARED_CHUNK_ROWS as f32 * height
             );
         });

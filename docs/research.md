@@ -139,10 +139,11 @@ nothing; `Delta::discover` enforces it and reports the version in the UI.
 
 ## 7. Assorted fidelity details
 
-- delta expands tabs itself, so the renderer needs no tab-stop logic.
-- CJK is padded by display width. A GUI font must therefore render CJK at exactly
-  two cells or side-by-side columns will drift. **egui's default font has no CJK
-  glyphs at all**, and §14 measures what the installed ones do instead.
+- delta expands tabs itself, so the renderer needs no tab-stop logic. It writes a fixed number
+  of spaces for each, wherever the tab begins: `tabs` from the gitconfig, or 8. The panels show
+  the tabs themselves, so they have to be given the same number.
+- CJK is padded by display width. The text after it is only in its column if the app puts it
+  there, because the font does not (§14, §23). **egui's default font has no CJK glyphs at all.**
 - `\ No newline at end of file` is emitted normally and needs no special casing.
 - Wrapping is on by default; `--wrap-max-lines=0` truncates instead. §22 has where delta cuts a
   line that is longer than its limits.
@@ -294,11 +295,13 @@ as a collection.
 - The bundled families are `Ubuntu-Light` (proportional) and `Hack-Regular` (monospace), plus two
   emoji fonts. Between them they have **no `⏎`, `⌫`, `✕`, and no `→` in the proportional chain** --
   all four were on screen as tofu boxes, including in the primary button. `Hack` is not in the
-  proportional fallback chain by default; adding it fixes the arrows and box-drawing.
+  proportional fallback chain by default; adding it fixes the arrows and box-drawing. It has to
+  come after `Ubuntu-Light`, or it draws the letters as well.
 - **There is no bold face in the binary**, and `RichText::strong()` resolves to a *colour*, not a
   weight. A weight hierarchy needs a font file. macOS's `/System/Library/Fonts/SFNS.ttf` is a
   variable font with `wght` 1-1000, so one file registered twice at different `FontTweak::coords`
-  gives real weights.
+  gives real weights. It also has `opsz` 17-96 and starts out at 28, which is drawn for headlines:
+  labels come out about 12 % narrower than at 17, the cut for text.
 - `Fonts::has_glyph` is unusable as a coverage check: it compares against the replacement face and
   so reports *every* glyph as missing whenever the chosen font also supplies `◻`. `glyph_width > 0`
   is the reliable signal.
@@ -306,7 +309,12 @@ as a collection.
   with the font size -- which is why a font-size slider has to go through the resize debounce.
 - CJK, measured as `width('中') / width(' ')` at 13pt: Maple Mono NF CN **2.000**, Hiragino Sans GB
   1.661, STHeiti Light 1.661, AppleSDGothicNeo 1.437, no fallback at all 0 (drawn as a one-column
-  box). delta pads CJK to two columns, so nothing but exactly 2.0 stays aligned.
+  box). delta pads CJK to two columns, so nothing but exactly 2.0 stays aligned by itself (§23).
+- Most installed fonts are not for a diff. Of 322 families on one Mac 158 have all of A-Z and a-z, and
+  19 of those are fixed width. The others are for symbols, Braille, emoji or a single script. Looking at
+  the character table and nine widths of every face takes about 0.1 s after fontdb's own 0.3 to 0.4 s
+  (test profile). To draw a name in its own font takes 2 ms, once only that face is read out of a
+  collection: `Iosevka.ttc` is 488 MB with 324 faces, and one of them is 11 to 14 MB.
 
 ## 15. Building a result: the structure has to come from the diff, not the render
 
@@ -745,6 +753,61 @@ tabs counted as the spaces they become, the size from which a pair is compared t
 The window adds about 0.13 µs and 200 bytes for each column it lays out, which is why many long
 lines share 500,000 columns.
 
+## 23. The app puts characters on delta's columns, not the font
+
+Measured on 2026-12-22 on an Apple M4 with **delta 0.25.0** and egui 0.36.2, in the bundled fonts at
+12.5 pt.
+
+delta fills the left half of a side-by-side diff with spaces up to a number of columns. What it counts
+for a character shows in where it puts the `│` after it:
+
+| characters | columns |
+| --- | --- |
+| Latin, Greek, Cyrillic, Hebrew and Thai letters, half-width `ｱ`, `→ ① ★ ± ❤` | 1 |
+| Chinese, Japanese and Korean characters, full-width signs, most emoji | 2 |
+| accents, vowel signs, joiners, U+200B, U+FEFF | 0 |
+| a sequence: `👍🏽`, `👨‍👩‍👧`, `🇩🇪`, `1️⃣`, `❤️` | 2 in all |
+
+These are the numbers of the `unicode-width` crate, which the app uses as well. The oldest delta that
+is supported was not tried: 0.18.2 is built with an older version of that crate, which should count
+the parts of a sequence one by one.
+
+**Hardly any font keeps to that.** The bundled `😀` is 2.11 columns wide, `★` is 1.66, and a character
+that no font has is a box of its own width. Of the CJK fonts in §14 only the one made for terminals is
+right. So every such character moved the rest of its row, the right half included.
+
+**Moving the characters after shaping is enough.** `grid::Cells` takes the row epaint has shaped, and
+moves each piece of it to its columns: the glyph, its picture and its box, which is what a click, a
+drag and *Copy* go by. The piece is one character with its accents, a whole emoji sequence, or a word
+of a script whose letters are joined or stacked. So ligatures, accents and Arabic stay as the shaper
+made them, which a layout with one piece of text per cell would lose. What is too wide for its
+columns is drawn smaller. A row of plain ASCII is on its columns already and is not looked at.
+
+Two habits of epaint matter for that. It finds a character by the number of its glyph, and keeps that
+true for a ligature by adding empty glyphs. But it makes *more* glyphs than characters for a
+right-to-left word, and for a letter that a font only has in parts (62 of them in Hack, `ạ` for one),
+so the surplus is taken out again. And it shapes a section of text in one direction, which turned a
+number next to a Hebrew word round with it. So each such word is a section of its own.
+
+**Lines and colours belong to the cell as well.** At 12.5 pt Hack draws `│` 14.6 pt tall in a row of
+17, so every rule had a gap in each row. The 80 box-drawing characters that consist of plain lines are
+drawn as rectangles on whole pixels, from edge to edge of their cells. The rest are the font's
+pictures, stretched to half a pixel beyond the cell, because their edges are soft. epaint draws the
+colour behind a text 1 pt larger than the text on all sides, which put it beside its column and 2 pt
+over the height of a row. The app draws it from column to column, the tail of `ESC[K` included.
+
+**It costs nothing.** `shaping_frame_cost`, a probe that was not kept, shaped 192 rows of an 80-column
+line that egui had not seen before. Release build, fastest of 60 passes, a load of 9 to 12 on 10 cores:
+
+| rows | as the font has them | on delta's columns |
+| --- | --- | --- |
+| ASCII, one panel | 2.3 ms | 1.8 ms |
+| ASCII, side by side | 2.6 ms | 2.2 ms |
+| Japanese and an emoji in one half | 2.7 ms | 2.5 ms |
+
+A chunk no longer goes through egui's galley cache, which would keep a second copy of rows that are
+changed after shaping. The chunk is its own cache (§21).
+
 ## Open items
 
 - **File reads run on the UI thread.** So do reloads and saves. Reloading a panel took 9 ms at 50 KB
@@ -760,9 +823,10 @@ lines share 500,000 columns.
   100 bytes. A [prototype that split the line](coverage-and-performance-plan.md#long-line-prototype)
   was fast but moved the cursor and the line breaks. Another attempt has to keep the positions of
   the whole paragraph.
-- **CJK/wide-glyph fidelity.** Measured in §14: no stock macOS CJK font is double-width, so no
-  automatic fallback fixes this. `fonts::probe` now reports the ratio and the settings panel warns;
-  the actual fix is a dual-width font such as Maple Mono NF CN or an Iosevka CJK build.
+- **CJK glyph coverage.** The default fonts have no Chinese, Japanese or Korean characters, so
+  these are boxes, on the right columns, until the user picks a font that has them. An installed
+  font behind the default ones would fix it. That means finding one for the reader's language, and
+  reading some 50 MB.
 - **Per-line takes.** A difference is git's unit, and at zero context that is one contiguous
   change — which is fine until two edits land on the same line. The result panel is a text field,
   so the answer for now is to take the difference and then type; a finer unit would mean deciding

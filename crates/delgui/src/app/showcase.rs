@@ -139,11 +139,7 @@ fn shoot(theme: ThemeChoice, scene: Scene) -> Harness<'static, App> {
             // As `main` does it, fonts first: the type scale names a family that
             // exists only once the faces are registered. Without the system UI
             // font in front of egui's bundled ones, ⏎ and ⌘ are tofu boxes.
-            cc.egui_ctx.set_fonts(fonts::definitions(
-                settings.ui_font.as_ref(),
-                settings.ui_font_strong.as_ref(),
-                settings.mono_font.as_ref(),
-            ));
+            cc.egui_ctx.set_fonts(settings.font_set(DEFAULT_TAB_WIDTH).definitions());
             crate::theme::install(&cc.egui_ctx, settings.ui_pt, settings.mono_pt);
             // A blinking caret is drawn or not by the clock, so a scene with a
             // focused text field -- the result, which Combine… focuses -- would

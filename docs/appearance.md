@@ -59,15 +59,22 @@ them. Use **Wrap**, **Theme** and **Highlight** here to change those choices. If
 choice conflicts with a setting delta cannot switch off, delgui disables inheritance and
 shows a notice. [Check which options apply](troubleshooting.md#my-delta-settings-do-not-apply).
 
+A tab is as wide in the panels as in the diff: 8 columns, or what `tabs` in your `[delta]`
+section says.
+
 **Settings → render pipeline** shows the Git and delta arguments for the current comparison.
 [The pipeline](reference.md#the-pipeline) explains how they fit together.
 
 ## Choose fonts
 
 **Settings → Appearance → Interface** changes labels and menus. **Diff** changes the
-panels and the diff. Pick a monospaced font so columns line up. For Chinese, Japanese
-or Korean, look for a font whose wide characters occupy exactly two columns. delgui
-warns you when it detects a mismatch.
+panels and the diff. Each name in the lists is drawn in its own font. Type to search the
+list, move through it with the arrow keys and choose with Enter. <kbd>Esc</kbd> closes it.
+
+The list for the diff begins with the fixed-width fonts, because the columns of a diff only
+line up in those. delgui warns you when you choose another. Chinese, Japanese, Korean and
+emoji line up in every fixed-width font. The default fonts do not have the characters of
+these languages, so pick one that does.
 
 ---
 

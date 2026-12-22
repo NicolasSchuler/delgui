@@ -1,10 +1,12 @@
 //! Shared fixtures for headless window, document and comparison tests.
 
 mod accessibility;
+mod columns;
 mod comparison;
 mod dialogs;
 mod editor;
 mod following;
+mod font_list;
 mod git;
 mod interaction;
 mod journeys;

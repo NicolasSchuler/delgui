@@ -136,10 +136,8 @@ Both come from the diff font, which the panels use too. Choose another in Settin
 - **Boxes** are characters the font lacks. The default fonts have no Chinese, Japanese or Korean
   characters, so pick an installed font that has them.
 - **Drifting columns**: delta lays its output out in columns, so the font must be monospaced.
-  delgui measures the font you pick and warns "That font is not monospaced."
-- **Drifting CJK lines**: delta counts each CJK character as two columns, and delgui notes "No
-  double-width CJK in this font" when the font draws them narrower. No font that ships with macOS
-  is double-width; fonts built for it, such as Maple Mono NF CN or an Iosevka CJK build, line up.
+  delgui measures the font you pick and warns "That font is not monospaced." The fonts that line up
+  are at the top of the list. Chinese, Japanese, Korean and emoji line up with any of them.
 
 ## My [delta] settings do not apply
 

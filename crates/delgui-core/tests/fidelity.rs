@@ -1221,6 +1221,69 @@ fn feature_environment_is_applied_once() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// An editor beside the diff has to give a tab the columns delta gives it. Which
+/// number that is depends on the user's own configuration, so the answer is
+/// compared with what delta writes for the same options.
+#[test]
+fn the_tab_width_is_the_one_delta_draws_with() {
+    const CHILD: &str = "DELGUI_TEST_TAB_WIDTH";
+    if let Ok(expected) = std::env::var(CHILD) {
+        let config = delgui_core::config::discover(None).unwrap();
+        let (features, expected) = expected.split_once(':').unwrap();
+        let expected = expected.parse::<usize>().unwrap();
+        let options = Options {
+            features: features.split_whitespace().map(str::to_owned).collect(),
+            line_numbers: false,
+            ..Options::default()
+        };
+        for (options, expected) in [
+            (options.clone(), expected),
+            (Options { inherit_gitconfig: false, ..options }, delgui_core::delta::DEFAULT_TAB_WIDTH),
+        ] {
+            let options = Options { inherited: config.inherited_by(&options), ..options };
+            assert_eq!(options.tab_width(), expected, "{:?}", config.settings);
+            // One tab at the start of a line and one after a letter: delta gives
+            // both the same width, wherever they stand.
+            let (left, right) = (Input::new("old\n"), Input::new("\ta\tb\n"));
+            let out = delta().render(&left, &right, &options).unwrap();
+            let lines = ansi::parse(&out);
+            let text = lines.iter().map(ansi::Line::plain_text).find(|line| line.contains('b')).unwrap();
+            // A tab that delta leaves in the text counts as one column.
+            let text = text.replace('\t', " ");
+            let (a, b) = (text.find('a').unwrap(), text.find('b').unwrap());
+            assert_eq!(b - a - 1, expected, "{text:?}");
+        }
+        return;
+    }
+
+    let dir = unique_test_dir("tab-width");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (text, features, expected) in [
+        ("", "", 8),
+        ("[delta]\ntabs = 4\n", "", 4),
+        ("[delta]\ntabs = 0\n", "", 1),
+        ("[delta \"narrow\"]\ntabs = 2\n", "", 8),
+        ("[delta \"narrow\"]\ntabs = 2\n", "narrow", 2),
+        ("[delta]\ntabs = 4\n[delta \"narrow\"]\ntabs = 2\n", "narrow", 4),
+        ("[delta \"narrow\"]\ntabs = 2\n[delta \"wide\"]\ntabs = 6\n", "narrow wide", 6),
+    ] {
+        std::fs::write(dir.join(".gitconfig"), text).unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "the_tab_width_is_the_one_delta_draws_with"])
+            .current_dir(&dir)
+            .env(CHILD, format!("{features}:{expected}"))
+            .env("HOME", &dir)
+            .env("XDG_CONFIG_HOME", &dir)
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("DELTA_FEATURES")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{text:?} with {features:?}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A removed, an added and an unchanged line, as a frontend that inherits this
 /// process's gitconfig gets them.
 fn three_rows(opts: Options) -> Vec<Line> {

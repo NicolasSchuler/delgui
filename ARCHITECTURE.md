@@ -51,15 +51,19 @@ crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
     app/result_view      the band the result is edited in [-> keys, merge_session, settings, theme, ui]
     app/editor           the text editor of the input panels and of the result, its line width, focus
                          ring and undo history [-> document, theme, ui]
-    app/settings_view    settings drawer [-> fonts, preferences, settings, theme, ui, delgui-core::delta]
+    app/settings_view    settings drawer [-> font_list, fonts, preferences, settings, theme, ui,
+                         delgui-core::delta]
+    app/font_list        the open list a font is chosen from, and the thread that draws its names
+                         [-> fonts, theme, ui]
     app/dialogs          help and the questions before discarding, quitting or saving [-> desktop,
                          document, files, hotkey, keys, merge_session, messages, theme, ui]
   Presentation & platform leaves:
     theme        colour/spacing/type Tokens -> egui Visuals [-> fonts]
     ui           reusable styled controls [-> theme]
-    render       arithmetic row layout, viewport-only shaping, AccessKit [-> theme, ui, delgui-core::ansi]
-    keys         single keymap table and platform chord formatting
-    fonts        system font discovery, read-fonts validation, monospace probing
+    render       arithmetic row layout, viewport-only shaping, AccessKit [-> grid, theme, ui, delgui-core::ansi]
+    grid         delta's columns: where characters, colours and box-drawing lines go in a row [-> fonts]
+    keys         single keymap table; chord labels are made from the keys
+    fonts        system font discovery, read-fonts validation, the installed set, monospace probing
     settings     RON persistence + #[serde(remote)] mirrors [-> app constants, fonts, delgui-core::delta]
     hotkey       global capture shortcut + hotkey/linux.rs X11 adapter [-> app constants, desktop, keys]
     menu         (macOS) NSApplication subclass routing Quit to window close guard
@@ -77,9 +81,9 @@ crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
 - `delgui` depends on `delgui-core`, never the other way round. The only crates that `delgui-core` depends on are `anstyle-parse`, `libc`, `memchr` and `notify`.
 - An arrow in the map names every other module that a module uses. `main` and `app` have none: they put the rest together. What `app` itself declares is there for every `app/*` module, and other modules take only constants from it.
 - Pure modules in `delgui-core` (`ansi`, `merge`, `markers`, `language`, `fit`) never use `process`, `programs`, `delta`, `config`, `watch`, `libc`, `notify`, `std::env`, `std::fs`, `std::io`, `std::net`, `std::os`, `std::process` or `std::thread`.
-- Leaf UI modules (`theme`, `ui`, `render`, `keys`, `fonts`, `cli`) never use `app`.
+- Leaf UI modules (`theme`, `ui`, `render`, `grid`, `keys`, `fonts`, `cli`) never use `app`.
 - Application state other than `app` itself draws nothing. It never uses `theme`, `render` or `ui`, except for `ui::Tone`, which says how much a message matters.
-- Widgets and painting are for `app`, the application views, `theme`, `ui`, `render` and `fonts`. All that other modules use of `egui` is `Context`, `Event`, `Id`, `InputState`, `Key`, `Modifiers`, `RawInput`, `ThemePreference`, `ViewportBuilder`, `ViewportCommand`, `ViewportEvent` and `ViewportId`.
+- Widgets and painting are for `app`, the application views, `theme`, `ui`, `render`, `grid` and `fonts`. All that other modules use of `egui` is `Context`, `Event`, `Id`, `InputState`, `Key`, `Modifiers`, `RawInput`, `ThemePreference`, `ViewportBuilder`, `ViewportCommand`, `ViewportEvent` and `ViewportId`.
 
 ## Declared Axes of Change
 
@@ -102,7 +106,7 @@ Extend along these seams without modifying unrelated core logic:
 
 - **Single patch truth:** Core runs `git diff --no-index` once and outside every repository, pipes that exact patch to `delta`, and derives equality, Copy diff, and verified merge hunks from it. Merge mode pins zero context, exact matching, and Myers without indent heuristic on a copy of preferences.
 - **Immutable snapshots & cheap keys:** GUI sends `Panel::snapshot()` via `/dev/fd/N` pipes; `RenderKey` tracks `(DocumentId, revision)` + `Options::fingerprint()`. Only an exact fresh match authorizes Take or Copy; cancelled/late worker results never overwrite newer state.
-- **Sync UI vs. background workers:** Each comparison runs Git and delta on a worker with `Cancel` and bounded limits. The language list, a retry of the theme and gitconfig lists, and the font scan have workers without `Cancel`, and file events arrive on the watcher's thread. The rest runs on the UI thread and can hold it up: every file read, reload and save. Before the window opens, `main` checks delta and Git and reads the theme and gitconfig lists, all four at the same time, and waits for them. `render` keeps drawing cheap by shaping only the 192-row chunks near the viewport.
+- **Sync UI vs. background workers:** Each comparison runs Git and delta on a worker with `Cancel` and bounded limits. The language list, a retry of the theme and gitconfig lists, the font scan and the names in an open font list have workers without `Cancel`, and file events arrive on the watcher's thread. The rest runs on the UI thread and can hold it up: every file read, reload and save. Before the window opens, `main` checks delta and Git and reads the theme and gitconfig lists, all four at the same time, and waits for them. `render` keeps drawing cheap by shaping only the 192-row chunks near the viewport.
 - **Validation & safety boundaries:** Enforce `MAX_PANEL_BYTES` / `MAX_TARGET_BYTES` at ingress, validate user fonts with `read-fonts` before `epaint`, write files atomically, protect Git `MERGED` targets in `MergeSession`, and run close/Quit guards in `App::logic` (handling hidden windows and macOS `terminate:`).
 
 Measured justifications and test-pinned edge cases live in [docs/design-constraints.md](docs/design-constraints.md) and [docs/research.md](docs/research.md).

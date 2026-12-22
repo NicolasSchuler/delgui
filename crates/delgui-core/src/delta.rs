@@ -39,6 +39,9 @@ pub const LINE_NUMBER_STYLES: [(&str, &str); 3] = [
 /// those dots and would show an empty box in every row.
 pub const UNIFIED_LEFT_FORMAT: &str = "{nm:^4}┊";
 
+/// How many columns delta gives a tab unless its `tabs` option says otherwise.
+pub const DEFAULT_TAB_WIDTH: usize = 8;
+
 /// Every way a comparison or discovery command can fail.
 ///
 /// `Display` is written for a person: it names the program, quotes the first
@@ -1146,6 +1149,15 @@ impl Options {
         }
         a.push("--".into());
         a
+    }
+
+    /// How many columns each tab takes in what delta draws with these options.
+    ///
+    /// delta writes that many spaces for a tab wherever on the line it stands,
+    /// so this is a width and not the distance between tab stops. With
+    /// `tabs = 0` it leaves the tabs in and counts one column for each.
+    pub fn tab_width(&self) -> usize {
+        self.configured("tabs").and_then(|tabs| tabs.parse().ok()).map_or(DEFAULT_TAB_WIDTH, |columns: usize| columns.max(1))
     }
 
     /// What the user's configuration sets for `key`, one of delta's options.

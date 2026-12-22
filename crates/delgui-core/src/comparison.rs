@@ -229,7 +229,7 @@ fn room(opts: &Options) -> Room<'_> {
         halves: opts.side_by_side.then_some([left, width - left]),
         wrap: opts.wrap,
         numbers: numbers.map(|(key, own)| if opts.line_numbers { opts.configured(key).unwrap_or(own) } else { "" }),
-        tab: number("tabs").unwrap_or(8).max(1),
+        tab: opts.tab_width(),
         signs: opts.configured("keep-plus-minus-markers").and_then(parse_bool) == Some(true),
         own_length: number("max-line-length"),
     }

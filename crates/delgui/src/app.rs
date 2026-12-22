@@ -6,6 +6,7 @@ mod document;
 mod editor;
 mod files;
 mod follow;
+mod font_list;
 mod merge_session;
 mod messages;
 mod navigation;
@@ -28,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use delgui_core::ansi;
 use delgui_core::config::DeltaConfig;
-use delgui_core::delta::{Appearance, Delta, DeltaError, Options};
+use delgui_core::delta::{Appearance, DEFAULT_TAB_WIDTH, Delta, DeltaError, Options};
 use delgui_core::merge::Hunk;
 #[cfg(test)]
 use delgui_core::{Input, Line, delta::Cancel, merge};
@@ -41,6 +42,7 @@ use files::{
     read_panel_text, same_entry, saved_file_stamp,
 };
 use follow::Following;
+use font_list::FontList;
 use merge_session::{MergeSession, SaveAction, SaveOutcome};
 use messages::{About, Message, Messages, Remedy};
 use navigation::Navigation;
@@ -52,7 +54,7 @@ use render_controller::{describe_render_failure, render_job};
 use result::{NotTaken, ResultState};
 
 use crate::desktop;
-use crate::fonts::{self, Face, Family, Probe};
+use crate::fonts::{self, Family, FontSet, Probe};
 use crate::hotkey::Hotkey;
 use crate::keys::{self, Action};
 use crate::render::{self, Palette};
@@ -423,10 +425,12 @@ pub struct App {
     /// What is currently installed in egui, so fonts are rebuilt on a change and
     /// not on every frame -- `set_fonts` compares the whole file byte by byte
     /// and then throws away the glyph atlas.
-    installed: (Option<Face>, Option<Face>, Option<Face>, f32, f32),
+    installed: (FontSet, f32, f32),
     catalog: Vec<Family>,
     catalog_rx: Option<Receiver<Vec<Family>>>,
     catalog_started: bool,
+    /// The list a font is being chosen from, while one is open.
+    font_list: Option<FontList>,
     probe: Option<Probe>,
     /// The pass in which the font definitions were last replaced, until the
     /// pass after it has dropped what the old faces shaped and measured.
@@ -652,13 +656,7 @@ impl App {
         // is not text has nothing to compare at all.
         let compared = !mergetool_load_failed
             && panels.iter().take(2).all(|p| !p.is_empty() && p.not_text.is_none());
-        let installed = (
-            settings.ui_font.clone(),
-            settings.ui_font_strong.clone(),
-            settings.mono_font.clone(),
-            settings.ui_pt,
-            settings.mono_pt,
-        );
+        let installed = (settings.font_set(DEFAULT_TAB_WIDTH), settings.ui_pt, settings.mono_pt);
         if paste_skipped {
             let text = "The clipboard held no text, so --paste was skipped.";
             messages.report(About::Paste, Tone::Warning, text, None);
@@ -696,6 +694,7 @@ impl App {
             catalog: Vec::new(),
             catalog_rx: None,
             catalog_started: false,
+            font_list: None,
             probe: None,
             fonts_replaced: None,
             known_languages: Languages::Idle,
@@ -2158,27 +2157,16 @@ impl App {
             self.prepared = None;
             self.probe = None;
         }
-        let want = (
-            self.preferences.settings.ui_font.clone(),
-            self.preferences.settings.ui_font_strong.clone(),
-            self.preferences.settings.mono_font.clone(),
-            self.preferences.settings.ui_pt,
-            self.preferences.settings.mono_pt,
-        );
+        let settings = &self.preferences.settings;
+        let want = (settings.font_set(self.preferences.tab_width()), settings.ui_pt, settings.mono_pt);
         if self.installed != want {
-            let faces_changed = (&self.installed.0, &self.installed.1, &self.installed.2)
-                != (&want.0, &want.1, &want.2);
-            if faces_changed {
-                ctx.set_fonts(fonts::definitions(
-                    want.0.as_ref(),
-                    want.1.as_ref(),
-                    want.2.as_ref(),
-                ));
+            if self.installed.0 != want.0 {
+                ctx.set_fonts(want.0.definitions());
                 self.fonts_replaced = Some(ctx.cumulative_pass_nr());
                 // Nothing else guarantees the pass that puts them to use.
                 ctx.request_repaint();
             }
-            ctx.all_styles_mut(|s| crate::theme::type_scale(s, want.3, want.4));
+            ctx.all_styles_mut(|s| crate::theme::type_scale(s, want.1, want.2));
             self.installed = want;
         }
         crate::theme::fit_rows(ctx);
@@ -2199,6 +2187,7 @@ impl App {
             return;
         }
         self.show_settings = open;
+        self.font_list = None;
         if open {
             self.ensure_catalog(ctx);
         } else if self.preferences.commit_ignore() {

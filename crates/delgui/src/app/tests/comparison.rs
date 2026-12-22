@@ -777,11 +777,11 @@ fn replaced_fonts_drop_shaped_rows_and_measurements_once_they_are_live() {
     }
     assert!(!shaped_chunks(&app).is_empty());
     // Two things only a rebuilt layout and a fresh measurement replace.
-    let stale = Probe { space: -1.0, fixed_pitch: false, cjk_ratio: None };
+    let stale = Probe { space: -1.0, fixed_pitch: false };
     app.probe = Some(stale);
     app.find_matches = Some(("marks the layout".into(), Vec::new()));
 
-    app.installed.0 = Some(Face {
+    app.installed.0.ui = Some(fonts::Face {
         family: "the face before".into(), path: "/nonexistent/before.ttf".into(), index: 0,
     });
     app_ui_test_pass(&mut app, &ctx, Vec::new());

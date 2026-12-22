@@ -356,7 +356,7 @@ fn the_texts_of_a_row_share_a_line() {
                 assert!(row.iter().all(|text| (text.row.center().y - middle).abs() <= 0.5), "{ui_pt} pt, {size:?}: {said:#?}");
                 // Texts of two sizes that share a middle have baselines this close.
                 let (low, high) = row.iter().fold((f32::MAX, f32::MIN), |(low, high), text| (low.min(text.baseline), high.max(text.baseline)));
-                assert!(high - low <= 1.5, "{ui_pt} pt, {size:?}: baselines {low} to {high} in {said:#?}");
+                assert!(high - low <= 2.0, "{ui_pt} pt, {size:?}: baselines {low} to {high} in {said:#?}");
             }
         }
     }

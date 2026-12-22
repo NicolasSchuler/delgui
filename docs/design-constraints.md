@@ -139,10 +139,21 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   Copy. A large manual comparison can retain an older preview of the same documents.
 - **Fonts are checked, not trusted.** egui's bundled families have no `⏎`, `⌫`, `✕` or `→` and no
   bold face at all (`RichText::strong()` is a colour, not a weight), so `fonts.rs` puts the system
-  UI font in front of them and registers a second instance at `wght` 560 for emphasis. Anything the
-  user picks goes through `read_fonts` first — epaint *panics* on unparseable data, one pass later,
-  from inside eframe's event loop — and then through `fonts::probe`, which measures glyph widths
-  because `Fonts::has_glyph` false-negatives on any font that also supplies `◻`.
+  UI font in front of them and registers a second instance at `wght` 560 for emphasis. Both ask for
+  `opsz` 13, because San Francisco starts out as its cut for headlines. Shortcuts have a family of
+  their own that begins with the system UI font: a chosen font may have only some of `⌘⌥⇧⌫`, and a
+  shortcut set in two fonts looks broken. Anything the user picks goes through `read_fonts` first —
+  epaint *panics* on unparseable data, one pass later, from inside eframe's event loop — and then
+  through `fonts::probe`, which measures glyph widths because `Fonts::has_glyph` false-negatives on
+  any font that also supplies `◻`.
+- **The app keeps delta's columns, not the font.** delta pads the left half of a side-by-side diff
+  by the columns it counts, two for `中` and none for an accent, and hardly any font draws them that
+  wide. So `grid::Cells` moves the characters of a shaped row to their columns, and draws colours,
+  underlines and box-drawing lines from column to column. Selecting, copying and pointing go by the
+  boxes of the glyphs, and epaint finds a character by the number of its glyph, so whatever moves a
+  character has to keep both right. A row of plain ASCII is on its columns already and is left
+  alone, which is what keeps shaping cheap. The panels are drawn by egui, with one thing in common:
+  a tab is as wide as `Options::tab_width` says. `research.md` §23 has the measurements.
 - **The core owns the diff step for every render.** delta's two-file mode shells out to
   `git diff --no-index` itself, so `Delta::diff` runs that step and `Delta::render_patch` pipes the
   same bytes back in to be drawn. The two are byte-identical — `research.md` §7 and §15 measured
@@ -309,12 +320,12 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
 ## Adding a keybinding
 
 Add one `Binding` to `keys::bindings()` — with a `group`, which is how the help overlay sections
-itself — and handle its `Action` in `App::handle_keys`. Write the label through `keys::chord()`:
-`⏎` exists in macOS's system font and in none of the fonts egui bundles, so a hardcoded one is a
-tofu box on Linux. Tests enforce no duplicate chords, no bare keypresses (they would fire while
-typing into a panel), that `ShowDiff` covers `MAX_PANELS`, and that nothing steals a standard
-text-editing chord — ⌘⌫ used to clear a panel outright, which is "delete to start of line" in every
-macOS text field, and the panels *are* text fields.
+itself — and handle its `Action` in `App::handle_keys`. Its label is made from the key and the
+modifiers by `keys::chord()`, so it cannot name other keys than the ones that work. Enter is a word
+in it, because `⏎` is in none of the fonts egui bundles. Tests enforce no duplicate chords, no bare
+keypresses (they would fire while typing into a panel), that `ShowDiff` covers `MAX_PANELS`, and
+that nothing steals a standard text-editing chord — ⌘⌫ used to clear a panel outright, which is
+"delete to start of line" in every macOS text field, and the panels *are* text fields.
 
 ## Building a result
 
@@ -354,8 +365,8 @@ typing, and only file-backed panels offer it — there is nothing for a paste to
 
 ## Open items
 
-Listed at the bottom of [docs/research.md](research.md): CJK glyph coverage (measured — no stock macOS CJK font
-is double-width, so `fonts::probe` warns rather than fixes), whether delta should run in a file
+Listed at the bottom of [docs/research.md](research.md): CJK glyph coverage (the default fonts have
+no such glyphs, so these characters are boxes until a font is chosen), whether delta should run in a file
 panel's repo directory, and per-line takes (a difference is git's unit, which at zero context is
 one contiguous change).
 

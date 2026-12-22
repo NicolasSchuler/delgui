@@ -923,7 +923,7 @@ pub fn field_column(ui: &Ui, labels: &'static [&'static str]) -> FieldColumn {
 
 /// What a measured column was measured against.
 ///
-/// The `FontId` alone is not enough: `fonts::definitions` rebinds the same
+/// The `FontId` alone is not enough: `fonts::FontSet` binds the same
 /// `Proportional` family name to whichever face the user picked. Distinct faces
 /// can also share the row height and `M` advance below while differing on the
 /// actual settings labels, so `font_revision` is bumped whenever definitions
@@ -1117,7 +1117,7 @@ mod tests {
     /// what the app measures rather than egui's defaults.
     fn test_ctx(ui_pt: f32) -> egui::Context {
         let ctx = egui::Context::default();
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, ui_pt, 12.5);
         ctx
     }
@@ -1580,7 +1580,7 @@ mod tests {
         // metrics equal. The explicit revision is therefore the only reason
         // the real labels are measured again, just as required for two
         // different faces that happen to share those probe metrics.
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         font_definitions_replaced(&ctx);
         ctx.run_ui(Default::default(), |ui| {
             field_column(ui, LABELS);

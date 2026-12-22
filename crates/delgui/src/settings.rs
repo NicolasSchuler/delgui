@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use delgui_core::delta::{Granularity, Whitespace};
 use serde::{Deserialize, Serialize};
 
-use crate::fonts::Face;
+use crate::fonts::{Face, FontSet};
 
 /// serde cannot derive impls for a type from another crate, and `delgui-core`
 /// has no business depending on serde: how the GUI persists a preference is not
@@ -227,6 +227,16 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// The fonts these choices ask for, with a tab as wide as `tab_width` columns.
+    pub fn font_set(&self, tab_width: usize) -> FontSet {
+        FontSet {
+            ui: self.ui_font.clone(),
+            ui_strong: self.ui_font_strong.clone(),
+            mono: self.mono_font.clone(),
+            tab_width,
+        }
+    }
+
     /// Text sizes inside the range the sliders offer.
     fn with_usable_sizes(mut self) -> Self {
         // `f32::clamp` leaves NaN as NaN. Egui then receives a non-finite font

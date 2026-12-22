@@ -329,13 +329,7 @@ fn app_starts_with_the_fonts_main_already_installed() {
         mono_pt: 14.0,
         ..Settings::default()
     };
-    let expected = (
-        settings.ui_font.clone(),
-        settings.ui_font_strong.clone(),
-        settings.mono_font.clone(),
-        15.0,
-        14.0,
-    );
+    let expected = (settings.font_set(DEFAULT_TAB_WIDTH), 15.0, 14.0);
     let app = test_app_with_settings(settings);
     assert_eq!(app.installed, expected);
 }
