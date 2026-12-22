@@ -37,9 +37,18 @@ impl Random {
     }
 }
 
-const TEXTS: [&str; 7] = [
+const TEXTS: [&str; 9] = [
     "one\ntwo\nthree\nfour\nfive\nsix\n", "one\ntwo, theirs\nthree\nfour\nfive\nsix, theirs\n",
     "", "\n", "no newline at the end", "one\r\ntwo\r\n", "ä€😀 wide\n\ttab\n\u{202e}bidi\n",
+    // What makes a line hard to draw, in two versions and too long for one half of a diff.
+    concat!(
+        "\u{5E9}\u{5B8}\u{5DC}\u{5D5}\u{5DD} (\u{5B8}) 1\u{fe0f}\u{20e3} 👩\u{200d}💻 \u{e17}\u{e33} \u{631}\u{64e}\u{628} \u{662}\u{660}, ",
+        "all of it in a single line that has to be broken somewhere, 中文 included\n",
+    ),
+    concat!(
+        "\u{5E9}\u{5B7}\u{5DC}\u{5D5}\u{5DD} (\u{5B7}) 2\u{fe0f}\u{20e3} 👨\u{200d}💻 \u{e17}\u{e32} \u{631}\u{628} \u{662}\u{661}, ",
+        "all of it in a single line that has to be broken somewhere, 日本 included\n",
+    ),
 ];
 
 /// The seeds and the number of steps to run with.
@@ -72,7 +81,7 @@ fn use_at_random(seed: u64, steps: usize) {
     let pick = |random: &mut Random| texts[random.below(texts.len())].clone();
     let launch = match random.below(5) {
         0 => Launch::default(),
-        1 => Launch { files: vec![texts[0].clone(), texts[1].clone()], ..Launch::default() },
+        1 => Launch { files: random.one_of(&[&texts[..2], &texts[7..]]).to_vec(), ..Launch::default() },
         2 => Launch { files: vec![texts[0].clone(), texts[1].clone()], combine: true, ..Launch::default() },
         3 => Launch { files: (0..3).map(|_| pick(&mut random)).collect(), ..Launch::default() },
         _ => Launch {
@@ -93,7 +102,7 @@ fn use_at_random(seed: u64, steps: usize) {
         log.push(match random.below(20) {
             0..=10 => press_any_control(&mut window, &mut random),
             11 | 12 => {
-                let typed = random.one_of(&["x", "\n", "two", "-- ", "😀"]);
+                let typed = random.one_of(&["x", "\n", "two", "-- ", "😀", "\u{5B8}", "❤\u{fe0f}"]);
                 window.event(egui::Event::Text(typed.into()));
                 format!("type {typed:?}")
             }

@@ -64,7 +64,7 @@ use crate::fonts::{self, Family, FontSet, Probe};
 use crate::hotkey::Hotkey;
 use crate::keys::{self, Action};
 use crate::render::{self, Palette};
-use crate::settings::{Context, ResultPlacement, Settings};
+use crate::settings::{Context, Loaded, ResultPlacement, Settings};
 use crate::theme::{Tokens, radius};
 use crate::ui::{self, Tone};
 
@@ -254,6 +254,17 @@ pub struct Launch {
     pub combine: bool,
     pub mergetool: Option<MergeTool>,
     pub hotkey: Option<Result<Hotkey, String>>,
+}
+
+impl Launch {
+    /// Read the preferences from `file`, which is also where the window will save them.
+    pub fn load_settings(&mut self, file: Option<PathBuf>) -> Settings {
+        let Loaded { settings, original, notices } = Settings::load(file.as_deref());
+        self.notices = notices;
+        self.settings_before_repairs = Some(original);
+        self.settings_file = file;
+        settings
+    }
 }
 
 /// `path`'s file name with `tag` in front of its extension: `notes.txt` and

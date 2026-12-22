@@ -98,6 +98,41 @@ fn view_toggles_preserve_unrelated_gitconfig_settings() {
     }
 }
 
+/// A restart has nothing but the saved preferences. One that is not handed on
+/// keeps its tick and changes nothing.
+#[test]
+fn every_saved_choice_about_the_diff_reaches_git_or_delta() {
+    type Choose = fn(&mut Settings);
+    let asked = |settings: Settings| {
+        let themes = vec![("Nord".into(), true)];
+        App::new_with_environment(test_delta(), settings, Launch::default(), themes, DeltaConfig::default())
+            .effective_options().fingerprint()
+    };
+    let default = asked(Settings::default());
+    let choices: [(&str, Choose); 12] = [
+        ("side_by_side", |saved| saved.side_by_side ^= true),
+        ("line_numbers", |saved| saved.line_numbers ^= true),
+        ("wrap", |saved| saved.wrap ^= true),
+        ("hunk_headers", |saved| saved.hunk_headers ^= true),
+        ("context", |saved| saved.context = Context::Whole),
+        ("whitespace", |saved| saved.whitespace = Whitespace::All),
+        ("granularity", |saved| saved.granularity = Granularity::Word),
+        ("ignore_blank_lines", |saved| saved.ignore_blank_lines ^= true),
+        ("ignore_cr_at_eol", |saved| saved.ignore_cr_at_eol ^= true),
+        ("ignore_matching", |saved| saved.ignore_matching = "^//".into()),
+        ("syntax_theme", |saved| saved.syntax_theme = Some("Nord".into())),
+        ("inherit_gitconfig", |saved| saved.inherit_gitconfig ^= true),
+    ];
+    let mut seen = vec![default];
+    for (name, choose) in choices {
+        let mut saved = Settings::default();
+        choose(&mut saved);
+        let asked = asked(saved);
+        assert!(!seen.contains(&asked), "{name} changes nothing: {asked:?}");
+        seen.push(asked);
+    }
+}
+
 /// delta wraps side by side only. In one column the toggle would change nothing
 /// that anyone can see.
 #[test]
@@ -507,17 +542,14 @@ fn opening_and_saving_a_profile_persists_missing_font_repairs() {
         ..Settings::default()
     };
     original.save_to(&file, &original).unwrap();
-    let loaded = Settings::load(Some(&file));
-    let fallback = loaded.settings.ui_font.clone();
+    let mut launch = Launch::default();
+    let settings = launch.load_settings(Some(file.clone()));
+    let fallback = settings.ui_font.clone();
     assert_ne!(fallback, original.ui_font);
-    assert_eq!(loaded.notices, ["interface", "diff"].map(|part| format!(
+    assert_eq!(launch.notices, ["interface", "diff"].map(|part| format!(
         "The {part} font Delgui Test Missing Font can no longer be read, so delgui went back to its default font."
     )));
-    let mut app = test_app_with_launch(test_delta(), loaded.settings, Launch {
-        settings_file: Some(file.clone()),
-        settings_before_repairs: Some(loaded.original),
-        ..Launch::default()
-    });
+    let mut app = test_app_with_launch(test_delta(), settings, launch);
     eframe::App::save(&mut app, &mut TestStorage::default());
 
     let again = Settings::load(Some(&file));

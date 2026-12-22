@@ -113,7 +113,7 @@ impl MergeSession {
     }
 
     pub(super) fn is_saved(&self, result: Option<&Panel>) -> bool {
-        self.has_written() && result.is_some_and(|panel| panel.saved_at(&self.merged))
+        result.is_some_and(|panel| panel.saved_at(&self.merged))
     }
 
     pub(super) fn publish(&self, result: Option<&Panel>) -> bool {

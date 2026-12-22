@@ -278,6 +278,22 @@ mod tests {
     use super::*;
     use std::fs;
 
+    /// Whoever reads from the pipe would wait for ever, and find a file there.
+    #[test]
+    fn a_save_replaces_neither_a_folder_nor_a_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let (folder, pipe) = (dir.path().join("folder"), dir.path().join("pipe"));
+        fs::create_dir(&folder).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        for path in [folder, pipe] {
+            let kind = path.metadata().unwrap().file_type();
+            let refusal = atomic_write(&path, b"text").unwrap_err().to_string();
+            assert_eq!(refusal, "choose a regular file as the destination");
+            assert_eq!(path.metadata().unwrap().file_type(), kind);
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2, "something is left beside them");
+    }
+
     #[test]
     fn a_failed_replace_cleans_up_only_its_own_sibling() {
         let dir = tempfile::tempdir().unwrap();

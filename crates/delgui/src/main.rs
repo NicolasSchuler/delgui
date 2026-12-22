@@ -170,18 +170,9 @@ fn run() -> End {
         Ok(Command::Open { inputs, watch, hotkey }) => (inputs, watch, hotkey),
         Err(message) => return End::Misused(message),
     };
-    let (files, merged, paste, combine) = match inputs {
-        Inputs::Panels { files, paste, combine } => (files, None, paste, combine),
-        Inputs::Merge { files, merged } => (files.into(), Some(merged), false, false),
-    };
     #[cfg(target_os = "macos")]
     menu::install();
-    let pasted = paste.then(desktop::clipboard_text);
-    // Asked for and not possible, which the window says: the flag would
-    // otherwise be dropped without a word, and the first file would sit in the
-    // panel the paste was meant for.
-    let paste_skipped = pasted == Some(None);
-    let preload = pasted.flatten();
+    let mut launch = launch(inputs, watch, desktop::clipboard_text);
 
     // delta is a hard dependency by design: if it is missing we say so rather
     // than quietly rendering a worse diff ourselves. Git is one too, and for the
@@ -193,8 +184,7 @@ fn run() -> End {
         Err(error) => return End::CannotStart(error),
     };
 
-    let mergetool = merged.map(|merged| app::MergeTool { merged, resolved: Arc::default() });
-    let resolved = mergetool.as_ref().map(|tool| Arc::clone(&tool.resolved));
+    let resolved = launch.mergetool.as_ref().map(|tool| Arc::clone(&tool.resolved));
     let settings_file = eframe::storage_dir("delgui").map(|dir| dir.join("app.ron"));
     let outcome = eframe::run_native(
         "delgui",
@@ -210,40 +200,44 @@ fn run() -> End {
         Box::new(move |cc| {
             #[cfg(target_os = "macos")]
             menu::connect(&cc.egui_ctx);
-            let settings::Loaded { settings, original, notices } =
-                settings::Settings::load(settings_file.as_deref());
+            let settings = launch.load_settings(settings_file);
             // Fonts before the theme: the type scale names a font family that
             // only exists once the faces are registered.
             cc.egui_ctx.set_fonts(settings.font_set(DEFAULT_TAB_WIDTH).definitions());
             theme::install(&cc.egui_ctx, settings.ui_pt, settings.mono_pt);
             cc.egui_ctx.set_theme(settings.theme.preference());
-            let hotkey = want_hotkey.then(|| hotkey::Hotkey::register(cc).map_err(|reason| {
+            launch.hotkey = want_hotkey.then(|| hotkey::Hotkey::register(cc).map_err(|reason| {
                 let message = hotkey::unavailable_message(&reason);
                 eprintln!("delgui: {message}");
                 message
             }));
-            Ok(Box::new(app::App::new(
-                delta,
-                catalogs,
-                settings,
-                app::Launch {
-                    preload,
-                    paste_skipped,
-                    notices,
-                    settings_file,
-                    settings_before_repairs: Some(original),
-                    files,
-                    watch,
-                    combine,
-                    mergetool,
-                    hotkey,
-                },
-            )))
+            Ok(Box::new(app::App::new(delta, catalogs, settings, launch)))
         }),
     );
     match outcome {
         Ok(()) => End::Done { merged: resolved.map(|resolved| resolved.load(Ordering::Relaxed)) },
         Err(error) => End::NoWindow(error),
+    }
+}
+
+/// What the command line asks of the window. `clipboard` is read only if it asks for that.
+fn launch(inputs: Inputs, watch: bool, clipboard: impl FnOnce() -> Option<String>) -> app::Launch {
+    let (files, merged, paste, combine) = match inputs {
+        Inputs::Panels { files, paste, combine } => (files, None, paste, combine),
+        Inputs::Merge { files, merged } => (files.into(), Some(merged), false, false),
+    };
+    let pasted = paste.then(clipboard);
+    app::Launch {
+        // Asked for and not possible, which the window says: the flag would
+        // otherwise be dropped without a word, and the first file would sit in the
+        // panel the paste was meant for.
+        paste_skipped: pasted == Some(None),
+        preload: pasted.flatten(),
+        files,
+        watch,
+        combine,
+        mergetool: merged.map(|merged| app::MergeTool { merged, resolved: Arc::default() }),
+        ..app::Launch::default()
     }
 }
 
@@ -303,6 +297,7 @@ fn explain_failed_start(error: &DeltaError) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::{Condvar, Mutex, mpsc};
     use std::time::Duration;
 
@@ -322,6 +317,33 @@ mod tests {
             assert_eq!(end.status(), status);
         }
         assert_eq!(End::Done { merged: None }.status(), 0, "outside a merge, closing the window is no failure");
+    }
+
+    /// A flag that is understood and then forgotten is worse than an unknown one:
+    /// nobody is told.
+    #[test]
+    fn what_the_command_line_asks_for_reaches_the_window() {
+        let launch = |args: &[&str], clipboard: Option<&str>| {
+            let command = cli::parse(args.iter().map(Into::into));
+            let Ok(Command::Open { inputs, watch, .. }) = command else { panic!("{args:?}: {command:?}") };
+            launch(inputs, watch, || clipboard.map(str::to_owned))
+        };
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+
+        let all = launch(&["--watch", "--combine", "--paste", "a", "b"], Some("copied"));
+        assert!(all.watch && all.combine && !all.paste_skipped && all.mergetool.is_none());
+        assert_eq!((all.preload.as_deref(), all.files), (Some("copied"), paths(&["a", "b"])));
+
+        let none = launch(&["a"], Some("copied"));
+        assert!(!none.watch && !none.combine && !none.paste_skipped);
+        assert_eq!((none.preload, none.files), (None, paths(&["a"])), "nobody asked for the clipboard");
+
+        let empty = launch(&["--paste"], None);
+        assert!(empty.paste_skipped && empty.preload.is_none());
+
+        let merge = launch(&["--mergetool", "base", "local", "remote", "merged"], Some("copied"));
+        assert_eq!(merge.files, paths(&["base", "local", "remote"]));
+        assert_eq!(merge.mergetool.map(|tool| tool.merged), Some("merged".into()));
     }
 
     fn some_delta() -> Delta {
