@@ -221,6 +221,18 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   so a subsequent Take uses it. `diff_area` scrolls after layout. The Find field consumes
   Return before egui can surrender focus. `Navigation` restores positions per document pair
   and discards a pending move on a switch. Only visible Take controls join the tab order.
+- **A shortcut takes only what is in view.** `Navigation::drawn` runs after the diff is laid out:
+  once scrolling has moved the current hunk out of view, the nearest one in view becomes current.
+  A take button at the lower edge does not count as a view of its lines. After a take the next hunk
+  is current although it may be below the view (`waits`), so the first ⌘⇧Enter, Next or Previous
+  only reveals it. `in_view` is empty until the diff has been drawn, so a take that arrives in the
+  same frame as a switch to another panel does nothing.
+- **Tab goes from the diff to the current hunk's button.** egui follows the order on screen, where
+  that button can come after others or be culled. `tab_into_diff` reveals it and gives it the focus.
+  From there on Tab follows the order on screen. The button that has the keyboard makes its hunk
+  current, and if only the button is in view, its lines are scrolled into view as well.
+  While a comparison is on its way there are no enabled buttons, and Tab waits for them: moving on
+  would leave a following Space on another control. A diff that stays out of date does not hold Tab.
 - **Ignoring differences is reading, and merge mode is not reading.** `Options::ignore` carries the
   diff step's own ignores as one `IgnoreRules` — whitespace (`-b`/`-w`), blank lines, line endings,
   a pattern — and `Mode::Merge` puts all of it back to the default, alongside `context`.
@@ -324,7 +336,8 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
 - **Keep result history separate from typing history.** `ResultState` binds each take
   to a document ID and checks its before and after text. Programmatic result writes clear
   the editor undo stack. Opening a document, discarding edits or reseeding changes the
-  editor ID. Typing in the result clears the take history.
+  editor ID. Typing in the result clears the take history. So at most one of the two has entries,
+  and `capture_keys` can give ⌘Z to the takes while the cursor is in the result.
 - **Typing history has a budget in bytes.** Every step that egui keeps for a text field is a copy of
   the whole text, and it keeps a hundred: 400 MB for one panel of 4 MB. `limit_undo` allows as many
   as fit into `UNDO_BYTES`, at least 10 and at most 100. The number never rises while a history
@@ -470,8 +483,19 @@ One thing that list used to hold and no longer should:
 - **Search in the diff is built.** ⌘F opens a find bar over the *rendered* text — a literal,
   case-sensitive substring scan of the parsed rows (`PreparedLayout::matching_rows`) that counts
   matches, walks them with Previous/Next, and scrolls to the matching line with
-  `PreparedLayout::row_top` — arithmetic, so the row need never have been shaped. It
-  does not highlight the match, and it has no regex or case toggle. Being able to do this at all is
-  half of why the architecture parses ANSI rather than embedding a terminal. Text that delta wrapped
-  over several rows is in none of them: `merge::hunks_containing` finds its hunk in the patch, which
-  the find bar does not use yet.
+  `PreparedLayout::row_top` — arithmetic, so the row need never have been shaped. A row in one
+  column can be wider than the view, so a jump also goes to the columns of the match
+  (`columns_of_match`). It has no regex or case toggle. Being able to do this at all is half of
+  why the architecture parses ANSI rather than embedding a terminal.
+- **A match can go on over several rows.** Side by side, delta breaks a long line and ends each
+  piece with `↵` or `↴`. A wide character that no longer fits leaves a space after the mark, and a
+  short last piece is set to the right behind `…`. `matching_rows` joins the pieces of each half
+  and reports every row that a match touches. What stands in front of a piece cannot be recognised:
+  the format is the user's, and one with both line numbers has a number there in every row. So the
+  columns come from `comparison::text_columns`, which works them out like the room for a line.
+- **The patch is searched for what the rows cannot show.** Text behind the `→` of a cut-off line is
+  in no row. `merge::hunks_containing` finds its hunk, and the find bar says that the match is in a
+  cut-off line. A hunk that already has a match in its rows is not listed again.
+- **Marks go around delta's colours.** The current match gets an outline and the current hunk a bar
+  in the margin. A tint would change the colours that say what was added and removed. Find leaves up
+  to three rows above the match, because the fade at the edge of the view dims the first one.

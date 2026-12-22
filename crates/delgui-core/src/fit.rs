@@ -15,6 +15,7 @@
 
 use std::borrow::Cow;
 use std::iter;
+use std::ops::Range;
 
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
@@ -244,15 +245,18 @@ fn long_lines(patch: &[u8], room: &Room, length: usize) -> (Vec<Long>, Vec<[Comp
 impl Room<'_> {
     /// Columns left for text in each half of this hunk.
     fn columns(&self, hunk: &Hunk) -> [usize; 2] {
-        let Some(halves) = self.halves else { return [usize::MAX; 2] };
+        // Room for one wide character and the wrap mark, or nothing ever fits.
+        self.texts(hunk).map_or([usize::MAX; 2], |texts| texts.map(|columns| columns.len().max(3)))
+    }
+
+    /// Where the text stands in each half of this hunk. `None` for the single column.
+    pub(crate) fn texts(&self, hunk: &Hunk) -> Option<[Range<usize>; 2]> {
+        let [left, right] = self.halves?;
         // Both number columns are as wide as the line number after the hunk.
         let after = [&hunk.old, &hunk.new].map(|side| side.end + usize::from(!side.is_empty()));
         let digits = after[0].max(after[1]).max(1).ilog10() as usize + 1;
-        [0, 1].map(|side| {
-            let taken = format_width(self.numbers[side], digits) + usize::from(self.signs);
-            // Room for one wide character and the wrap mark, or nothing ever fits.
-            halves[side].saturating_sub(taken).max(3)
-        })
+        let [before_left, before_right] = self.numbers.map(|format| format_width(format, digits) + usize::from(self.signs));
+        Some([before_left.min(left)..left, left + before_right.min(right)..left + right])
     }
 }
 

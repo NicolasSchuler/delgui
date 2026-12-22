@@ -1,3 +1,4 @@
+use super::window::{Window, click, file, focused, open, plain};
 use super::*;
 
 /// Two panels with this much text each, drawn until they are at rest.
@@ -98,5 +99,43 @@ fn leaving_out_the_tree_never_turns_it_on_for_nobody() {
     for frame in 0..60 {
         let events = if frame % 20 == 19 { vec![wheel()] } else { Vec::new() };
         assert!(!tree_after(&mut app, &ctx, screen, events).0, "turned on again after it was detached");
+    }
+}
+
+/// Tab from the start until it comes round, and every stop on the way.
+fn tab_stops(window: &mut Window) -> Vec<(egui::accesskit::Role, String, egui::Rect)> {
+    let mut stops: Vec<(egui::accesskit::Role, String, egui::Rect)> = Vec::new();
+    for _ in 0..200 {
+        window.key_press(Key::Tab);
+        window.step();
+        window.step();
+        let (role, name) = focused(window);
+        let id = window.ctx.memory(|memory| memory.focused());
+        let Some(rect) = id.and_then(|id| window.ctx.read_response(id)).map(|response| response.rect) else { continue };
+        if stops.first() == Some(&(role, name.clone(), rect)) {
+            return stops;
+        }
+        stops.push((role, name, rect));
+    }
+    panic!("Tab never comes round: {stops:#?}");
+}
+
+#[test]
+fn every_tab_stop_has_a_name_also_the_handles_between_the_parts_of_the_window() {
+    use egui::accesskit::Role;
+    let dir = tempfile::tempdir().unwrap();
+    let files: Vec<_> = [("a.txt", "one\ntwo\nthree\n"), ("b.txt", "one\nTWO\nthree\n")]
+        .into_iter().map(|(name, text)| file(dir.path(), name, text)).collect();
+    for (placement, combine) in [(ResultPlacement::Bottom, false), (ResultPlacement::Bottom, true), (ResultPlacement::Right, true)] {
+        let settings = Settings { result_placement: placement, ..plain() };
+        let mut window = open(settings, Launch { files: files.clone(), combine, ..Launch::default() });
+        click(&mut window, "Settings");
+        let stops = tab_stops(&mut window);
+        let nameless: Vec<_> = stops.iter().filter(|(_, name, _)| name.trim().is_empty()).collect();
+        assert!(nameless.is_empty(), "{nameless:?} of {} stops have no name", stops.len());
+        let mut handles: Vec<_> = stops.iter().filter(|(role, ..)| *role == Role::Splitter).map(|(_, name, _)| &name[..]).collect();
+        handles.sort_unstable();
+        let expected = ["Resize Settings", "Resize the panels", "Resize the result"];
+        assert_eq!(handles, expected[..if combine { 3 } else { 2 }], "{placement:?}");
     }
 }

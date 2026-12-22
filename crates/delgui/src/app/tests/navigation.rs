@@ -60,7 +60,7 @@ fn signs_in_front_of_the_lines_change_neither_find_nor_copy_nor_navigation() {
             assert_eq!(hunks, [["-one", "+ONE"], ["-two", "+TWO"]]);
         }
         seen.push((
-            hunks.len(), app.find_matches.as_ref().unwrap().1.clone(), app.clipboard_diff().expect("a current diff"),
+            hunks.len(), app.find_matches.as_ref().unwrap().places.clone(), app.clipboard_diff().expect("a current diff"),
         ));
     }
     assert_eq!(seen[0], seen[1]);
@@ -162,19 +162,20 @@ fn refining_find_targets_the_current_query_and_keeps_navigation_working() {
     ]);
     assert_eq!(app.find_query, "ab");
     let row_height = app.preferences.settings.mono_pt * 1.36;
+    // Three rows of what comes before stay in view above the match.
     assert_eq!(app.navigation.restore_offset, None);
-    assert_eq!(app.navigation.diff_offset, 80.0 * row_height);
+    assert_eq!(app.navigation.diff_offset, 77.0 * row_height);
 
     app.navigation.pending_find_move = -1;
     find_test_pass(&mut app, &ctx, Vec::new());
     assert_eq!(app.navigation.find_cursor, 1);
     assert_eq!(app.navigation.restore_offset, None);
-    assert_eq!(app.navigation.diff_offset, 120.0 * row_height);
+    assert_eq!(app.navigation.diff_offset, 117.0 * row_height);
     app.navigation.pending_find_move = 1;
     find_test_pass(&mut app, &ctx, Vec::new());
     assert_eq!(app.navigation.find_cursor, 0);
     assert_eq!(app.navigation.restore_offset, None);
-    assert_eq!(app.navigation.diff_offset, 80.0 * row_height);
+    assert_eq!(app.navigation.diff_offset, 77.0 * row_height);
 }
 
 #[test]
@@ -194,13 +195,14 @@ fn find_reuses_matches_until_the_layout_or_query_changes() {
     ctx.set_fonts(crate::fonts::test_definitions());
     crate::theme::install(&ctx, crate::settings::DEFAULT_UI_PT, app.preferences.settings.mono_pt);
     find_test_pass(&mut app, &ctx, Vec::new());
-    let first = app.find_matches.as_ref().unwrap().1.as_ptr();
-    assert_eq!(app.find_matches.as_ref().unwrap().1.len(), 2);
+    let places = |app: &App| app.find_matches.as_ref().unwrap().places.as_ptr_range();
+    let first = places(&app);
+    assert_eq!(app.find_matches.as_ref().unwrap().places.len(), 2);
     find_test_pass(&mut app, &ctx, Vec::new());
-    assert_eq!(app.find_matches.as_ref().unwrap().1.as_ptr(), first);
+    assert_eq!(places(&app), first);
     app.find_query = "other".into();
     find_test_pass(&mut app, &ctx, Vec::new());
-    assert_eq!(app.find_matches.as_ref().unwrap().1.len(), 1);
+    assert_eq!(app.find_matches.as_ref().unwrap().places.len(), 1);
     app.renders.cache.remove(&app.shown);
     find_test_pass(&mut app, &ctx, Vec::new());
     assert!(app.find_matches.is_none());
@@ -263,10 +265,12 @@ fn find_in_a_result_uses_the_drawn_body_after_hunk_controls() {
         app.navigation.find_jump = true;
         find_test_pass(&mut app, &ctx, Vec::new());
         let (top, total) = app.hunk_boxes[40];
-        let body_height = 2.0 * mono_pt * 1.36;
-        let expected = top + total - body_height;
+        let row_height = mono_pt * 1.36;
+        let above = (top + total - 2.0 * row_height - app.navigation.diff_offset) / row_height;
         assert_eq!(app.navigation.restore_offset, None);
-        assert!((app.navigation.diff_offset - expected).abs() < 1.0);
+        assert_eq!(app.navigation.hunk_cursor, 40, "what is found is what the keyboard takes");
+        // Three rows, or half of what is left in a view with fewer than seven.
+        assert!((2.0..3.1).contains(&above), "{above} rows are in view above the match");
     }
 }
 
@@ -326,7 +330,7 @@ fn find_and_next_change_land_on_rows_that_were_never_shaped() {
     app.navigation.find_jump = true;
     find_test_pass(&mut app, &ctx, Vec::new());
     assert_eq!(app.navigation.restore_offset, None);
-    assert_eq!(app.navigation.diff_offset, 12_345.0 * line_height);
+    assert_eq!(app.navigation.diff_offset, 12_342.0 * line_height);
     assert!(shaped_chunks(&app).contains(&(12_288..12_480)));
 }
 
@@ -381,7 +385,7 @@ fn merge_mode_draws_only_the_controls_near_the_viewport() {
         update = pass(&mut app);
     }
     assert_eq!(app.navigation.hunk_cursor, target);
-    assert!((app.navigation.diff_offset - app.hunk_boxes[target].0).abs() < 0.5);
+    assert!((app.navigation.diff_offset - (app.hunk_boxes[target].0 - 3.0 * line_height)).abs() < 0.5);
     assert!(
         take_controls(&update)
             .iter()

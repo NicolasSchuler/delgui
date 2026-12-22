@@ -223,14 +223,18 @@ pub fn typed(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> egui::Response) -> egui::
 
 /// Draw the handle that resizes `panel`: a hairline along its edge with a short
 /// grip, both in the accent colour while the handle is pointed at, dragged or has
-/// the keyboard.
+/// the keyboard. `name` says what it does, for someone who cannot see it.
 ///
 /// egui draws a line under the pointer and nothing before that, so a handle is
 /// only found by someone who knows it is there. Call this after all the panels:
 /// the handle lies half on the next one, which would cover it.
-pub fn split_handle(ui: &Ui, panel: impl Into<egui::Id>) {
+pub fn split_handle(ui: &Ui, panel: impl Into<egui::Id>, name: &str) {
     // The id egui registers a panel's handle under.
     let Some(handle) = ui.ctx().read_response(panel.into().with("__resize")) else { return };
+    ui.ctx().accesskit_node_builder(handle.id, |node| {
+        node.set_role(egui::accesskit::Role::Splitter);
+        node.set_label(name);
+    });
     let t = tokens(ui);
     let (line, grip, width) = if handle.hovered() || handle.dragged() || handle.has_focus() {
         (t.accent, t.accent, 2.0)

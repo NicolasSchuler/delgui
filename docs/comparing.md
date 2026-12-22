@@ -116,6 +116,10 @@ Choose **Show in one column** there to see more of them. One column has a limit 
 A block is one difference or several close to each other. Git calls it a *hunk*. **Whole
 file** gives you a single block. Choose **Differences only** to visit each difference.
 
+With more than one block, a blue bar to the left of the diff marks the current one, and the
+counter gives its number. When you scroll it out of view, the nearest block in view becomes
+the current one. **Next difference** goes on from there.
+
 If delgui cannot match the rows to Git’s blocks, it explains why navigation and taking differences
 are unavailable. A patch containing the marker `␟` can cause this. You can still read and
 copy the diff. Links in delta’s output are selectable text.
@@ -123,8 +127,14 @@ copy the diff. Links in delta’s output are selectable text.
 ### Finding text
 
 Press <kbd>⌘F</kbd> or <kbd>Ctrl+F</kbd> and enter the exact text. Find is case-sensitive
-and treats punctuation literally. It scrolls to the matching row. Press the shortcut again
-to replace your query. Use **Next** and **Previous** to move between matches.
+and treats punctuation literally. It scrolls to the match, in one column also to the side,
+and draws a blue outline around its row, or around all its rows if the text continues on the
+next one. Press the shortcut again to replace your query. Use **Next** and **Previous** to
+move between matches.
+
+If the text is in the part of a line that is [cut off](#reading-very-long-lines), Find says
+**in a cut-off line** and goes to that difference. Choose **Show in one column** to see more
+of the line.
 
 **Find searches the rendered diff.** An unchanged line far from a difference may be missing.
 Set **Show** to **Whole file** and search again, or choose **Search whole file** after a

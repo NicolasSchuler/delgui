@@ -5,7 +5,7 @@ use super::window::{Window, file, open, open_sized, plain, settle};
 use super::*;
 
 /// The texts on screen that contain `part`, and where each is drawn.
-fn drawn(window: &Window, part: &str) -> Vec<(egui::Pos2, Arc<egui::Galley>)> {
+pub(super) fn drawn(window: &Window, part: &str) -> Vec<(egui::Pos2, Arc<egui::Galley>)> {
     fn collect(shape: &egui::Shape, part: &str, found: &mut Vec<(egui::Pos2, Arc<egui::Galley>)>) {
         match shape {
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, part, found)),

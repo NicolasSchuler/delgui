@@ -323,6 +323,19 @@ fn a_result_is_asked_about_until_it_was_saved_or_copied() {
             let commands = &window.output().platform_output.commands;
             assert!(matches!(&commands[..], [egui::OutputCommand::CopyText(part)] if !part.is_empty()), "{commands:?}");
         }, &['C']),
+        ("copied, and the copy put into a panel of its own", |window, _| {
+            click(window, TAKE);
+            let taken = copied(window, "Copy");
+            press(window, SHIFT_COMMAND, Key::V);
+            assert_eq!(text(window, 3), taken);
+        }, &['D']),
+        ("the input edited, not the result", |window, _| type_into(window, "Panel B editor", "typed"), &['B']),
+    ], combining);
+}
+
+#[test]
+fn a_result_is_asked_about_when_its_file_has_another_version() {
+    check(&[
         ("taken and saved", |window, dir| {
             click(window, TAKE);
             save_as(window, &dir.join("result.txt"));
@@ -358,13 +371,6 @@ fn a_result_is_asked_about_until_it_was_saved_or_copied() {
             assert_eq!(text(window, 2), BASE);
             assert!(says(window, "unsaved changes"));
         }, &['C']),
-        ("copied, and the copy put into a panel of its own", |window, _| {
-            click(window, TAKE);
-            let taken = copied(window, "Copy");
-            press(window, SHIFT_COMMAND, Key::V);
-            assert_eq!(text(window, 3), taken);
-        }, &['D']),
-        ("the input edited, not the result", |window, _| type_into(window, "Panel B editor", "typed"), &['B']),
     ], combining);
 }
 

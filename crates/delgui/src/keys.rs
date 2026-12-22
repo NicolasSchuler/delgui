@@ -15,6 +15,7 @@ pub enum Action {
     PreviousMatch,
     NextChange,
     PreviousChange,
+    GoToDiff,
     AddPanel,
     RemovePanel,
     PasteIntoNewPanel,
@@ -195,6 +196,9 @@ fn all_bindings() -> Vec<Binding> {
         bind("compare", Action::PreviousMatch, CMD_SHIFT, Key::G, "previous match"),
         bind("compare", Action::NextChange, CMD_ALT, Key::ArrowDown, "jump to the next difference"),
         bind("compare", Action::PreviousChange, CMD_ALT, Key::ArrowUp, "jump to the previous difference"),
+        // ⌃D deletes forwards in a macOS text field and ⌘⌥D hides the Dock, but ⌘D is free. So is
+        // Ctrl+D on Linux, where a desktop shows itself with Super+D or Ctrl+Alt+D.
+        bind("compare", Action::GoToDiff, CMD, Key::D, "go to the diff"),
         bind("compare", Action::MakeReference, CMD, Key::R, "make the candidate on screen the baseline"),
         bind("compare", Action::SwapSides, CMD_SHIFT, Key::R, "swap the two sides"),
         bind("panels", Action::AddPanel, CMD, Key::N, "add a panel"),
@@ -666,6 +670,7 @@ mod tests {
             (Action::PreviousMatch, "⌘⇧G", "Ctrl+Shift+G"),
             (Action::NextChange, "⌘⌥↓", "Ctrl+Alt+Down"),
             (Action::PreviousChange, "⌘⌥↑", "Ctrl+Alt+Up"),
+            (Action::GoToDiff, "⌘D", "Ctrl+D"),
             (Action::MakeReference, "⌘R", "Ctrl+R"),
             (Action::SwapSides, "⌘⇧R", "Ctrl+Shift+R"),
             (Action::AddPanel, "⌘N", "Ctrl+N"),
@@ -755,10 +760,10 @@ mod tests {
     /// the panels *are* text fields. It used to clear a panel outright, with no
     /// undo and an ambiguous target; clearing now lives in the panel's own menu.
     ///
-    /// ⌘Z is the one exception, and only because `App::handle_keys` drops it
-    /// while any text field has focus: inside a panel it is still that field's
-    /// own undo, and only over the diff -- where egui has nothing bound and users
-    /// press it anyway -- does it undo a take.
+    /// ⌘Z is the one exception, and only because `App::capture_keys` leaves it to
+    /// the text field that has focus: inside a panel it is still that field's own
+    /// undo. Over the diff, where egui has nothing bound and users press it anyway,
+    /// it undoes a take, and in the result's editor too while there are takes.
     #[test]
     fn no_binding_collides_with_a_standard_text_editing_chord() {
         let reserved = [

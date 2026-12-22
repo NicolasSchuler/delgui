@@ -222,6 +222,18 @@ fn verified(left: &Input, right: &Input, hunks: &[Hunk]) -> bool {
     text(left).zip(text(right)).is_some_and(|(base, candidate)| merge::verify(base, candidate, hunks))
 }
 
+/// The columns that the text of `hunk` has in the left and in the right half of a
+/// rendering with these options. `None` if it has a single column.
+///
+/// The line numbers stand in front of them, in whatever format the user's
+/// configuration has, and with it the sign if that is kept. A line that delta
+/// breaks goes on in the same columns of the next row. Its last column there is
+/// the mark that says so, or a space behind the mark if a wide character did not
+/// fit.
+pub fn text_columns(opts: &Options, hunk: &Hunk) -> Option<[Range<usize>; 2]> {
+    room(opts).texts(hunk)
+}
+
 /// The room delta has for a line under these options.
 fn room(opts: &Options) -> Room<'_> {
     let number = |key| opts.configured(key).and_then(|value| value.parse::<usize>().ok());

@@ -157,14 +157,19 @@ fn is_control(role: Role) -> bool {
     )
 }
 
-/// Walks the window with Tab.
 #[test]
 fn a_whole_ring_surrounds_every_control_the_keyboard_reaches() {
+    walk_with_tab(&[(WIDE, false, 13.0), (WIDE, true, 13.0), (SMALL, false, 20.0)], false);
+}
+
+#[test]
+fn a_whole_ring_surrounds_every_control_the_keyboard_reaches_in_settings() {
+    walk_with_tab(&[(WIDE, false, 13.0), (WIDE, true, 10.0), (SMALL, false, 20.0)], true);
+}
+
+fn walk_with_tab(windows: &[(egui::Vec2, bool, f32)], settings_open: bool) {
     let (_dir, files) = pair();
-    for (size, combine, ui_pt, settings_open) in [
-        (WIDE, false, 13.0, false), (WIDE, true, 13.0, false), (SMALL, false, 20.0, false),
-        (WIDE, false, 13.0, true), (WIDE, true, 10.0, true), (SMALL, false, 20.0, true),
-    ] {
+    for &(size, combine, ui_pt) in windows {
         let launch = Launch { files: files.clone(), combine, ..Launch::default() };
         let mut window = open_sized(size, Settings { ui_pt, settings_open, ..plain() }, launch);
         // Brings the button to try again into Settings.
@@ -174,7 +179,8 @@ fn a_whole_ring_surrounds_every_control_the_keyboard_reaches() {
         let mut roles = Vec::new();
         loop {
             window.key_press(Key::Tab);
-            settle(&mut window);
+            // egui moves the keyboard in one frame, and scrolls to it and draws the ring in the next ones.
+            window.run_steps(3);
             let focused = window.get_by(|node| node.is_focused());
             let (role, control) = (focused.accesskit_node().role(), focused.rect());
             let name = focused.accesskit_node().label().unwrap_or_default();

@@ -12,7 +12,8 @@ delgui puts it in a separate **result** panel. Your input files stay as they wer
 2. Select another version, such as **B**. The result is now the baseline. Read each
    difference from the result on the left to B on the right.
 3. Click **Use B's version** above a difference to replace just those lines in the result.
-   To take the current one from the keyboard, press <kbd>⌘⇧Enter</kbd> or <kbd>Ctrl+Shift+Enter</kbd>.
+   To take the one with the blue bar from the keyboard, press <kbd>⌘⇧Enter</kbd> or
+   <kbd>Ctrl+Shift+Enter</kbd>. If it is out of view, the first press only shows it.
    **Take all** takes every change from B that does not replace something you already have.
 4. Switch to another tab to take changes from that version. If two versions changed the
    same lines, a note beside the button says what you would lose. Take the closer one and
@@ -38,8 +39,8 @@ text** means that C has two changes you can take. You can save at any count, and
 each tab. If you edit or remove the version you started from, delgui can no longer tell the two
 apart. It then counts differences, and every button says **Use C's version**.
 
-**The result and the selected version show where you are.** They scroll to the current difference and
-mark its lines. To go to another one, click its place, such as **line 16**, beside the button.
+**The result and the selected version show where you are.** They scroll to the difference you go to
+and mark its lines. To go to another one, click its place, such as **line 16**, beside the button.
 
 During a merge, delgui shows **Differences only** and turns off ignore filters. Your choices
 return when you stop building. If delgui cannot match the visible changes to the exact lines
@@ -47,10 +48,10 @@ it would copy, it hides the take buttons and displays the reason. You can still 
 
 ## Undo and redo
 
-**Undo** in the strip reverses the last take. With no text field focused, use
-<kbd>⌘Z</kbd> or <kbd>Ctrl+Z</kbd> to undo, and <kbd>⌘⇧Z</kbd> or <kbd>Ctrl+Shift+Z</kbd>
-to redo. In a text field these shortcuts affect your typing, and
-[a very long text has fewer steps](reference.md#limits).
+**Undo** in the strip reverses the last take. So does <kbd>⌘Z</kbd> or <kbd>Ctrl+Z</kbd>,
+also with the cursor in the result. Press <kbd>⌘⇧Z</kbd> or <kbd>Ctrl+Shift+Z</kbd> to redo.
+Once you have typed in the result, and in every other text field, these shortcuts affect
+your typing. [A very long text has fewer steps](reference.md#limits).
 
 > **Undo unwanted takes before typing in the result.** A manual edit clears the
 > [take history](reference.md#limits). The original panels stay available.

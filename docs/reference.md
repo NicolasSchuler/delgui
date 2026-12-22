@@ -22,7 +22,7 @@ A **difference** is a run of lines in which the two texts are not the same. [Sho
 
 ## Keyboard
 
-Open the shortcut list with `⌘/` on macOS, `Ctrl+/` on Linux or the **?** button. Press Esc to close it, the Find bar or Settings. In a text field of Settings, the first Esc only leaves the field. Paste, undo and redo act on the focused text field.
+Open the shortcut list with `⌘/` on macOS, `Ctrl+/` on Linux or the **?** button. Press Esc to close it, the Find bar or Settings. In a text field of Settings, the first Esc only leaves the field. Paste acts on the focused text field.
 
 [File](#file) · [Compare](#compare) · [Panels](#panels) · [Result](#result) · [View](#view) · [Global capture](#clipboard-capture-from-other-apps)
 
@@ -44,6 +44,7 @@ Open the shortcut list with `⌘/` on macOS, `Ctrl+/` on Linux or the **?** butt
 | **Previous match.** Also Shift+Return in Find. Wraps at the start. | <kbd>`⌘⇧G`</kbd> | <kbd>`Ctrl+Shift+G`</kbd> |
 | **Jump to the next difference.** Use **Differences only** to stop at [each one](comparing.md#moving-between-differences). | <kbd>`⌘⌥↓`</kbd> | <kbd>`Ctrl+Alt+Down`</kbd> |
 | **Jump to the previous difference.** | <kbd>`⌘⌥↑`</kbd> | <kbd>`Ctrl+Alt+Up`</kbd> |
+| **Go to the diff.** Then the arrow keys scroll it. While you build a result, <kbd>Tab</kbd> goes on to the button of the current difference. | <kbd>`⌘D`</kbd> | <kbd>`Ctrl+D`</kbd> |
 | **Make the candidate on screen the baseline.** Compares the other panels with this one. | <kbd>`⌘R`</kbd> | <kbd>`Ctrl+R`</kbd> |
 | **Swap the two sides.** Unavailable while building a result. | <kbd>`⌘⇧R`</kbd> | <kbd>`Ctrl+Shift+R`</kbd> |
 
@@ -62,9 +63,9 @@ Open the shortcut list with `⌘/` on macOS, `Ctrl+/` on Linux or the **?** butt
 | --- | --- | --- |
 | **Save the result to a file.** Asks where the first time. In a [Git merge](git.md), writes `MERGED`. | <kbd>`⌘S`</kbd> | <kbd>`Ctrl+S`</kbd> |
 | **Save the result as a new file.** In a Git merge, **Export copy…** to a separate file leaves the conflict unresolved. | <kbd>`⌘⇧S`</kbd> | <kbd>`Ctrl+Shift+S`</kbd> |
-| **Take the current difference into the result.** Uses the selected candidate’s lines and goes on to its next change. Never puts original text back. | <kbd>`⌘⇧Enter`</kbd> | <kbd>`Ctrl+Shift+Enter`</kbd> |
-| **Undo the last take.** Inside an editor this affects typing. | <kbd>`⌘Z`</kbd> | <kbd>`Ctrl+Z`</kbd> |
-| **Redo the last take.** Inside an editor this affects typing. | <kbd>`⌘⇧Z`</kbd> | <kbd>`Ctrl+Shift+Z`</kbd> |
+| **Take the current difference into the result.** Takes the difference with the blue bar and goes on to the next change. If it is out of view, the first press only shows it. Never puts original text back. | <kbd>`⌘⇧Enter`</kbd> | <kbd>`Ctrl+Shift+Enter`</kbd> |
+| **Undo the last take.** In a source panel, and in a result you have typed in, this affects typing. | <kbd>`⌘Z`</kbd> | <kbd>`Ctrl+Z`</kbd> |
+| **Redo the last take.** In a source panel, and in a result you have typed in, this affects typing. | <kbd>`⌘⇧Z`</kbd> | <kbd>`Ctrl+Shift+Z`</kbd> |
 
 ### View
 

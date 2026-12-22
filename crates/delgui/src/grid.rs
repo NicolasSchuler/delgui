@@ -379,6 +379,22 @@ fn first_piece(text: &str) -> Option<(Kind, usize)> {
     Some((Kind::Cluster, end))
 }
 
+/// Where the character of `row` begins that stands in `column`, or the next one if
+/// the column is inside it. The end of the row if there is none.
+pub fn byte_at(row: &str, column: usize) -> usize {
+    let (mut at, mut first) = (0, 0);
+    for Piece { kind, text } in pieces(row) {
+        let end = first + text.width();
+        if first >= column {
+            break;
+        } else if kind == Kind::Plain && column < end {
+            return at + column - first;
+        }
+        (at, first) = (at + text.len(), end);
+    }
+    at
+}
+
 /// Whether `c` is drawn on or with the character before it.
 fn is_accent(c: char) -> bool {
     c.width() == Some(0)
@@ -607,6 +623,16 @@ mod tests {
         }
         data.font = bytes.into();
         defs
+    }
+
+    #[test]
+    fn a_column_is_found_behind_characters_of_any_width() {
+        for (text, columns) in COLUMNS {
+            let row = format!("ab{text}cd");
+            assert_eq!(&row[byte_at(&row, 2)..], format!("{text}cd"), "{text}");
+            assert_eq!([0, 1, 2].map(|more| &row[byte_at(&row, 2 + columns + more)..]), ["cd", "d", ""], "{text}");
+        }
+        assert_eq!(&"a中b"[byte_at("a中b", 2)..], "b", "a column in the middle of a character");
     }
 
     /// Only the word itself runs from right to left. What follows is still read

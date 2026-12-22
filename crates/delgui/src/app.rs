@@ -516,7 +516,7 @@ pub struct App {
     /// on the clipboard after a panel was removed.
     prepared: Option<PreparedDiff>,
     /// Matches belong to the prepared layout and current query, not to a frame.
-    find_matches: Option<(String, Vec<usize>)>,
+    find_matches: Option<diff_view::Matches>,
     messages: Messages,
 
     /// When the frame being drawn began, in seconds on egui's clock.
@@ -1651,10 +1651,7 @@ impl App {
                 return;
             }
         };
-        if let Some(&(top, height)) = self.hunk_boxes.get(index) {
-            self.navigation.took(top, height);
-        }
-        self.navigation.hunk_cursor = index;
+        self.navigation.took(index, &self.hunk_boxes);
         self.navigation.moving_on = true;
         self.write_result(reference, text, ctx);
         self.mark_places(hunk.old.start..hunk.old.start + hunk.new.len(), hunk.new);
@@ -2242,11 +2239,17 @@ impl App {
         }
         // egui's own undo fires only for the field that has focus, so ⌘Z over
         // the diff does nothing at all -- which is exactly where it gets pressed
-        // after a take. Claiming it there and nowhere else is what keeps the two
-        // undo histories from fighting over one buffer.
+        // after a take. The result's own editor leaves it to the takes as well, as
+        // long as there are any: a take clears what that editor could undo, and
+        // typing there clears the takes, so the two never compete for one buffer.
+        // In every other field it stays with the text.
+        let focused = ctx.memory(|memory| memory.focused());
         let typing = ctx.text_edit_focused();
-        let actions: Vec<_> = ctx.input(keys::pressed).into_iter().filter(|action| {
-            !(typing && matches!(action, Action::UndoTake | Action::RedoTake))
+        let in_result = self.result_panel().is_some_and(|i| focused == Some(self.panels[i].editor_id()));
+        let actions: Vec<_> = ctx.input(keys::pressed).into_iter().filter(|action| match action {
+            Action::UndoTake => !typing || in_result && self.result.can_undo(),
+            Action::RedoTake => !typing || in_result && self.result.can_redo(),
+            _ => true,
         }).collect();
         for &action in &actions {
             ctx.input_mut(|input| keys::consume(input, action));
@@ -2294,6 +2297,7 @@ impl App {
                 "The result is the baseline while you build it. Choose Stop building to swap.".into()
             }
             Action::ToggleWrap if !self.preferences.settings.side_by_side => ONE_COLUMN_NEVER_WRAPS.into(),
+            Action::GoToDiff if !self.navigation.is_drawn() => "There is no diff to go to".into(),
             Action::TakeCurrentDifference if !self.merging() => {
                 "Differences are taken into a result. Choose Combine… to start one.".into()
             }
@@ -2400,20 +2404,23 @@ impl App {
                         // A shortcut pressed again and again must not take out of the result
                         // what others put there. That has a button.
                         match self.next_change(current) {
-                            Some(n) if n == current => self.take_hunk(n, ctx),
-                            Some(n) => self.go_to_difference(n),
+                            Some(n) if n == current && self.navigation.in_view.contains(&n) => self.take_hunk(n, ctx),
+                            // Nobody has seen yet what would be taken. The next press takes it.
+                            Some(n) => {
+                                self.go_to_difference(n);
+                                ctx.request_repaint();
+                            }
                             None => {}
                         }
                     }
                 }
-                Action::UndoTake => {
-                    if !typing {
-                        self.undo_take(ctx);
-                    }
-                }
-                Action::RedoTake => {
-                    if !typing {
-                        self.redo_take(ctx);
+                Action::UndoTake => self.undo_take(ctx),
+                Action::RedoTake => self.redo_take(ctx),
+                Action::GoToDiff => {
+                    if self.navigation.is_drawn() {
+                        ctx.memory_mut(|memory| memory.request_focus(render::diff_region_id()));
+                        self.navigation.reveal_hunk = !self.navigation.in_view.contains(&self.navigation.hunk_cursor);
+                        ctx.request_repaint();
                     }
                 }
             }
@@ -3311,7 +3318,7 @@ impl eframe::App for App {
             // The cap leaves the diff at least 360: at the 760 the branch above
             // switches over at, that is exactly one default-width drawer.
             let max_width = (ui.available_width() - 360.0).clamp(240.0, 420.0);
-            split_panels.push("settings");
+            split_panels.push(("settings", "Resize Settings"));
             egui::Panel::right("settings")
                 .resizable(true)
                 .show_separator_line(false)
@@ -3336,7 +3343,7 @@ impl eframe::App for App {
         // wanted while a third is written.
         let sources = if building { "panels-building" } else { "panels" };
         let available = ui.available_height();
-        split_panels.push(sources);
+        split_panels.push((sources, "Resize the panels"));
         show_split(
             ui,
             sources,
@@ -3367,7 +3374,7 @@ impl eframe::App for App {
                 ResultPlacement::Left => ("result-left", egui::Panel::left("result-left"), available.x),
                 ResultPlacement::Right => ("result-right", egui::Panel::right("result-right"), available.x),
             };
-            split_panels.push(id);
+            split_panels.push((id, "Resize the result"));
             show_split(
                 ui,
                 id,
@@ -3381,8 +3388,8 @@ impl eframe::App for App {
         egui::CentralPanel::no_frame()
             .frame(Frame::new().fill(t.surface).inner_margin(DIFF_MARGIN))
             .show(ui, |ui| self.diff_area(ui, ctx, glyph));
-        for panel in split_panels {
-            ui::split_handle(ui, panel);
+        for (panel, name) in split_panels {
+            ui::split_handle(ui, panel, name);
         }
 
         self.handle_keys(ctx, actions);

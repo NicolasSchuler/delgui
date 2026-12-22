@@ -123,6 +123,13 @@ pub(super) fn names(window: &Window, prefix: &str) -> Vec<String> {
         .collect()
 }
 
+/// The role and the name of the control that has the keyboard.
+pub(super) fn focused(window: &Window) -> (egui::accesskit::Role, String) {
+    let focused = window.get_all_by(|_| true).find(|node| node.accesskit_node().is_focused()).expect("the window itself, if nothing else");
+    let node = focused.accesskit_node();
+    (node.role(), node.label().unwrap_or_default())
+}
+
 /// Whether some text on screen, a name or a plain label, contains `part`.
 pub(super) fn says(window: &Window, part: &str) -> bool {
     window.get_all_by(|_| true).any(|node| {

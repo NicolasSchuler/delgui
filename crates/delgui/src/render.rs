@@ -802,16 +802,24 @@ impl PreparedLayout {
         join_rows(self.rows())
     }
 
-    /// The rendered line of every match, in document order, once per match.
+    /// The rows that each match takes, in document order.
     ///
-    /// Row by row, which is exact for any query without a newline in it -- a
-    /// match cannot span two rows, and a scan restarting at each row break
-    /// finds what a scan of the joined text would. The find bar has exactly
-    /// one writer, a `TextEdit::singleline`, and egui 0.36.1 cannot put a
-    /// newline into one: paste is `replace(['\r','\n'], " ")`
-    /// (`text_edit/builder.rs:1121`), a typed bare `"\n"`/`"\r"` is skipped
-    /// (`:1129`), and Enter goes to focus handling.
-    pub fn matching_rows(&self, query: &str) -> Vec<usize> {
+    /// Most matches are in one row. Side by side, delta also breaks a long line
+    /// wherever its half ends, and a match at such a place goes on in the rows
+    /// below. Those are looked for in the rows of `broken` only, in the columns
+    /// that the text has there in each half. That should be the differences that
+    /// have the text according to Git's patch, or the end of one line and the
+    /// start of the next could be taken for a match.
+    ///
+    /// A query has no newline in it. The find bar has exactly one writer, a
+    /// `TextEdit::singleline`, and egui 0.36.1 cannot put one there: paste is
+    /// `replace(['\r','\n'], " ")` (`text_edit/builder.rs:1121`), a typed bare
+    /// `"\n"`/`"\r"` is skipped (`:1129`), and Enter goes to focus handling.
+    pub fn matching_rows(
+        &self,
+        query: &str,
+        broken: impl IntoIterator<Item = (Range<usize>, [Range<usize>; 2])>,
+    ) -> Vec<Range<usize>> {
         if query.is_empty() {
             return Vec::new();
         }
@@ -819,8 +827,23 @@ impl PreparedLayout {
         let mut scratch = String::new();
         for (row, line) in self.rows().iter().enumerate() {
             let text = row_text(line, &mut scratch);
-            matches.extend(text.match_indices(query).map(|_| row));
+            matches.extend(text.match_indices(query).map(|_| row..row + 1));
         }
+        for (hunk, halves) in broken {
+            let rows = self.rows().get(hunk.clone()).unwrap_or_default();
+            for (n, line) in rows.iter().enumerate() {
+                let row = row_text(line, &mut scratch);
+                for columns in &halves {
+                    let Some(text) = broken_off(row, columns) else { continue };
+                    let further = query.char_indices().skip(1).find_map(|(at, _)| {
+                        let (start, rest) = query.split_at(at);
+                        if text.ends_with(start) { goes_on(&rows[n + 1..], columns, rest) } else { None }
+                    });
+                    matches.extend(further.map(|further| hunk.start + n..hunk.start + n + 1 + further));
+                }
+            }
+        }
+        matches.sort_by_key(|rows| rows.start);
         matches
     }
 
@@ -836,8 +859,16 @@ impl PreparedLayout {
         Some(chunk.top + (row - chunk.rows.start) as f32 * self.line_height)
     }
 
+    /// The columns of a row that the `n`th match of `query` in it takes.
+    pub fn columns_of_match(&self, row: usize, query: &str, n: usize) -> Option<Range<usize>> {
+        let mut scratch = String::new();
+        let text = row_text(self.rows().get(row)?, &mut scratch);
+        let (at, found) = text.match_indices(query).nth(n)?;
+        let start = text[..at].width();
+        Some(start..start + found.width())
+    }
+
     /// How tall the whole diff is drawn, control rows included.
-    #[cfg(test)]
     pub fn height(&self) -> f32 {
         self.height
     }
@@ -1123,6 +1154,37 @@ fn join_rows(rows: &[Line]) -> String {
         }
     }
     out
+}
+
+/// What a row has in these columns.
+fn in_columns<'a>(row: &'a str, columns: &Range<usize>) -> &'a str {
+    &row[grid::byte_at(row, columns.start)..grid::byte_at(row, columns.end)]
+}
+
+/// The text that a row has in these columns, without the mark at its end, if delta broke the
+/// line there.
+fn broken_off<'a>(row: &'a str, columns: &Range<usize>) -> Option<&'a str> {
+    let text = in_columns(row, columns);
+    // A wide character that had no room left a space behind the mark.
+    let marked = text.strip_suffix(' ').unwrap_or(text);
+    // An arrow ends a line that is cut off. Nothing of it follows.
+    let mark = marked.chars().next_back().filter(|mark| !mark.is_alphanumeric() && !matches!(mark, ' ' | '→'))?;
+    (text.width() == columns.len()).then(|| &marked[..marked.len() - mark.len_utf8()])
+}
+
+/// How many of the rows `below` a match takes that goes on with `rest` in these columns.
+fn goes_on(below: &[Line], columns: &Range<usize>, rest: &str) -> Option<usize> {
+    let (row, below) = below.split_first()?;
+    let mut scratch = String::new();
+    let row = row_text(row, &mut scratch);
+    let text = in_columns(row, columns);
+    // delta sets a short end of a line to the right, behind spaces and a mark.
+    let end = text.strip_prefix(' ')
+        .and_then(|end| end.trim_start_matches(' ').strip_prefix(|mark: char| !mark.is_alphanumeric()));
+    if text.starts_with(rest) || end.is_some_and(|end| end.starts_with(rest)) {
+        return Some(1);
+    }
+    goes_on(below, columns, rest.strip_prefix(broken_off(row, columns)?)?).map(|further| further + 1)
 }
 
 /// The line each match starts on, counting from the start of `text`: what
@@ -1798,16 +1860,19 @@ mod tests {
         // found row by row, both have to come out as they do from the text.
         rows[5].spans = vec![span("nee", None), span("dle needle", None)];
         let prepared = layout(&rows);
+        let starts = |prepared: &PreparedLayout, query| {
+            prepared.matching_rows(query, []).into_iter().map(|rows| rows.start).collect::<Vec<_>>()
+        };
 
         assert_eq!(prepared.chunk_count(), 2);
         assert_eq!(
-            prepared.matching_rows("needle"),
+            starts(&prepared, "needle"),
             vec![0, 5, 5, n - 1, n, n + 3]
         );
         // A dropped or doubled seam break would move every index past the
         // seam by one, and this is what would catch it.
         assert_eq!(
-            prepared.matching_rows("needle"),
+            starts(&prepared, "needle"),
             line_offsets(&prepared.to_text(), "needle")
         );
     }

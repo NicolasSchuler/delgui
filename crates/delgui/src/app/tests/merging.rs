@@ -8,8 +8,8 @@ use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use super::journeys::{Conflict, TRUSTED, exit_status, git, git_mergetool, mergetool};
 use super::random_use::{Random, press_any_control, runs};
 use super::window::{
-    Window, click, file, names, open, open_sized, plain, press, rectangles, request_close, says, settle, text, texts,
-    type_into,
+    Window, click, file, names, open, open_sized, places, plain, press, rectangles, request_close, says, settle, text,
+    texts, type_into,
 };
 use super::*;
 
@@ -96,7 +96,7 @@ fn marked(window: &Window, i: usize) -> (Vec<String>, Vec<String>) {
 }
 
 /// Click on a label, like the place of a difference.
-fn click_on(window: &mut Window, text: &str) {
+pub(super) fn click_on(window: &mut Window, text: &str) {
     let label = |node: &egui_kittest::kittest::AccessKitNode<'_>| {
         node.role() == Role::Label && node.value().is_some_and(|value| value.starts_with(text))
     };
@@ -467,6 +467,17 @@ fn a_take_that_only_removes_a_change_says_so() {
     let (_, details) = described(&window, "Restore the original text at line 15");
     assert!(details.starts_with("C did not change these lines. Taking them removes the change"), "{details}");
     assert!(says(&window, "1 change from C · 4 where C kept the original text"));
+    // The shortcut never does that, so only the other button may name it.
+    for (button, about, has_shortcut) in [
+        ("Use C's version at line 35", "Replace these lines of Result", true),
+        ("Restore the original text at line ", "C did not change these lines.", false),
+    ] {
+        let at = places(&window).into_iter().find(|(_, name, rect)| name.starts_with(button) && window.ctx.content_rect().contains_rect(*rect));
+        window.hover_at(at.expect("a button in view").2.center());
+        window.run_steps(6);
+        assert!(says(&window, about), "{button} explains nothing");
+        assert_eq!(says(&window, &format!("  {}", keys::take_label())), has_shortcut, "{button}");
+    }
 
     // Somebody's decision about a conflict is not replaced without a word either.
     click(&mut window, "Use C's version at line 35");

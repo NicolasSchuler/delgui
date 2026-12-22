@@ -1,5 +1,9 @@
 //! The diff, its navigation row and find bar, and what stands in when there is no diff.
 
+use std::borrow::Cow;
+
+use delgui_core::{comparison, merge};
+
 use super::*;
 
 /// What stands beside the counter when changed lines end before their text does,
@@ -22,6 +26,73 @@ fn cut_lines_note(count: usize, side_by_side: bool, wrap: bool) -> (String, &'st
         (false, _) => "A line this long is not drawn to its end. Copy diff has all of it.",
     };
     (note, advice)
+}
+
+/// Where the text in the find bar is, in the prepared diff.
+pub(super) struct Matches {
+    pub(super) query: String,
+    /// The query as delta draws it.
+    pub(super) drawn: String,
+    /// Where Previous and Next stop, in document order.
+    pub(super) places: Vec<Match>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Match {
+    /// The rows that the text takes.
+    pub(super) rows: Range<usize>,
+    /// The text is in a line that is cut off before it, so `rows` can only be where the
+    /// difference with that line starts.
+    pub(super) cut_off: bool,
+}
+
+impl Matches {
+    /// Look for `query` in what is drawn, and in the patch for what is not. `options` are
+    /// what the diff is drawn with, except for the width, which `diff` knows.
+    pub(super) fn of(query: &str, prepared: &PreparedDiff, diff: &Cached, options: &Options) -> Self {
+        // delta draws this for a tab. With a width of 1 it may have left the tabs in.
+        let tab = if options.tab_width() > 1 { " ".repeat(options.tab_width()) } else { "\t".into() };
+        let text = query.replace('\t', &tab);
+        let patch = if text.contains(' ') && diff.patch.contains(&b'\t') {
+            Cow::from(diff.patch.split(|byte| *byte == b'\t').collect::<Vec<_>>().join(tab.as_bytes()))
+        } else {
+            Cow::from(&*diff.patch)
+        };
+        let hunks: Vec<_> = merge::hunks_containing(&patch, &text).into_iter().filter_map(|n| diff.hunks.get(n)).collect();
+        // Only side by side does delta break a line and go on with it in the next row. A large
+        // pair keeps the width it was drawn with when the window gets another one.
+        let drawn = Options { width: diff.columns as u16, ..options.clone() };
+        let broken = hunks.iter().filter_map(|(hunk, rows)| Some((rows.clone(), comparison::text_columns(&drawn, hunk)?)));
+        let mut places: Vec<_> = prepared.layout.matching_rows(&text, broken).into_iter()
+            .map(|rows| Match { rows, cut_off: false }).collect();
+        let cut_off: Vec<_> = hunks.iter().filter(|(_, rows)| {
+            let next = places.partition_point(|place| place.rows.start < rows.start);
+            places.get(next).is_none_or(|place| place.rows.start >= rows.end)
+        }).map(|(_, rows)| Match { rows: rows.start..rows.start + 1, cut_off: true }).collect();
+        places.extend(cut_off);
+        places.sort_by_key(|place| place.rows.start);
+        Self { query: query.to_owned(), drawn: text, places }
+    }
+
+    /// The columns that match `n` takes in its row, if it is in one.
+    fn columns(&self, n: usize, layout: &render::PreparedLayout) -> Option<Range<usize>> {
+        let place = self.places.get(n).filter(|place| !place.cut_off)?;
+        let before = self.places[..n].iter().rev().take_while(|other| other.rows == place.rows).count();
+        layout.columns_of_match(place.rows.start, &self.drawn, before)
+    }
+}
+
+/// How far to the side to scroll for a match between `start` and `end`, of a diff that is scrolled
+/// by `now` and shows as much as `view`. The `margin` is for the shade at the edges.
+fn sideways([start, end]: [f32; 2], now: f32, view: f32, margin: f32) -> f32 {
+    if now + margin <= start && end + margin <= now + view {
+        now
+    } else if end + margin <= view {
+        0.0
+    } else {
+        // With some of what comes before it.
+        (start - view / 3.0).max(0.0)
+    }
 }
 
 /// What the diff needs at least: the row with Previous and Next, a take button, one `row`
@@ -181,6 +252,29 @@ impl App {
         }
     }
 
+    /// Tab on the diff goes to the take button of the current difference, and brings it into
+    /// view. egui would go to the first button in view, and past all of them while the next
+    /// comparison is on its way.
+    fn tab_into_diff(&mut self, ui: &egui::Ui, fresh: bool, gap: f32) {
+        let on_diff = ui.memory(|memory| memory.has_focus(render::diff_region_id()));
+        if !on_diff || !self.merging() || self.hunk_boxes.is_empty() || self.modal_active() {
+            self.navigation.enters = false;
+            return;
+        }
+        let tab = |event: &egui::Event| matches!(
+            event, egui::Event::Key { key: Key::Tab, pressed: true, modifiers, .. } if modifiers.is_none()
+        );
+        // Without a comparison on its way, the buttons of an outdated diff stay disabled.
+        let comparing = self.renders.in_flight().is_some() || self.pending_edit.is_some();
+        if (fresh || comparing) && ui.input(|input| input.events.iter().any(tab)) {
+            ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+            self.navigation.enters = true;
+        }
+        if self.navigation.enters && fresh && !self.navigation.shows_button(&self.hunk_boxes, gap) {
+            self.navigation.reveal_hunk = true;
+        }
+    }
+
     pub(super) fn diff_area(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, glyph: f32) {
         let t = ui::tokens(ui);
         let card = ui::card(&t, t.surface_sunken, false).inner_margin(DIFF_PAD);
@@ -231,6 +325,9 @@ impl App {
             }
         }
         let claim_keyboard = self.claims_keyboard(ctx);
+        // The row with the take button above the rows of a difference.
+        let gap = self.prepared.as_ref().and_then(|prepared| prepared.style.control_height).unwrap_or(0.0);
+        self.tab_into_diff(ui, fresh, gap);
         let copied_status = match self.diff_flash {
             Some(at) if at.elapsed() < FLASH => true,
             Some(_) => {
@@ -242,13 +339,24 @@ impl App {
         let mut move_hunk = 0;
         let mut one_column = false;
         let mut move_find = std::mem::take(&mut self.navigation.pending_find_move);
-        let mut find_row = None;
+        let mut find_rows = None;
+        // The columns of what Find goes to.
+        let mut found = None;
+        // What to scroll to: where it starts, and how much of it has to be in view.
+        let mut reveal = None;
         let mut click = None;
+        // The difference whose take button has the keyboard.
+        let mut on_button = None;
+        // The rectangle that the diff is drawn in, and the part of the diff that is in it.
+        let mut drawn = None;
         let mut drawn_control_height = None;
         // Whether the diff owns the keyboard, learned inside the scroll area --
         // which is the only place that knows -- and painted after it.
         let mut focused = false;
         let mut offset = self.navigation.diff_offset;
+        let mut scrolled_sideways = self.navigation.diff_sideways;
+        // The difference that the counter names.
+        let mut hunk_cursor = self.navigation.hunk_cursor;
 
         if let Some(prepared) = self.prepared.as_ref()
             && !prepared.layout.is_empty()
@@ -273,8 +381,10 @@ impl App {
             };
             let mut close_find = false;
             let mut copy = false;
-            let hunk_cursor = self.navigation.hunk_cursor;
-            let ignoring = self.effective_options().ignore.describe();
+            let context = prepared.render_key.context;
+            hunk_cursor = self.navigation.hunk_cursor;
+            let options = self.effective_options();
+            let ignoring = options.ignore.describe();
             let side_by_side = self.preferences.settings.side_by_side;
             let cut = self.shown_diff().map_or(0, |c| c.fit.cut);
             let cut = (cut > 0).then(|| cut_lines_note(cut, side_by_side, self.preferences.settings.wrap));
@@ -418,7 +528,6 @@ impl App {
             }
             let top = ui.cursor().top();
             if self.show_find {
-                let scope = prepared.render_key.context;
                 let can_expand = !self.merging() && self.preferences.settings.context != Context::Whole;
                 let building = self.merging().then_some(self.reference);
                 let mut search_whole = false;
@@ -467,47 +576,51 @@ impl App {
                     // TextEdit has now applied this frame's input. Searching
                     // earlier jumped to the previous query's first match and
                     // consumed the request before the new matches existed.
-                    if self
-                        .find_matches
-                        .as_ref()
-                        .is_none_or(|(query, _)| query != &self.find_query)
+                    if self.find_matches.as_ref().is_none_or(|matches| matches.query != self.find_query)
+                        && let Some(diff) = self.renders.cache.get(&self.shown)
                     {
-                        self.find_matches = Some((
-                            self.find_query.clone(),
-                            prepared.layout.matching_rows(&self.find_query),
-                        ));
+                        self.find_matches = Some(Matches::of(&self.find_query, prepared, diff, &options));
                     }
-                    let find_lines = &self.find_matches.as_ref().expect("matches computed above").1;
+                    let places = self.find_matches.as_ref().map_or(&[][..], |matches| &matches.places);
                     if ui::ghost(ui, "Previous").clicked() {
                         move_find = -1;
                     }
                     if ui::ghost(ui, "Next").clicked() {
                         move_find = 1;
                     }
-                    self.navigation.find_cursor = self.navigation.find_cursor.min(find_lines.len().saturating_sub(1));
-                    if self.navigation.find_jump && !find_lines.is_empty() {
+                    self.navigation.find_cursor = self.navigation.find_cursor.min(places.len().saturating_sub(1));
+                    if self.navigation.find_jump && !places.is_empty() {
                         self.navigation.find_cursor = 0;
-                        find_row = Some(find_lines[0]);
+                        find_rows = Some(places[0].rows.clone());
                         self.navigation.find_jump = false;
-                    } else if move_find != 0 && !find_lines.is_empty() {
-                        self.navigation.find_cursor = moved_cursor(self.navigation.find_cursor, find_lines.len(), move_find);
-                        find_row = Some(find_lines[self.navigation.find_cursor]);
+                    } else if move_find != 0 && !places.is_empty() {
+                        self.navigation.find_cursor = moved_cursor(self.navigation.find_cursor, places.len(), move_find);
+                        find_rows = Some(places[self.navigation.find_cursor].rows.clone());
                     }
+                    let place = places.get(self.navigation.find_cursor);
+                    let cut_off = place.is_some_and(|place| place.cut_off);
                     let feedback = if self.find_query.is_empty() {
                         "Type to search".to_string()
-                    } else if find_lines.is_empty() {
+                    } else if places.is_empty() {
                         "No matches".to_string()
                     } else {
-                        format!("{} of {}", self.navigation.find_cursor.min(find_lines.len() - 1) + 1, find_lines.len())
+                        let note = if cut_off { ", in a cut-off line" } else { "" };
+                        format!("{} of {}{note}", self.navigation.find_cursor + 1, places.len())
                     };
-                    ui::status(ui, &format!("{feedback} · {}", scope.label()), t.text_muted);
-                    if !self.find_query.is_empty() && find_lines.is_empty()
-                        && scope != Context::Whole && can_expand
+                    let status = ui::status(ui, &format!("{feedback} · {}", context.label()), t.text_muted);
+                    if cut_off {
+                        status.on_hover_text(
+                            "A long line of this difference is not drawn to its end, and the text is in the rest \
+                             of it. Copy diff has all of it.",
+                        );
+                    }
+                    if !self.find_query.is_empty() && places.is_empty()
+                        && context != Context::Whole && can_expand
                     {
                         search_whole = ui::ghost(ui, "Search whole file").clicked();
                     }
                     // The diff of a result has changed lines only, and the rest is in the result.
-                    if let Some(result) = building && !self.find_query.is_empty() && find_lines.is_empty()
+                    if let Some(result) = building && !self.find_query.is_empty() && places.is_empty()
                         && self.panels[result].text.contains(&self.find_query)
                     {
                         search_result = ui::ghost(ui, "Find in the result")
@@ -538,15 +651,28 @@ impl App {
                 self.flip_view(|settings| &mut settings.side_by_side);
             }
             if std::mem::take(&mut self.navigation.reveal_hunk)
-                && let Some((top, _)) = self.hunk_boxes.get(self.navigation.hunk_cursor)
+                && let Some(&(top, _)) = self.hunk_boxes.get(self.navigation.hunk_cursor)
             {
-                self.navigation.restore_offset = Some(*top);
+                if context == Context::Tight {
+                    reveal = Some((top, gap + line_height));
+                } else {
+                    // It starts with the unchanged lines around it.
+                    self.navigation.restore_offset = Some(top);
+                }
             }
             // Arithmetic, like every other position in the diff: a find lands on a
             // row whether or not it has ever been shaped. A match outside every
             // hunk merge mode draws has nowhere to scroll to.
-            if let Some(top) = find_row.and_then(|row| self.prepared.as_ref()?.layout.row_top(row)) {
-                self.navigation.restore_offset = Some(top);
+            if let Some(rows) = find_rows
+                && let Some(top) = self.prepared.as_ref().and_then(|prepared| prepared.layout.row_top(rows.start))
+            {
+                reveal = Some((top, rows.len() as f32 * line_height));
+                found = self.find_matches.as_ref().zip(self.prepared.as_ref())
+                    .and_then(|(matches, prepared)| matches.columns(self.navigation.find_cursor, &prepared.layout));
+                // What the keyboard takes is what was found.
+                if let Some(n) = self.shown_diff().and_then(|diff| diff.hunks.iter().position(|(_, hunk)| hunk.contains(&rows.start))) {
+                    self.navigation.hunk_cursor = n;
+                }
             }
             if close_find {
                 self.show_find = false;
@@ -562,7 +688,20 @@ impl App {
             ctx.request_repaint();
         }
 
-        let restore = self.navigation.restore_offset.take();
+        // How much of the diff is in view, with a scrollbar below it.
+        let view = ui.available_height() - card.total_margin().sum().y - ui.spacing().scroll.allocated_width();
+        let mut restore = self.navigation.restore_offset.take();
+        if let Some((top, needed)) = reveal {
+            // With some rows above it. The first row in view is dimmed, and what comes before
+            // helps to see where this is.
+            restore = Some(top - ((view - needed) / 2.0).clamp(0.0, 3.0 * line_height));
+        }
+        // egui goes past the end first, and back only when something else is drawn.
+        let end = self.prepared.as_ref().map_or(0.0, |prepared| prepared.layout.height() - view);
+        let restore = restore.map(|offset| offset.min(end).max(0.0));
+        let match_rows = self.find_matches.as_ref().filter(|_| self.show_find)
+            .and_then(|matches| matches.places.get(self.navigation.find_cursor))
+            .filter(|place| !place.cut_off).map(|place| place.rows.clone());
         let failure = self.renders.failure(&self.current_key()).map(str::to_owned);
         let mut copy_empty = false;
         card
@@ -586,7 +725,15 @@ impl App {
                         if let Some(y) = restore {
                             area = area.vertical_scroll_offset(y);
                         }
+                        // Only one column can be wider than the view.
+                        if let Some(columns) = found {
+                            let place = [columns.start, columns.end].map(|column| column as f32 * glyph);
+                            let view = ui.available_width() - ui.spacing().scroll.allocated_width();
+                            area = area.horizontal_scroll_offset(sideways(place, self.navigation.diff_sideways, view, 3.0 * glyph));
+                        }
+                        let mut shown = egui::Rangef::NOTHING;
                         let out = area.show_viewport(ui, |ui, viewport| {
+                            shown = viewport.y_range();
                             // delta's colours are reproduced exactly; the only
                             // thing that may be tinted is the selection over
                             // them, whose default washes out on a diff ground.
@@ -608,15 +755,32 @@ impl App {
                                         return;
                                     };
                                     let taking = c.effects.as_ref().and_then(|effects| effects.takes.get(n));
-                                    let (control, clicked) = self.hunk_control(ui, &t, hunk, taking, !stale);
+                                    let (control, button, clicked) = self.hunk_control(ui, &t, hunk, taking, !stale);
                                     if let Some(clicked) = clicked {
                                         click = Some((n, clicked));
+                                    }
+                                    // The button goes with its difference, and then Tab would
+                                    // start again at the top of the window.
+                                    if button.clicked() && button.has_focus() {
+                                        ui.memory_mut(|memory| memory.request_focus(render::diff_region_id()));
+                                    }
+                                    if self.navigation.enters && !stale && n == self.navigation.hunk_cursor {
+                                        button.request_focus();
+                                    }
+                                    if button.has_focus() {
+                                        on_button = Some(n);
                                     }
                                     drawn_control_height = Some(control.height());
                                 });
                             });
                         });
                         offset = out.state.offset.y;
+                        scrolled_sideways = out.state.offset.x;
+                        if restore.is_some_and(|wanted| wanted != offset) {
+                            // Without a scrollbar below it the diff ends a little earlier.
+                            ctx.request_repaint();
+                        }
+                        drawn = Some((out.inner_rect, shown));
                         render::scroll_edges(
                             ui,
                             &t,
@@ -626,6 +790,18 @@ impl App {
                         );
                         // After the closure, so the ring is not buried under the
                         // erase fills the chunks paint.
+                        if let Some(rows) = match_rows
+                            && let Some(top) = prepared.layout.row_top(rows.start)
+                        {
+                            let top = out.inner_rect.top() + top - shown.min;
+                            let rows = egui::Rangef::new(top, top + rows.len() as f32 * line_height);
+                            ui.painter().with_clip_rect(out.inner_rect).rect_stroke(
+                                egui::Rect::from_x_y_ranges(out.inner_rect.x_range(), rows),
+                                0.0,
+                                Stroke::new(1.0, t.accent),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
                         if focused {
                             render::focus_ring(ui, out.inner_rect);
                         }
@@ -666,6 +842,17 @@ impl App {
         }
 
         self.navigation.diff_offset = offset;
+        self.navigation.diff_sideways = scrolled_sideways;
+        if let Some((rect, shown)) = drawn {
+            self.navigation.drawn(shown.min..shown.max, &self.hunk_boxes, gap, line_height);
+            self.navigation.keyboard_is_on(on_button);
+            self.mark_current_difference(ui, &t, rect, shown);
+            if self.navigation.hunk_cursor != hunk_cursor || self.navigation.reveal_hunk {
+                ctx.request_repaint();
+            }
+        } else {
+            self.navigation.not_drawn();
+        }
         // Measured, not predicted: the control row is a button and a label in
         // whatever font and spacing the theme has, and every hunk below is
         // placed by multiplying it. Off by even a pixel, each one would drift
@@ -687,8 +874,8 @@ impl App {
             Some((n, HunkClick::Take)) => self.take_hunk(n, ctx),
             Some((n, HunkClick::Location)) => {
                 self.go_to_difference(n);
-                // It is where the pointer is already.
-                self.navigation.reveal_hunk = false;
+                // It is where the pointer is already, unless its lines are below the view.
+                self.navigation.reveal_hunk = !self.navigation.in_view.contains(&n);
             }
             None => {}
         }
@@ -710,6 +897,23 @@ impl App {
         drawn
     }
 
+    /// A bar beside the current difference, in the margin of the card, where it covers none
+    /// of delta's colours. `rect` is where the diff is drawn, and `shown` the part of it there.
+    fn mark_current_difference(&self, ui: &egui::Ui, t: &Tokens, rect: egui::Rect, shown: egui::Rangef) {
+        const BAR: egui::Rangef = egui::Rangef { min: -8.0, max: -5.0 };
+        // The only difference needs no mark, unless there is a button to take it.
+        if self.hunk_boxes.len() < 2 && !self.merging() {
+            return;
+        }
+        let Some(&(top, height)) = self.hunk_boxes.get(self.navigation.hunk_cursor) else { return };
+        let rows = egui::Rangef::new(top, top + height).intersection(shown);
+        if rows.span() > 0.0 {
+            let place = |rows: egui::Rangef, by: f32| egui::Rangef::new(rows.min + by, rows.max + by);
+            let bar = egui::Rect::from_x_y_ranges(place(BAR, rect.left()), place(rows, rect.top() - shown.min));
+            ui.painter().rect_filled(bar, 1.5, t.accent);
+        }
+    }
+
     /// The row that replaces delta's hunk header: where this difference is, and
     /// the one control that takes it.
     ///
@@ -724,11 +928,11 @@ impl App {
         hunk: &Hunk,
         taking: Option<&Taking>,
         live: bool,
-    ) -> (egui::Rect, Option<HunkClick>) {
+    ) -> (egui::Rect, egui::Response, Option<HunkClick>) {
         let mut clicked = None;
         let offer = self.offer(taking);
         let rule_width = ui.available_width();
-        let rect = Frame::new()
+        let control = Frame::new()
             .inner_margin(Margin::symmetric(0, 4))
             .show(ui, |ui| {
                 ui.set_min_width(rule_width);
@@ -746,8 +950,10 @@ impl App {
                     } else {
                         ui::ringed(ui, radius::CHIP, add)
                     };
+                    // The shortcut never restores anything.
+                    let shortcut = if offer.restores { String::new() } else { format!("  {}", keys::take_label()) };
                     let response = response
-                        .on_hover_text(format!("{}  {}", offer.details, keys::take_label()))
+                        .on_hover_text(offer.details.clone() + &shortcut)
                         .on_disabled_hover_text(
                             "Re-reading the panels — this list is a moment out of date.",
                         );
@@ -767,16 +973,16 @@ impl App {
                     if place.clicked() {
                         clicked = Some(HunkClick::Location);
                     }
-                });
-            })
-            .response
-            .rect;
+                    response
+                }).inner
+            });
+        let rect = control.response.rect;
         ui.painter().hline(
             rect.x_range(),
             rect.top(),
             Stroke::new(1.0, t.border_subtle),
         );
-        (rect, clicked)
+        (rect, control.inner, clicked)
     }
 
     /// What a take button says. Without knowing what a take does, only whose lines

@@ -101,6 +101,7 @@ fn describe_action(action: Action) -> &'static str {
         Action::PreviousMatch => "Also Shift+Return in Find. Wraps at the start.",
         Action::NextChange => "Use **Differences only** to stop at [each one](comparing.md#moving-between-differences).",
         Action::PreviousChange => "",
+        Action::GoToDiff => "Then the arrow keys scroll it. While you build a result, <kbd>Tab</kbd> goes on to the button of the current difference.",
         Action::AddPanel => "Adds an empty panel up to the [limit](#limits).",
         Action::RemovePanel => "With two panels left, empties it instead. Asks first if it holds unsaved text.",
         Action::PasteIntoNewPanel => "Uses the first empty panel or adds one. Keeps your selection intact.",
@@ -114,8 +115,8 @@ fn describe_action(action: Action) -> &'static str {
         Action::ToggleHelp => "Includes mouse gestures.",
         Action::SaveResult => "Asks where the first time. In a [Git merge](git.md), writes `MERGED`.",
         Action::SaveResultAs => "In a Git merge, **Export copy…** to a separate file leaves the conflict unresolved.",
-        Action::TakeCurrentDifference => "Uses the selected candidate’s lines and goes on to its next change. Never puts original text back.",
-        Action::UndoTake | Action::RedoTake => "Inside an editor this affects typing.",
+        Action::TakeCurrentDifference => "Takes the difference with the blue bar and goes on to the next change. If it is out of view, the first press only shows it. Never puts original text back.",
+        Action::UndoTake | Action::RedoTake => "In a source panel, and in a result you have typed in, this affects typing.",
     }
 }
 
@@ -400,7 +401,7 @@ pub fn reference() -> String {
         "## Keyboard\n\n\
          Open the shortcut list with `{}` on macOS, `{}` on Linux or the **?** button. \
          Press Esc to close it, the Find bar or Settings. In a text field of Settings, the first Esc only \
-         leaves the field. Paste, undo and redo act on the focused text field.\n\n\
+         leaves the field. Paste acts on the focused text field.\n\n\
          [File](#file) · [Compare](#compare) · [Panels](#panels) · [Result](#result) · \
          [View](#view) · [Global capture](#clipboard-capture-from-other-apps)\n\n",
         help.0, help.1

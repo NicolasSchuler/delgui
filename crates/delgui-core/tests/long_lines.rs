@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 use common::under_gitconfig;
 use delgui_core::ansi::{Color, Line};
-use delgui_core::comparison::{Comparison, Mode, compare};
+use delgui_core::comparison::{Comparison, Mode, compare, text_columns};
 use delgui_core::config;
 use delgui_core::delta::{Cancel, Delta, Granularity, Input, Options};
 use delgui_core::fit::{Fit, LineLimits, MAX_LINE_LENGTH, MAX_WRAP_LINES, MIN_WRAP_LINES};
@@ -145,6 +145,47 @@ fn a_line_too_long_for_a_wide_window_is_counted_and_no_other() {
 fn every_line_too_long_for_one_column_is_counted_and_no_other() {
     for line_numbers in [true, false] {
         assert_cuts_are_counted(&options(), 8, &Layout { side_by_side: false, wrap: true, line_numbers, taken: &[] });
+    }
+}
+
+/// What stands in front of the text is up to the user, and with both numbers in a format delta
+/// writes one even in the rows that go on with a line. Behind it is the whole text and nothing else.
+#[test]
+fn the_text_of_a_hunk_stands_in_the_columns_that_are_said() {
+    if !under_gitconfig("the_text_of_a_hunk_stands_in_the_columns_that_are_said", concat!(
+        "[delta \"line\"]\n\tline-numbers-left-format = \"\"\n\tline-numbers-right-format = \"│ \"\n",
+        "[delta \"both\"]\n\tline-numbers-left-format = \"{nm:>2} {np:<2}┊\"\n",
+        "\tline-numbers-right-format = \"{nm:>2}|{np:<2}┊ \"\n",
+        "[delta \"signs\"]\n\tkeep-plus-minus-markers = true\n",
+    ), &[]) {
+        return;
+    }
+    let long = |word: &str| (0..40).map(|i| format!("{word}{i:02}")).collect::<Vec<_>>().join(" ");
+    // The numbers of the second hunk are wider than what the formats ask for.
+    let text = |word: &str| (1..=12_000).map(|i| if i == 5 || i == 11_000 { long(word) + "\n" } else { "same\n".into() }).collect::<String>();
+    let (base, candidate) = (text("old"), text("new"));
+    for (feature, line_numbers) in [("", true), ("", false), ("line", true), ("both", true), ("signs", true), ("signs", false)] {
+        // An even and an odd number of columns.
+        for width in [120, 121] {
+            let features = Some(feature.to_owned()).filter(|name| !name.is_empty()).into_iter().collect();
+            let mut opts = Options { side_by_side: true, line_numbers, width, features, ..inheriting() };
+            opts.inherited = config::discover(None).unwrap().inherited_by(&opts);
+            let diff = read(&base, &candidate, &opts);
+            let hunks = diff.hunks.as_ref().unwrap();
+            assert_eq!(hunks.len(), 2);
+            for (hunk, rows) in hunks {
+                let halves = text_columns(&opts, hunk).expect("there are two halves");
+                for (columns, word) in halves.into_iter().zip(["old", "new"]) {
+                    let drawn: String = diff.lines[rows.clone()].iter().map(|row| {
+                        let part: String = row.plain_text().chars().skip(columns.start).take(columns.len()).collect();
+                        // Only a broken row is full, and then it ends with the mark.
+                        part.strip_suffix('↵').map_or_else(|| part.trim_end().to_owned(), str::to_owned)
+                    }).collect();
+                    assert_eq!(drawn, long(word), "{feature:?}, numbers {line_numbers}, {width} columns, {columns:?}");
+                }
+            }
+            assert_eq!(text_columns(&Options { side_by_side: false, ..opts }, &hunks[0].0), None);
+        }
     }
 }
 

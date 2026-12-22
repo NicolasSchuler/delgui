@@ -21,7 +21,8 @@ crates/delgui-core  (no GUI, serde or CLI crate)
     watch        parent-directory FileWatcher with rename rebinding (notify)
   Core facade:
     comparison   compare() -> Comparison, the entry point for everything drawn; exact_hunks() ->
-                 verified Hunks without a rendering [-> ansi, config, delta, fit, markers, merge]
+                 verified Hunks without a rendering; text_columns() -> where a hunk's text stands side
+                 by side [-> ansi, config, delta, fit, markers, merge]
 
 crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
   Composition root & CLI:
@@ -54,8 +55,8 @@ crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
     app/panel_view       input panels, their headers and menus, the comparison strip [-> desktop, document,
                          keys, messages, preferences, theme, ui]
     app/diff_view        diff, navigation row, Find bar, take controls, empty states [-> desktop, dialogs,
-                         document, effects, keys, messages, navigation, render, settings, theme, ui,
-                         versions, delgui-core::{ansi, merge}]
+                         document, effects, keys, messages, navigation, render, render_controller, settings,
+                         theme, ui, versions, delgui-core::{ansi, comparison, delta, merge}]
     app/result_view      the band the result is edited in [-> keys, merge_session, settings, theme, ui,
                          versions]
     app/editor           the text editor of the input panels and of the result, its line width, focus

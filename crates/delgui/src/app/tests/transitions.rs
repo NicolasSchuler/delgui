@@ -348,7 +348,7 @@ fn return_and_shift_return_move_in_find_without_losing_focus() {
     ] {
         find_test_pass(&mut app, &ctx, chord(Key::Enter, modifiers));
         assert_eq!(app.navigation.find_cursor, index);
-        assert_eq!(app.navigation.diff_offset, row * line_height);
+        assert_eq!(app.navigation.diff_offset, (row - 3.0) * line_height);
         assert!(ctx.text_edit_focused());
     }
 }
