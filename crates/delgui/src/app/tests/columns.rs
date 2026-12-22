@@ -136,8 +136,7 @@ fn a_drag_over_wide_characters_copies_the_ones_it_passes() {
     assert_eq!(coloured.iter().map(|x| x.round() - before).collect::<Vec<_>>(), [2.0, 9.0, 2.0, 9.0], "{coloured:?}");
 }
 
-/// Changes inside of what a reader sees as one character, or as one word. delta
-/// marks only the part that differs, and measures it by itself.
+/// Changes inside of what a reader sees as one character, or as one word.
 const CUT: [(&str, &str); 16] = [
     ("a 👩\u{200d}💻 at work", "a 👨\u{200d}💻 at work"),
     ("she 🏃\u{200d}♀\u{fe0f} runs", "she 🏃\u{200d}♂\u{fe0f} runs"),
@@ -159,24 +158,28 @@ const CUT: [(&str, &str); 16] = [
 ];
 
 /// `│` stands at the same places on every row, whatever delta has marked before it, and
-/// also where it has broken a line. Only a character that is marked in part must not be
-/// in such a line, because delta 0.25 fails on that.
+/// also where it has broken a line. In TOML the digit of an emoji has a colour of its own,
+/// and then delta measures it and the rest by themselves.
 #[test]
 fn a_change_inside_a_character_leaves_the_other_half_in_its_place() {
     let dir = tempfile::tempdir().unwrap();
     let text = |side: fn(&(&'static str, &'static str)) -> &'static str, number: usize| {
         let short = CUT.iter().map(|pair| format!("{}\n", side(pair)));
-        let long = CUT.iter().map(|(old, _)| format!("{old} {old}, and so on until {old} and {number}\n"));
+        let long = CUT.iter().map(|pair| format!("{0} {0}, and so on until {0} and {number}\n", side(pair)));
         short.chain(["the same\n".to_owned()]).chain(long).collect::<String>()
     };
-    let files = [file(dir.path(), "a.txt", &text(|pair| pair.0, 1)), file(dir.path(), "b.txt", &text(|pair| pair.1, 2))];
-    for (marked, width) in [(r"\w+", 1240.0), (".", 1240.0), (r"\w+", 740.0), (".", 748.0), (".", 756.0)] {
-        let settings = Settings { side_by_side: true, ..plain() };
-        let mut window = open_sized(Vec2::new(width, 1600.0), settings, Launch { files: files.to_vec(), ..Launch::default() });
-        let app = window.state_mut();
-        app.preferences.gitconfig.settings.insert("word-diff-regex".into(), marked.into());
-        app.preferences.settings.inherit_gitconfig = true;
-        settle(&mut window);
+    let (old, new) = (text(|pair| pair.0, 1), text(|pair| pair.1, 2));
+    let texts = [file(dir.path(), "a.txt", &old), file(dir.path(), "b.txt", &new)];
+    let codes = [file(dir.path(), "a.toml", &old), file(dir.path(), "b.toml", &new)];
+    for (files, granularity, width) in [
+        (&texts, Granularity::Word, 1240.0), (&texts, Granularity::Character, 1240.0), (&codes, Granularity::Character, 1240.0),
+        (&texts, Granularity::Word, 740.0), (&texts, Granularity::Character, 748.0), (&texts, Granularity::Character, 756.0),
+    ] {
+        let settings = Settings { side_by_side: true, granularity, ..plain() };
+        let window = open_sized(Vec2::new(width, 1600.0), settings, Launch { files: files.to_vec(), ..Launch::default() });
+        let spans = window.state().shown_diff().unwrap().lines.iter().flat_map(|line| &line.spans);
+        let cut = spans.filter(|span| span.text.starts_with(['\u{fe0f}', '\u{200d}'])).count();
+        assert_eq!(cut > 0, files == &codes, "{cut} emoji have more than one colour");
         let (_, diff) = drawn(&window, "thumbs").into_iter().find(|(_, galley)| galley.text().contains('│')).expect("the diff");
         let texts: Vec<&str> = diff.text().split('\n').collect();
         let broken = texts.iter().any(|text| text.contains('↵'));
@@ -188,13 +191,12 @@ fn a_change_inside_a_character_leaves_the_other_half_in_its_place() {
         assert_eq!(first.len(), 4, "{}", diff.text());
         for (row, text) in diff.rows.iter().zip(texts) {
             assert_eq!(row.glyphs.len(), text.chars().count(), "{text:?}");
-            assert_eq!(rules(row), first, "{text:?} in a window of {width}, marked by {marked}");
+            assert_eq!(rules(row), first, "{text:?} in a window of {width}, marked by {granularity:?}");
         }
     }
 }
 
-/// The part that delta has marked has a colour of its own, and that lies over the
-/// character it is a part of.
+/// What delta has marked has a colour of its own, and that is behind the character.
 #[test]
 fn a_change_inside_a_character_is_marked() {
     let dir = tempfile::tempdir().unwrap();
@@ -202,11 +204,7 @@ fn a_change_inside_a_character_is_marked() {
     let files = [file(dir.path(), "a.txt", &text(|pair| pair.0)), file(dir.path(), "b.txt", &text(|pair| pair.1))];
     for side_by_side in [false, true] {
         let settings = Settings { side_by_side, ..plain() };
-        let mut window = open(settings, Launch { files: files.to_vec(), ..Launch::default() });
-        let app = window.state_mut();
-        app.preferences.gitconfig.settings.insert("word-diff-regex".into(), ".".into());
-        app.preferences.settings.inherit_gitconfig = true;
-        settle(&mut window);
+        let window = open(settings, Launch { files: files.to_vec(), ..Launch::default() });
         let column = column(&window);
         let diffs = drawn(&window, "thumbs");
         for (old, new) in CUT {

@@ -146,8 +146,8 @@ While a result is being built, these are greyed out. Show is Differences only, W
 
 | setting | choice | what it does |
 | --- | --- | --- |
-| Highlight | Characters, the default | Only the characters that actually differ are picked out, because a difference of one character is the one a reader is most likely to miss. delta's `--word-diff-regex=.`. |
-| Highlight | Words | A word that differs is marked whole. delta's default, `--word-diff-regex=\w+`. |
+| Highlight | Characters, the default | Only the characters that actually differ are picked out, because a difference of one character is the one a reader is most likely to miss. An emoji is one character, and so is a letter with its accents. delta's `--word-diff-regex` with a pattern that matches nothing, which leaves every character to itself. |
+| Highlight | Words | A word that differs is marked whole, as delta does by default. Its own pattern, `\w+`, also matches the invisible parts of an emoji, so delgui states one that does not. |
 | Highlight | Whole lines | Nothing is picked out within a line: removed and added lines are coloured as wholes, the way `diff` has always looked. delta's `--max-line-distance=0`. |
 | Hunk headers | on or off (default off) | On: delta's header above each difference, a boxed line number unless your gitconfig styles it otherwise. Off: no header, since the panel headers already say what is being compared. Greyed out while a result is being built, because each header is then replaced by the control that takes it. |
 | Use my `[delta]` gitconfig | on or off (default on) | On: your gitconfig's `[delta]` settings, `DELTA_FEATURES` and `BAT_THEME` apply, as in your terminal. Off: delta's defaults, and a diff that does not depend on your gitconfig or on the folder delgui was started in. |
@@ -394,7 +394,7 @@ git --no-pager diff --no-index --no-color --no-ext-diff --no-textconv --text -O/
           --line-numbers-minus-style=red --line-numbers-plus-style=green \
           --line-numbers-zero-style=brightblack --wrap-max-lines=8 \
           --hunk-header-style=line-number --hunk-header-decoration-style=none \
-          --hunk-label=␟ --dark --word-diff-regex=. --features=
+          --hunk-label=␟ --dark '--word-diff-regex=[^\s\S]' --features=
 ```
 
 A and B reach Git through pipes (`/dev/fd/N`). delgui pipes the patch to delta and uses the same patch for navigation and taking differences. Git exiting 1 with a patch means the inputs differ. The [design research](https://github.com/NicolasSchuler/delgui/blob/main/docs/research.md) compares this output with delta’s two-file mode.
@@ -425,7 +425,7 @@ A and B reach Git through pipes (`/dev/fd/N`). delgui pipes the patch to delta a
 | `--dark` or `--light` | The window's theme: Light, Dark, or under System whichever the OS currently is. delta picks its plus and minus backgrounds by querying the terminal, which a GUI does not have, so delgui states the answer. This is a separate axis from the syntax theme, and getting it wrong is how you end up with a light diff on dark chrome. |
 | `--syntax-theme=NAME` | The Syntax theme setting, when one is chosen, or delta's default in place of an [inherited theme](#syntax) that does not suit the window. |
 | `--default-language=NAME` | The syntax chip of the candidate on screen, or else the baseline's, when either has one. delta infers syntax from the right-hand file name, and panels reach it as `/dev/fd/N` snapshots with no name to infer from, so this is always what decides the syntax. |
-| `--word-diff-regex=.` | The Highlight setting: `--word-diff-regex=.`, `--word-diff-regex=\w+` or `--max-line-distance=0`. The two flags are independent in delta: `--max-line-distance` decides whether a removed and added pair is refined at all, `--word-diff-regex` what a token is. Each choice states only the one that defines it, so a `max-line-distance` set in your own gitconfig keeps working. Changed lines that are [too long](#delta) for either pattern get `--word-diff-regex=\w+\W*\|\W+`. |
+| `--word-diff-regex=[^\s\S]` | The Highlight setting: `--word-diff-regex=[^\s\S]` for characters, `--word-diff-regex=[^\W\p{M}\p{Join_Control}]\w*` for words or `--max-line-distance=0` for whole lines. The two flags are independent in delta: `--max-line-distance` decides whether a removed and added pair is refined at all, `--word-diff-regex` what a token is. Each choice states only the one that defines it, so a `max-line-distance` set in your own gitconfig keeps working. Changed lines that are [too long](#delta) for either pattern get `--word-diff-regex=[^\W\p{M}\p{Join_Control}]\w*[\W\p{M}\p{Join_Control}]*\|[\W\p{M}\p{Join_Control}]+`. |
 | `--features=` | The ticked feature presets, separated by spaces. Passed even when empty, so that unticking everything genuinely disables them: without it, `delta.features` would apply. Left out when gitconfig is off and nothing is ticked. |
 | `--no-gitconfig` | Use my `[delta]` gitconfig, when off. delta's output also depends on the folder it runs in, which picks up a repository's own `[delta]` section; this flag is the only way to rule both out, because delta ignores `GIT_CONFIG_GLOBAL`. |
 

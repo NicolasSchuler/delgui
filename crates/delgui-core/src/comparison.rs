@@ -72,7 +72,8 @@ pub struct Comparison {
     ///
     /// Only [`Mode::Merge`] verifies that these ranges can be used for edits.
     pub hunks: Result<Vec<(Hunk, Range<usize>)>, HunkUnavailable>,
-    /// Distinct diagnostics from a successful delta invocation.
+    /// Distinct diagnostics from a successful delta invocation, after
+    /// [`WITHOUT_SYNTAX`] if delta could draw it only that way.
     pub warnings: Vec<String>,
     /// Contiguous runs of changed lines, before context joins them into hunks.
     pub changes: usize,
@@ -86,6 +87,13 @@ impl Comparison {
         self.patch.is_empty()
     }
 }
+
+/// Said of delta, as the first of the [`Comparison::warnings`], if it could draw a
+/// comparison only without the colours of the syntax.
+pub const WITHOUT_SYNTAX: &str = "it crashed over the syntax colours of a long line, so they are left out.";
+
+/// What a program written in Rust exits with after a panic.
+const PANICKED: i32 = 101;
 
 /// Run one Git diff and draw that same patch with delta.
 ///
@@ -116,7 +124,7 @@ pub fn compare(
     }
     let fit = fit(&patch, &room(&opts));
     opts.limits = fit.limits;
-    let Rendering { output, warnings } = delta.render_patch_reporting(&patch, &opts, cancel)?;
+    let Rendering { output, warnings } = draw(delta, &patch, &opts, cancel)?;
     if cancel.is_cancelled() {
         return Err(DeltaError::Cancelled);
     }
@@ -159,6 +167,29 @@ pub fn compare(
         changes,
         fit,
     })
+}
+
+/// Let delta draw `patch`, without the colours of the syntax if it takes that.
+///
+/// Side by side, delta breaks a long line into rows twice, once by the colours of
+/// its syntax and once by its changes, and panics if the two do not agree. For
+/// that it is enough that a syntax has a colour of its own for the end of an emoji,
+/// as delta 0.25 has it in the template strings of JavaScript.
+fn draw(delta: &Delta, patch: &[u8], opts: &Options, cancel: &Cancel) -> Result<Rendering, DeltaError> {
+    let panicked = match delta.render_patch_reporting(patch, opts, cancel) {
+        Err(error @ DeltaError::Refused { code: Some(PANICKED), .. }) => error,
+        done => return done,
+    };
+    let plain = Options { syntax_theme: Some("none".into()), ..opts.clone() };
+    match delta.render_patch_reporting(patch, &plain, cancel) {
+        Ok(mut rendering) => {
+            rendering.warnings.insert(0, WITHOUT_SYNTAX.into());
+            Ok(rendering)
+        }
+        Err(DeltaError::Cancelled) => Err(DeltaError::Cancelled),
+        // The first one is about what was asked for.
+        Err(_) => Err(panicked),
+    }
 }
 
 /// Why [`exact_hunks`] has no answer.

@@ -70,6 +70,10 @@ struct Layout {
 /// An app that shows the diff of two lines, drawn by the real delta with these formats in its
 /// configuration.
 fn app_with_lines(before: &str, after: &str, layout: Layout) -> App {
+    app_with_code(before, after, "txt", layout)
+}
+
+fn app_with_code(before: &str, after: &str, language: &str, layout: Layout) -> App {
     let dir = tempfile::tempdir().unwrap();
     let [left, right] = layout.formats;
     let config = format!("[delta]\n\tline-numbers-left-format = \"{left}\"\n\tline-numbers-right-format = \"{right}\"\n");
@@ -89,6 +93,7 @@ fn app_with_lines(before: &str, after: &str, layout: Layout) -> App {
     app.preferences.settings.line_numbers = layout.line_numbers;
     app.panels[0].text = format!("same\n{before}\nend\n");
     app.panels[1].text = format!("same\n{after}\nend\n");
+    app.panels[1].language = Some(language.into());
     let ctx = diff_test_context(&app);
     let pass = |app: &mut App| {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(layout.width, 480.0));
@@ -146,16 +151,16 @@ fn a_diff_is_searched_in_the_columns_it_was_drawn_with() {
     assert_eq!(search(&app), places);
 }
 
-/// delta marks only what makes the heart an emoji, and measures each part by itself. That moves
-/// the right half, where it has broken the line.
+/// In TOML delta gives the digit in the first line a colour of its own, and measures it and
+/// what makes it an emoji by themselves. That moves the right half, where it has broken the line.
 #[test]
-fn a_broken_line_is_found_beside_a_character_that_is_marked_in_part() {
+fn a_broken_line_is_found_beside_a_character_in_two_colours() {
     let text = |letters: &[char]| letters.iter().collect::<String>();
     let (same, more) = (text(&letters(1, 0, 30)), letters(1, 300, 30));
     let layout = Layout { line_numbers: true, formats: OWN, width: 716.0 };
-    let app = app_with_lines(&format!("❤\u{fe0f} {same}"), &format!("❤ {same} {}", text(&more)), layout);
+    let app = app_with_code(&format!("1\u{fe0f}\u{20e3} {same}"), &format!("1 {same} {}", text(&more)), "toml", layout);
     let (prepared, diff, options) = (app.prepared.as_ref().unwrap(), app.shown_diff().unwrap(), app.effective_options());
-    assert!(diff.lines.iter().flat_map(|line| &line.spans).any(|span| span.text.starts_with('\u{fe0f}')), "it is marked in part");
+    assert!(diff.lines.iter().flat_map(|line| &line.spans).any(|span| span.text.starts_with('\u{fe0f}')), "it has one colour");
     let drawn = rows(diff);
     let row_of = |letter: char| drawn.iter().position(|row| row.contains(letter)).unwrap();
     let mut broken = 0;

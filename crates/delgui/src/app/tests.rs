@@ -36,7 +36,7 @@ use super::merge_session::Unfinished;
 use super::settings_view::shell_quote;
 use super::*;
 use crate::settings::ThemeChoice;
-use delgui_core::delta::{IgnoreRules, Whitespace};
+use delgui_core::delta::{Granularity, IgnoreRules, Whitespace};
 use std::collections::HashMap;
 
 fn test_delta() -> Delta {

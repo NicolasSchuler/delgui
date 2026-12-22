@@ -145,9 +145,9 @@ fn describe_whitespace(whitespace: Whitespace) -> &'static str {
 fn describe_granularity(granularity: Granularity) -> &'static str {
     match granularity {
         Granularity::Character => {
-            "Only the characters that actually differ are picked out, because a difference of one character is the one a reader is most likely to miss. delta's `--word-diff-regex=.`."
+            "Only the characters that actually differ are picked out, because a difference of one character is the one a reader is most likely to miss. An emoji is one character, and so is a letter with its accents. delta's `--word-diff-regex` with a pattern that matches nothing, which leaves every character to itself."
         }
-        Granularity::Word => "A word that differs is marked whole. delta's default, `--word-diff-regex=\\w+`.",
+        Granularity::Word => "A word that differs is marked whole, as delta does by default. Its own pattern, `\\w+`, also matches the invisible parts of an emoji, so delgui states one that does not.",
         Granularity::Line => {
             "Nothing is picked out within a line: removed and added lines are coloured as wholes, the way `diff` has always looked. delta's `--max-line-distance=0`."
         }
@@ -292,6 +292,8 @@ fn pipeline(options: &Options) -> String {
     let mut delta = String::from("  | delta");
     let mut column = delta.chars().count();
     for arg in options.to_args() {
+        // A shell takes a pattern for the names of files.
+        let arg = if arg.contains(['[', '\\']) { format!("'{arg}'") } else { arg };
         let width = arg.chars().count();
         if column + 1 + width > COLUMNS {
             delta.push_str(" \\\n");
@@ -1096,7 +1098,7 @@ pub fn reference() -> String {
     );
     d.push_str("| `--syntax-theme=NAME` | The Syntax theme setting, when one is chosen, or delta's default in place of an [inherited theme](#syntax) that does not suit the window. |\n");
     d.push_str("| `--default-language=NAME` | The syntax chip of the candidate on screen, or else the baseline's, when either has one. delta infers syntax from the right-hand file name, and panels reach it as `/dev/fd/N` snapshots with no name to infer from, so this is always what decides the syntax. |\n");
-    d.push_str("| `--word-diff-regex=.` | The Highlight setting: `--word-diff-regex=.`, `--word-diff-regex=\\w+` or `--max-line-distance=0`. The two flags are independent in delta: `--max-line-distance` decides whether a removed and added pair is refined at all, `--word-diff-regex` what a token is. Each choice states only the one that defines it, so a `max-line-distance` set in your own gitconfig keeps working. ");
+    d.push_str("| `--word-diff-regex=[^\\s\\S]` | The Highlight setting: `--word-diff-regex=[^\\s\\S]` for characters, `--word-diff-regex=[^\\W\\p{M}\\p{Join_Control}]\\w*` for words or `--max-line-distance=0` for whole lines. The two flags are independent in delta: `--max-line-distance` decides whether a removed and added pair is refined at all, `--word-diff-regex` what a token is. Each choice states only the one that defines it, so a `max-line-distance` set in your own gitconfig keeps working. ");
     // A bar would end the table cell.
     let _ = writeln!(d, "Changed lines that are [too long](#delta) for either pattern get `--word-diff-regex={}`. |", LONG_LINE_TOKENS.replace('|', "\\|"));
     d.push_str("| `--features=` | The ticked feature presets, separated by spaces. Passed even when empty, so that unticking everything genuinely disables them: without it, `delta.features` would apply. Left out when gitconfig is off and nothing is ticked. |\n");
@@ -1348,6 +1350,16 @@ mod tests {
         for flag in ["--side-by-side", "--hunk-label=", "--dark"] {
             assert!(printed.contains(flag), "{flag} is missing from the documented pipeline");
         }
+    }
+
+    /// Someone will paste it to see what delta makes of it.
+    #[test]
+    fn a_shell_reads_the_documented_pipeline_as_it_is_meant() {
+        let options = documented_options(&Settings::default());
+        let printed = pipeline(&options);
+        let (_, arguments) = printed.split_once("| delta").expect("delta comes second");
+        let shell = std::process::Command::new("sh").args(["-c", &format!("printf '%s\\n' {arguments}")]).output().unwrap();
+        assert_eq!(String::from_utf8(shell.stdout).unwrap().lines().collect::<Vec<_>>(), options.to_args());
     }
 
     /// `--help` and the reference print the same Git recipe, from one constant,

@@ -8,7 +8,7 @@ mod common;
 
 use common::under_gitconfig;
 use delgui_core::ansi::{self, Color, Line};
-use delgui_core::comparison::{HunkUnavailable, Mode, compare};
+use delgui_core::comparison::{HunkUnavailable, Mode, WITHOUT_SYNTAX, compare};
 use delgui_core::delta::{
     Appearance, Cancel, Delta, DeltaError, Granularity, IgnoreRules, Input, Options, Whitespace,
 };
@@ -424,6 +424,72 @@ fn granularity_narrows_what_is_emphasized() {
         render(Granularity::Line).is_empty(),
         "whole-line colouring picks nothing out inside the line",
     );
+}
+
+/// Text that fills more than one row of the half it is in.
+const TOO_LONG: &str = " and so on until the line is far too long for one half of the window";
+
+/// To a reader an emoji made of several, or a letter with its accents, is one
+/// character. If delta takes it for more it marks half of it, and side by side it
+/// panics on the line as soon as that has to be broken.
+#[test]
+fn a_character_is_marked_whole_and_leaves_a_long_line_readable() {
+    let pairs = [
+        ("❤\u{fe0f}", "❤"), ("✔\u{fe0f}", "✖\u{fe0f}"), ("👩\u{200d}💻", "👨\u{200d}💻"), ("👍", "👍🏽"), ("🇩🇪", "🇩🇰"),
+        ("1\u{fe0f}\u{20e3}", "2\u{fe0f}\u{20e3}"), ("👨\u{200d}👩\u{200d}👧", "👨\u{200d}👩\u{200d}👦"), ("e\u{301}", "e\u{300}"),
+    ];
+    par_for_each(&pairs, |&(old, new)| {
+        let side = |character: &str| Input::new(format!("so {character}, {TOO_LONG}\n"));
+        for granularity in [Granularity::Character, Granularity::Word] {
+            for side_by_side in [false, true] {
+                let opts = Options { granularity, side_by_side, width: 80, inherit_gitconfig: false, ..Options::default() };
+                let drawn = compare(delta(), &side(old), &side(new), &opts, Mode::Read, &Cancel::default())
+                    .unwrap_or_else(|error| panic!("{old} to {new}, {granularity:?}, {side_by_side}: {error}"));
+                assert_eq!(drawn.warnings, Vec::<String>::new());
+                assert!(!side_by_side || drawn.lines.len() > 2, "the line is not broken");
+                for character in [old, new] {
+                    let is_whole = |line: &Line| line.spans.iter().any(|span| span.text == character);
+                    assert!(drawn.lines.iter().any(is_whole), "{character:?} is not marked by itself: {:?}", drawn.lines);
+                }
+            }
+        }
+    });
+}
+
+/// delta 0.25 gives the end of an emoji in a template string a colour of its own,
+/// and then panics on a line that it has to break.
+#[test]
+fn a_comparison_is_drawn_without_syntax_colours_if_delta_crashes_over_them() {
+    let side = |end: &str| Input::new(format!("const done = `✔\u{fe0f} built{TOO_LONG} {end}`;\n"));
+    let opts = Options {
+        side_by_side: true, width: 80, default_language: Some("js".into()), inherit_gitconfig: false, ..Options::default()
+    };
+    let read = |delta: &Delta, opts: &Options| compare(delta, &side("one"), &side("two"), opts, Mode::Read, &Cancel::default());
+    let text = |lines: &[Line]| lines.iter().map(|line| line.plain_text() + "\n").collect::<String>();
+    let colours = |lines: &[Line]| lines.iter().flat_map(|line| &line.spans).filter(|span| span.style.fg.is_some()).count();
+    let plain = read(delta(), &Options { syntax_theme: Some("none".into()), ..opts.clone() }).unwrap();
+    assert!(plain.lines.len() > 2, "the line is not broken: {}", text(&plain.lines));
+
+    let drawn = read(delta(), &opts).unwrap();
+    assert_eq!(text(&drawn.lines), text(&plain.lines));
+    // A delta that no longer crashes keeps the colours, and has nothing to warn about.
+    assert_eq!(drawn.warnings.is_empty(), colours(&drawn.lines) > colours(&plain.lines), "{:?}", drawn.warnings);
+
+    // One that crashes for certain, and one that nothing helps.
+    let dir = unique_test_dir("panics");
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = Delta { path: dir.join("delta"), ..delta().clone() };
+    let panics = "cat >/dev/null; echo 'delta panicked at paint.rs' >&2; exit 101";
+    write_executable(&d.path, &format!("#!/bin/sh\ncase \"$*\" in *--syntax-theme=none*) exec delta \"$@\" ;; esac\n{panics}\n"));
+    let drawn = read(&d, &opts).unwrap();
+    assert_eq!(drawn.warnings, [WITHOUT_SYNTAX]);
+    assert_eq!(drawn.lines, plain.lines);
+    write_executable(&d.path, &format!("#!/bin/sh\n{panics}\n"));
+    match read(&d, &opts) {
+        Err(DeltaError::Refused { code: Some(101), message }) => assert_eq!(message, "delta panicked at paint.rs"),
+        other => panic!("{other:?}"),
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Render every mode in `all_modes()` once per test binary, shared by the

@@ -89,6 +89,12 @@ Settings to leave out the unchanged lines, or compare smaller inputs." Larger in
 can still run out. Set Settings › Differences › **Show** to **Differences only**, or compare smaller
 pieces, then press **Compare** (<kbd>⌘Enter</kbd> or <kbd>Ctrl+Enter</kbd>).
 
+## … it crashed over the syntax colours of a long line
+
+In some languages delta 0.25 colours the parts of an emoji separately, and it can then crash where
+it has to break the line. delgui draws such a comparison again without syntax colours, and says so
+above it. To get them back, turn off **Wrap** or **Side by side** in the toolbar.
+
 ## Pasted text is not highlighted
 
 delta picks a syntax from a file name, and pasted text has none, so delgui guesses from the

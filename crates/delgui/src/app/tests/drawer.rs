@@ -2,7 +2,6 @@
 //! way back to the defaults, what is off while a result is built, and where Esc and
 //! the keyboard go.
 
-use delgui_core::delta::Granularity;
 use egui::Modifiers;
 use egui::accesskit::Role;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};

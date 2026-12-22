@@ -932,14 +932,17 @@ impl IgnoreRules {
 /// `Character` marks `i`, `Word` marks `hi`, and `Line` marks neither -- the
 /// whole line carries the plain removed background and nothing inside it is
 /// picked out. `granularity_narrows_what_is_emphasized` pins exactly that.
+///
+/// None of them marks a part of what a reader takes for one character, such as
+/// an emoji made of several, or a letter with its accents.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Granularity {
     /// One character is one token, so only the characters that actually differ
-    /// are marked. The finest delta can draw, and the default: a one-character
-    /// change is the one a reader is most likely to miss.
+    /// are marked. The default: a one-character change is the one a reader is
+    /// most likely to miss.
     #[default]
     Character,
-    /// delta's own default: `\w+`, so a changed word is marked whole.
+    /// A changed word is marked whole, as delta does by itself.
     Word,
     /// No within-line diff at all. The removed and added lines are coloured as
     /// wholes, which is what `diff` has always looked like.
@@ -960,8 +963,14 @@ impl Granularity {
             // Stated rather than left to delta, for the reason every other
             // default here is stated: a `[delta]` section can set it, and then
             // the control would silently do nothing.
-            Self::Character => "--word-diff-regex=.",
-            Self::Word => "--word-diff-regex=\\w+",
+            //
+            // delta compares what its pattern leaves over by character, as a
+            // reader counts them, so this one matches nothing. A `.` would make a
+            // token of every code point, and mark half an emoji.
+            Self::Character => r"--word-diff-regex=[^\s\S]",
+            // delta's `\w+`, except that no word begins with an accent or a joiner.
+            // Those belong to the character before them, and an emoji has some.
+            Self::Word => r"--word-diff-regex=[^\W\p{M}\p{Join_Control}]\w*",
             Self::Line => "--max-line-distance=0",
         }
     }
@@ -1550,8 +1559,8 @@ mod tests {
         };
         let distance = |args: &[String]| args.iter().any(|a| a.starts_with("--max-line-distance"));
 
-        assert!(args(Granularity::Character).contains(&"--word-diff-regex=.".to_owned()));
-        assert!(args(Granularity::Word).contains(&"--word-diff-regex=\\w+".to_owned()));
+        assert!(args(Granularity::Character).contains(&r"--word-diff-regex=[^\s\S]".to_owned()));
+        assert!(args(Granularity::Word).contains(&r"--word-diff-regex=[^\W\p{M}\p{Join_Control}]\w*".to_owned()));
         assert!(args(Granularity::Line).contains(&"--max-line-distance=0".to_owned()));
         assert!(!distance(&args(Granularity::Character)));
         assert!(!distance(&args(Granularity::Word)));

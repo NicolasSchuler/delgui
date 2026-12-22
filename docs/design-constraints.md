@@ -79,6 +79,12 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   Lines too long to compare by character get `LONG_LINE_TOKENS`: delta 0.18 fills a table of every
   token against every other, gigabytes of it for one long table row, and newer versions give up on
   too many tokens and mark nothing.
+- **What delta compares never ends inside a character.** Side by side, delta breaks a long line once
+  by the colours of its syntax and once by its changes, and panics if a boundary inside an emoji
+  makes the two disagree. A `--word-diff-regex` of `.` or `\w+` puts boundaries there, so
+  `Granularity` and `LONG_LINE_TOKENS` state patterns that do not. The syntax can still do it, as in a
+  JavaScript template string. So after a panic `comparison::compare` draws once more without
+  syntax colours, and says so in `Comparison::warnings` (`research.md` §19).
 - **`ESC[K` (`Line::fill_to_eol`) must be honoured.** It is how a diff background reaches the right
   edge; ignoring it gives ragged backgrounds, the most visible way to get delta wrong.
 - **Width is a column count, not pixels.** delta lays out against `--width`, so the UI converts
@@ -157,8 +163,8 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   by the columns it counts, two for `中` and none for an accent, and hardly any font draws them that
   wide. So `grid::Cells` moves the characters of a shaped row to their columns, and draws colours,
   underlines and box-drawing lines from column to column. delta measures every span by itself, and a
-  highlight can end inside an emoji, so whoever looks for a column needs the spans as well as the
-  text. A row of plain ASCII is on its columns already, up to a length where epaint's rounding shows,
+  syntax can colour the parts of an emoji differently, so whoever looks for a column needs the spans
+  as well as the text. A row of plain ASCII is on its columns already, up to a length where epaint's rounding shows,
   and is left alone, which is what keeps shaping cheap. The panels are drawn by egui, with one thing
   in common: a tab is as wide as `Options::tab_width` says. `research.md` §23 has the measurements.
 - **A row has one glyph for each of its characters, from left to right.** Selecting, copying and

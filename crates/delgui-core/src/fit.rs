@@ -54,9 +54,11 @@ pub const MAX_LINE_LENGTH: u32 = 2 * MIN_LINE_LENGTH;
 /// its `--word-diff-regex`: each word together with what follows it.
 ///
 /// delta's own `\w+` leaves every comma and space a token of its own, and a row
-/// of single digits then has as many tokens as characters. Here every token but
-/// the last has two characters or more.
-pub const LONG_LINE_TOKENS: &str = r"\w+\W*|\W+";
+/// of single digits then has as many tokens as characters. Here every token
+/// between the first and the last has two characters or more. As with
+/// [`Granularity::Word`](crate::delta::Granularity::Word), none begins with an
+/// accent or a joiner.
+pub const LONG_LINE_TOKENS: &str = r"[^\W\p{M}\p{Join_Control}]\w*[\W\p{M}\p{Join_Control}]*|[\W\p{M}\p{Join_Control}]+";
 
 /// Columns beyond [`MIN_LINE_LENGTH`] that all lines of a patch may take
 /// together in one column.

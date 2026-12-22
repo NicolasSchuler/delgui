@@ -498,6 +498,23 @@ in their gitconfig on purpose, and it is not what the control is about. The coro
 gitconfig `max-line-distance = 0` leaves the control nothing to size — the same way any other
 inherited `[delta]` key wins, and only while gitconfig inheritance is on to say so.
 
+**No token may end inside a character.** Measured on 2026-12-22 with delta 0.25.0. What the pattern
+does not match is compared by character, as a reader counts them (`graphemes` in `edits.rs`, in
+0.18.2 as well). `.` matches everything but the end of a line, so every skin tone, joiner and accent
+was a token of its own, and with `\w+` so is the invisible end of `✔️`. The mark on half an emoji is
+the lesser harm. Side by side, delta breaks a long line twice, by the colours of its syntax and by its
+changes, and a boundary inside a character can make it break the two at different places. Then it
+panics, with exit status 101 and "String mismatch encountered while superimposing style sections".
+
+Of 500 random pairs of three long lines, code in eleven languages with emoji and words of nine
+scripts anywhere in it, 338 ended that way with `.` and 300 with `\w+`. With `[^\s\S]`, which matches
+nothing, and `\w+` without accents and joiners at its beginning, 188 did. There the boundary is one
+of the syntax: the digit of `1️⃣` is a number in TOML and JSON, and a JavaScript template string is cut
+inside most emoji that consist of several characters, although both parts then get the same colour.
+Without syntax colours none of 700 such pairs panicked with either pattern. In text without such
+characters nothing changes: 150 random pairs, and twelve with every kind of line ending, gave the
+same bytes with `.` and with `[^\s\S]`.
+
 Character granularity is the default. A one-character change — a `<` that became `<=`, one letter
 in an identifier — is the one a reader is most likely to miss, and word granularity hides it inside
 a marked word that looks like any other marked word.
@@ -745,8 +762,8 @@ below each other. What counts is the number of tokens, and `--word-diff-regex` d
 | minified code | 3,250 | 5,500 | 16,000 |
 | digits and commas | 3,250 | 3,250 | 6,250 |
 
-Hence `LONG_LINE_TOKENS`, a word with what follows it. No token but the last is shorter than two
-characters, so a line of 6,000 never has more of them than one of 3,000 has characters. At that
+Hence `LONG_LINE_TOKENS`, a word with what follows it. Only the first and the last token can be
+shorter than two characters, so a line of 6,000 has no more of them than one of 3,000 has. At that
 length 0.18.2 has no more to do than at its own limit, 0.25.0 still marks everything that changed,
 and neither depends on what the line holds. That makes 6,000 the cap, and 3,000 × 3,000 characters,
 tabs counted as the spaces they become, the size from which a pair is compared this way.
