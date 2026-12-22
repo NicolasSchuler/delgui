@@ -811,8 +811,8 @@ impl Appearance {
 
     /// The syntax theme delta uses on this background when none is named.
     ///
-    /// Only when none is named: a name it does not know gets the dark one of
-    /// these on either background.
+    /// Only when none is named: what it uses for a name it does not know is
+    /// the same on either background.
     pub fn default_syntax_theme(self) -> &'static str {
         match self {
             Self::Dark => "Monokai Extended",

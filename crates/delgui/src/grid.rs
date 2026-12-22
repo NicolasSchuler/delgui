@@ -530,8 +530,8 @@ fn pieces(row: &str) -> impl Iterator<Item = Piece<'_>> {
 /// The pieces of `row`, which consists of `spans`, and the columns delta counts
 /// for each.
 ///
-/// delta measures every span by itself. An emoji that a highlight cuts in two
-/// takes the columns of both parts, but is still drawn as one.
+/// delta measures every span by itself. An emoji that two colours share takes
+/// the columns of both parts, but is still drawn as one.
 fn counted<'a>(row: &'a str, spans: impl IntoIterator<Item = &'a str>) -> impl Iterator<Item = (Piece<'a>, usize)> {
     let mut spans = spans.into_iter().map(str::len);
     // How much is left of the span that the last piece ended in.
@@ -1189,7 +1189,8 @@ mod tests {
     }
 
     /// delta measures each span by itself. One that ends inside an emoji makes the
-    /// line longer or shorter than the whole emoji would.
+    /// line longer or shorter than the whole emoji would. Syntax colours can do
+    /// that, and any `word-diff-regex` that matches a part of one.
     #[test]
     fn a_character_that_a_highlight_cuts_takes_the_columns_of_its_parts() {
         let cases: [(&Parts, &str); 11] = [

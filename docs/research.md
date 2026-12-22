@@ -216,7 +216,8 @@ a gitconfig that names colours (`--minus-style "normal red"` emits `SGR 41`), so
 all sixteen -- but index 4 is the one that has to agree with the app's accent.
 
 **A theme delta does not know is replaced by its dark default, under `--light` too**: exit 0, one
-line on stderr. Names are case-sensitive. Contrast of ordinary code against the unchanged
+line on stderr. (0.18.2 on a Mac goes by the system's appearance instead, whatever `--dark` or
+`--light` says.) Names are case-sensitive. Contrast of ordinary code against the unchanged
 background, with the theme as asked for and with delta's default for that background:
 
 | window | theme asked for | as asked | delta's default |
@@ -786,15 +787,19 @@ for a character shows in where it puts the `│` after it:
 | accents, vowel signs, joiners, U+200B, U+FEFF | 0 |
 | a sequence: `👍🏽`, `👨‍👩‍👧`, `🏃‍♀️`, `🇩🇪`, `1️⃣`, `❤️` | 2 in all |
 
-These are the numbers of the `unicode-width` crate, which the app uses as well. The oldest delta that
-is supported was not tried: 0.18.2 is built with an older version of that crate, which should count
-the parts of a sequence one by one.
+These are the numbers of the `unicode-width` crate, which the app uses as well. delta 0.18.2, the
+oldest that is supported, is built with an older version of it. Of the characters above it differs
+in the sequences of two emoji and more: it adds up their parts, 4 columns for `👍🏽` and `👩‍💻`. The
+app does not follow it there, so with that version the right half of such a row starts two columns
+too far left. Nor does it in one column, where a tab is one column of `--max-line-length` to 0.25.0
+and none to 0.18.2.
 
-**delta measures each span by itself.** A highlight that covers a part of a sequence makes the line
-wider or narrower than its text is. Where `👩‍💻` has become `👨‍💻`, only the first of its two emoji is
-marked, and each counts for itself: 4 columns. Where `✔️` has become `✖️`, the mark ends before the
-invisible character that makes it an emoji: 1 column. So a column can only be found with the spans,
-not in the text of a row alone.
+**delta measures each span by itself.** A colour that covers a part of a sequence makes the line wider
+or narrower than its text is. In TOML and JSON the digit of `1️⃣` is a number for the syntax, and its
+colour ends before the invisible characters that make it an emoji: 1 column instead of 2. A highlight
+did the same as long as delta compared by code point (§19): of a `👩‍💻` that had become `👨‍💻`, only the
+first of its two emoji was marked, and each counted for itself. So a column can only be found with
+the spans, not in the text of a row alone.
 
 **Hardly any font keeps to that.** The bundled `😀` is 2.11 columns wide, `★` is 1.66, and a character
 that no font has is a box of its own width. Of the CJK fonts in §14 only the one made for terminals is

@@ -1420,7 +1420,7 @@ fn what_the_user_configured_is_not_overridden() {
 }
 
 /// What a theme that does not fit the window is replaced with. An unknown name
-/// is no way to get there: delta answers it with the dark one on either ground.
+/// is no way to get there: delta answers it with the same theme on either ground.
 #[test]
 fn the_default_theme_is_the_one_delta_picks_for_the_background() {
     let (left, right) = buffers();
@@ -1433,8 +1433,10 @@ fn the_default_theme_is_the_one_delta_picks_for_the_background() {
     }).unwrap();
     for appearance in [Appearance::Dark, Appearance::Light] {
         assert!(draw(appearance, None) == draw(appearance, Some(appearance.default_syntax_theme())), "{appearance:?}");
-        assert!(draw(appearance, Some("no-such-theme")) == draw(appearance, Some("Monokai Extended")), "{appearance:?}");
     }
+    // Which one that is depends on the version, and for 0.18 on a Mac on the system's own appearance.
+    let suits = |appearance| draw(appearance, Some("no-such-theme")) == draw(appearance, None);
+    assert!(!suits(Appearance::Dark) || !suits(Appearance::Light));
 }
 
 #[test]

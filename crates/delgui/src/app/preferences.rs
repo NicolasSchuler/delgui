@@ -134,7 +134,7 @@ pub(super) enum ThemeFit {
     Fits,
     /// Made for the other background: a dark one in a light window or the reverse.
     OtherBackground,
-    /// delta does not know it, and would use its dark default in either window.
+    /// delta does not know it, and would use the same other one in either window.
     Unknown,
 }
 
