@@ -90,6 +90,7 @@ pub(crate) enum Tag {
     Following,
     FollowPaused,
     ChangedOnDisk,
+    RemovedOnDisk,
     ReloadFailed,
     NotText,
 }
@@ -97,8 +98,15 @@ pub(crate) enum Tag {
 impl Tag {
     /// In the order they are drawn in. One that is missing here is never used, which
     /// the compiler reports.
-    pub(crate) const ALL: [Self; 7] = [
-        Self::Baseline, Self::Edited, Self::Following, Self::FollowPaused, Self::ChangedOnDisk, Self::ReloadFailed, Self::NotText,
+    pub(crate) const ALL: [Self; 8] = [
+        Self::Baseline,
+        Self::Edited,
+        Self::Following,
+        Self::FollowPaused,
+        Self::ChangedOnDisk,
+        Self::RemovedOnDisk,
+        Self::ReloadFailed,
+        Self::NotText,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -108,6 +116,7 @@ impl Tag {
             Self::Following => "following",
             Self::FollowPaused => "follow paused",
             Self::ChangedOnDisk => "changed on disk",
+            Self::RemovedOnDisk => "removed on disk",
             Self::ReloadFailed => "reload failed",
             Self::NotText => "not text",
         }
@@ -124,6 +133,9 @@ impl Tag {
             }
             Self::ChangedOnDisk => {
                 "The file was written to after you edited this panel. Your text is what gets compared; Discard my edits loads the newer file."
+            }
+            Self::RemovedOnDisk => {
+                "The file was removed or is no longer reachable while you edited this panel. Your text here may be the only copy left."
             }
             // The header has the reason at hand and says that instead.
             Self::ReloadFailed => {
@@ -173,6 +185,9 @@ pub(super) struct Panel {
     /// this a paused panel still in step with its file and one that is not look
     /// the same.
     pub(super) changed_on_disk: bool,
+    /// The followed file disappeared while this panel was edited, so Discard my
+    /// edits cannot load a newer file and this buffer may be the last copy.
+    pub(super) removed_on_disk: bool,
     /// The name of the file Git handed over for this side of a difftool pair,
     /// when its bytes are not text -- an image, say. The panel keeps its label
     /// so the window still names the file, and the pair is never rendered: the
@@ -230,6 +245,7 @@ impl Panel {
             disk_stale: None,
             loaded: None,
             changed_on_disk: false,
+            removed_on_disk: false,
             not_text: None,
             result: false,
             saved_to: None,
@@ -350,6 +366,12 @@ impl Panel {
         self.path.is_some() || self.saved_to.is_some()
     }
 
+    /// The input file bound to this panel, including a non-text Git difftool
+    /// source so saving a result cannot overwrite it.
+    pub(super) fn input_path(&self) -> Option<&Path> {
+        self.path.as_deref().or(self.git_diff_source.as_deref())
+    }
+
     /// Free to be filled by a paste or a dropped file.
     ///
     /// A result panel never is, however empty it looks: `--paste`, the global
@@ -402,6 +424,7 @@ impl Panel {
             Tag::Following => self.watch && !self.edited && self.disk_stale.is_none(),
             Tag::FollowPaused => self.watch && self.edited,
             Tag::ChangedOnDisk => self.watch && self.edited && self.changed_on_disk,
+            Tag::RemovedOnDisk => self.watch && self.edited && self.removed_on_disk,
             Tag::ReloadFailed => self.disk_stale.is_some(),
             Tag::NotText => self.not_text.is_some(),
         })
@@ -421,17 +444,22 @@ impl Panel {
         // Reported rather than swallowed: `unwrap_or_default` here produced a
         // panel that looked empty but still handed delta the real file, so the
         // panel and the diff disagreed about what was being compared.
+        // Snapshot the stamp *before* reading so a concurrent write looks
+        // changed rather than already loaded.
+        let stamp = saved_file_stamp(&path);
         let text = read_panel_text(&path)?;
-        self.hold(path, text);
+        self.hold(path, text, stamp);
         Ok(())
     }
 
     /// Become the file at `path`, whose text has just been read.
-    fn hold(&mut self, path: PathBuf, text: String) {
+    fn hold(&mut self, path: PathBuf, text: String, stamp: Option<SavedFileStamp>) {
         self.id = DocumentId::new();
         self.text = text;
-        self.loaded = saved_file_stamp(&path);
+        self.loaded = stamp;
         self.changed_on_disk = false;
+        self.removed_on_disk = false;
+        self.pasted.clear();
         self.path = Some(path);
         self.git_diff_label = None;
         self.git_diff_source = None;
@@ -458,8 +486,9 @@ impl Panel {
             // match the index. Only the comparison direction is unambiguous.
             let role = if side == 0 { "Before" } else { "After" };
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let stamp = saved_file_stamp(&path);
             match read_panel_text(&path) {
-                Ok(text) => self.hold(path, text),
+                Ok(text) => self.hold(path, text, stamp),
                 // Still Git's file and still changed, so it keeps its label. It
                 // used to fall through as an error, which left two panels
                 // reading "Empty" under the first-run text -- an image looked
@@ -482,6 +511,7 @@ impl Panel {
         let Some(path) = self.path.clone() else {
             return Reload::Same;
         };
+        let stamp = saved_file_stamp(&path);
         let text = match read_panel_text(&path) {
             Ok(text) => text,
             Err(reason) => {
@@ -498,8 +528,9 @@ impl Panel {
             self.resniff();
         }
         let refresh = replaced || self.disk_stale.is_some();
-        self.loaded = saved_file_stamp(&path);
+        self.loaded = stamp;
         self.changed_on_disk = false;
+        self.removed_on_disk = false;
         self.edited = false;
         self.disk_stale = None;
         if refresh { Reload::Changed } else { Reload::Same }
@@ -527,6 +558,7 @@ impl Panel {
         if !self.edited {
             self.loaded = matching_stamp;
             self.changed_on_disk = false;
+            self.removed_on_disk = false;
         }
     }
 

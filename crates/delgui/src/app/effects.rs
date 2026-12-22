@@ -101,12 +101,15 @@ impl Original {
         let undisputed = merge::undisputed(result, candidate, conflicts);
         let takes = differences.iter().map(|hunk| {
             let effect = merge::effect(hunk, own, made);
+            let disputed = versions.is_some_and(|versions| versions.changes().conflict_at(hunk, own, made).is_some());
             Taking {
                 effect,
                 replaces: versions.filter(|_| effect == Effect::Contested)
                     .and_then(|versions| versions.author(&merge::replaced(hunk, own, made), &lines)),
-                disputed: versions.is_some_and(|versions| versions.changes().conflict_at(hunk, own, made).is_some()),
-                included: effect != Effect::RestoresOriginal && undisputed.iter().any(|change| merge::shares_lines(change, hunk)),
+                disputed,
+                included: effect == Effect::OwnChange
+                    && !disputed
+                    && undisputed.iter().any(|change| merge::shares_lines(change, hunk)),
             }
         }).collect();
         Effects { takes, undisputed, lacks: versions.map(|versions| versions.changes().outstanding(since_seed, made).into()) }

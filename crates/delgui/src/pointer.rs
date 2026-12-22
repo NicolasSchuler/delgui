@@ -6,11 +6,30 @@
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSWindow};
 
+/// Result of querying `AppKit` for the pointer during a drag.
+pub(super) enum Found {
+    At(egui::Pos2),
+    Outside,
+    Unknown,
+}
+
 /// The pointer, in points from the top left corner of the window's contents.
-/// `None` if it is somewhere else.
-pub(super) fn in_window() -> Option<egui::Pos2> {
-    let app = NSApplication::sharedApplication(MainThreadMarker::new()?);
-    app.windows().iter().filter(|window| window.isVisible() && window.canBecomeMainWindow()).find_map(|window| locate(&window))
+/// Returns [`Found::Outside`] when a visible window exists and the pointer is
+/// outside its content view (for example over the title bar), or
+/// [`Found::Unknown`] if no visible main window can be queried.
+pub(super) fn in_window() -> Found {
+    let Some(main) = MainThreadMarker::new() else {
+        return Found::Unknown;
+    };
+    let app = NSApplication::sharedApplication(main);
+    let mut saw_window = false;
+    for window in app.windows().iter().filter(|window| window.isVisible() && window.canBecomeMainWindow()) {
+        saw_window = true;
+        if let Some(pos) = locate(&window) {
+            return Found::At(pos);
+        }
+    }
+    if saw_window { Found::Outside } else { Found::Unknown }
 }
 
 fn locate(window: &NSWindow) -> Option<egui::Pos2> {

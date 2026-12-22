@@ -93,7 +93,7 @@ fn describe_flag(flag: &str) -> Option<(&'static str, &'static str)> {
 /// documented before it compiles.
 fn describe_action(action: Action) -> &'static str {
     match action {
-        Action::OpenFile => "Fills an empty panel first, or replaces the candidate. Select an input tab first if you’re building a result.",
+        Action::OpenFile => "Fills the focused panel if empty, then the first empty panel, or replaces the candidate. Select an input tab first if you’re building a result.",
         Action::CloseWindow | Action::Quit => "Asks first if you would lose [work you did here](privacy.md#before-closing-the-window).",
         Action::Compare => "Reloads untouched files. Use this for [large inputs](#limits).",
         Action::Find => "Searches [visible diff text](comparing.md#finding-text) with case-sensitive matching.",
@@ -719,7 +719,7 @@ pub fn reference() -> String {
          - the panels to start over from, and **Start empty**. Under `--mergetool`, also **What Git \
          merged by itself**\n\
          - **Stop building**, which puts the take controls away and keeps the text\n\
-         - **Remove the result panel**, when there are more than two panels\n\n\
+         - **Remove the result panel**, when there are more than two panels outside a Git merge\n\n\
          Under `--mergetool` there is also **Save and return to Git**, in the menu if the window is \
          small.\n\n\
          Above each difference in the diff is a button that copies the candidate’s lines into the \
@@ -770,7 +770,7 @@ pub fn reference() -> String {
         d,
         "\nOptions may appear between files until `--`. An unknown option such as `--wach`, including \
          a `--flag=value` spelling, is named on stderr and delgui exits with status 2. \
-         `--mergetool` takes exactly four paths and cannot follow other files or `--paste`.\n\n\
+         `--mergetool` takes exactly four paths and cannot follow other files, `--paste` or `--combine`.\n\n\
          In an ordinary comparison, files fill panels from the first empty one, adding \
          panels as needed up to the limit of {}; files beyond it are not loaded and the window \
          names them. Each FILE must be a regular file of up to {}. A folder or a `<(command)` is \
@@ -1128,13 +1128,14 @@ pub fn reference() -> String {
     d.push_str("| `COLORTERM` | **Set to `truecolor`, always.** A GUI process inherits none, and without it delta silently drops from 24-bit to 256 colours — invisible until you compare with your terminal. |\n");
     d.push_str("| `TERM` | Set to `xterm-256color` only when unset. |\n");
     d.push_str("| `GIT_DIR`, `GIT_WORK_TREE`, `GIT_ATTR_SOURCE` | Removed for Git, which compares outside every repository. `git difftool` sets the first two. |\n");
-    d.push_str("| `GIT_TRACE` and every variable that starts with it | Removed unless it names a file by its full path. Git would write the trace where delgui reads error messages. |\n");
+    d.push_str("| `GIT_TRACE` and every variable that starts with it | Removed, always, so Git trace output cannot reach stdout or stderr. |\n");
     d.push_str("| `GIT_DIFF_OPTS` | Removed so the selected number of context lines takes effect. |\n");
     d.push_str("| `GIT_EXTERNAL_DIFF` | Removed, always. |\n");
     d.push_str("| `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*`, `GIT_CONFIG_VALUE_*` | Removed, always, so the launching environment cannot inject config into a diff of private content. |\n");
     d.push_str("| `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM` | Set to `/dev/null`, `/dev/null` and `1` only when gitconfig inheritance is off. delta ignores `GIT_CONFIG_GLOBAL`, but the diff step honours it. The list of presets comes from the files that delta reads, whatever these three say. |\n");
     d.push_str("| `BAT_THEME` | Read when discovering your configuration, for the [syntax theme](#syntax). Removed when gitconfig inheritance is off, because delta uses it even with `--no-gitconfig`. |\n");
-    d.push_str("| `DELTA_FEATURES` | Read when discovering your configuration — a leading `+` appends to `delta.features`, otherwise it replaces. Removed from child processes after discovery so it cannot override your selection. |\n\n");
+    d.push_str("| `DELTA_FEATURES` | Read when discovering your configuration — a leading `+` appends to `delta.features`, otherwise it replaces. Removed from child processes after discovery so it cannot override your selection. |\n");
+    d.push_str("| `DELTA_NAVIGATE`, `DELTA_EXPERIMENTAL_MAX_LINE_DISTANCE_FOR_NAIVELY_PAIRED_LINES` | Removed from child processes so environment overrides cannot alter delta's formatting or line matching. |\n\n");
     d.push_str("delgui has no environment variable of its own: the `DELGUI_` variables in its source are read only by its tests.\n\n");
 
     d.push_str("### Timings\n\n| what | value | why |\n| --- | --- | --- |\n");
@@ -1334,6 +1335,22 @@ mod tests {
         for a in [Appearance::Dark, Appearance::Light] {
             assert!(doc.contains(describe_appearance(a)), "{a:?} undocumented");
         }
+        for e in [
+            DeltaError::NotFound,
+            DeltaError::TooOld { found: String::new(), path: "".into() },
+            DeltaError::UnreadableVersion { output: String::new() },
+            DeltaError::Refused { code: None, message: String::new() },
+            DeltaError::GitNotFound,
+            DeltaError::GitTooOld { found: String::new(), path: "".into() },
+            DeltaError::GitRefused { code: None, message: String::new() },
+            DeltaError::TimedOut { program: "", after: PROCESS_LIMITS.timeout },
+            DeltaError::OutputTooLarge { program: "", stream: "", limit: 0 },
+            DeltaError::Cancelled,
+            DeltaError::Io(std::io::Error::other("")),
+        ] {
+            let (what, then) = describe_error(&e);
+            assert!(doc.contains(what) && doc.contains(then), "{e:?} undocumented");
+        }
     }
 
     /// The appendix used to print `Options::default()` -- core's defaults, with
@@ -1409,14 +1426,16 @@ mod tests {
     fn hand_written_docs_name_real_chords() {
         let root = root();
         let mut pages = vec![root.join("README.md")];
-        let mut docs: Vec<PathBuf> = std::fs::read_dir(root.join("docs"))
-            .expect("the docs folder")
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
-            .filter(|path| path.file_name() != Path::new(PATH).file_name())
-            .collect();
-        docs.sort();
-        pages.extend(docs);
+        for folder in [root.join("docs"), root.join("docs/qa")] {
+            let Ok(entries) = std::fs::read_dir(&folder) else { continue };
+            let mut docs: Vec<PathBuf> = entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+                .filter(|path| folder != root.join("docs") || path.file_name() != Path::new(PATH).file_name())
+                .collect();
+            docs.sort();
+            pages.extend(docs);
+        }
         let bindings = keys::bindings();
         let known = |chord: &str| {
             chord == "Esc"
@@ -1504,12 +1523,14 @@ mod tests {
 
         let mut crates = BTreeSet::new();
         let mut table = "";
-        for line in core_manifest.lines().filter(|line| !line.starts_with('#')) {
+        for line in core_manifest.lines().map(str::trim).filter(|line| !line.starts_with('#')) {
             if let Some(header) = line.strip_prefix('[') {
                 table = header.trim_end_matches(']');
                 // `[dependencies.serde]` is a table of its own.
-                crates.extend(table.split_once("dependencies.").map(|(_, name)| name.to_owned()));
-            } else if table.ends_with("dependencies") && !table.ends_with("dev-dependencies") {
+                if !table.contains("dev-dependencies") {
+                    crates.extend(table.split_once("dependencies.").map(|(_, name)| name.to_owned()));
+                }
+            } else if table.ends_with("dependencies") && !table.contains("dev-dependencies") {
                 crates.extend(line.split(['.', ' ', '=']).next().filter(|name| !name.is_empty()).map(str::to_owned));
             }
         }
@@ -1542,7 +1563,10 @@ mod tests {
         let (painters, harmless) = ([quoted(painters), part("Application views")].concat(), quoted(harmless));
         for module in sources.files().filter(|module| !painters.iter().any(|painter| painter == module)) {
             for name in sources.names(module) {
-                if let [first, item, ..] = &name[usize::from(name[0] == "eframe")..] && first == "egui" && !harmless.contains(item) {
+                if let [first, item, ..] = &name[usize::from(name[0] == "eframe")..]
+                    && (first == "egui" || first == "epaint")
+                    && !(first == "egui" && harmless.contains(item))
+                {
                     broken.push(format!("{module} uses {}", name.join("::")));
                 }
             }
@@ -1579,6 +1603,12 @@ mod tests {
             ("ansi", "fn planted() { ::std::process::exit(1) }", "ansi uses std::process::exit"),
             ("language", "use std::*;", "language uses std::*"),
             ("language", "extern crate libc; fn planted() { libc::getpid(); }", "language uses libc::getpid"),
+            ("language", "extern crate libc as c; fn planted() { c::getpid(); }", "language uses libc::getpid"),
+            ("fit", "use crate::comparison;", "fit uses delgui_core::comparison"),
+            ("ansi", "fn planted(a: i32) { let _ = a > ::std::fs::read(\"\").map(|_| 0).unwrap_or(0); }", "ansi uses std::fs::read"),
+            ("ansi", "/* outer /* inner */ */ fn planted() { crate::process::x(); }", "ansi uses delgui_core::process::x"),
+            ("merge", "#[cfg(test)] const PLANTED: bool = 1 < 2; fn real() { crate::process::x(); }", "merge uses delgui_core::process::x"),
+            ("app/files", "use epaint::Color32;", "app/files uses epaint::Color32"),
             ("keys", "pub(crate) use crate::app::App;", "keys uses delgui::app::App"),
             ("cli", "fn planted() { use super::app::{self}; app::title(0); }", "cli uses delgui::app::title"),
             ("app/files", "use super::RichText;", "app/files uses egui::RichText"),
@@ -1607,6 +1637,8 @@ mod tests {
             "const PLANTED: (char, char, &str) = ('\"', '\\'', \"crate::process::Cancel\");",
             "#[cfg(test)]\nmod planted { use crate::process::Cancel; }",
             "#[cfg(all(test, unix))]\npub(crate) fn planted<A: Into<(u8, u8)>, B>(_: A) -> Option<B> { crate::process::x(); None }",
+            "#[cfg(all(unix, test))]\npub(crate) fn planted() { crate::process::x(); }",
+            "/* outer /* inner */ crate::process::Cancel; */",
             "#[test]\n#[ignore = \"slow\"]\nfn planted() { crate::process::x(); }",
             "enum Planted { #[cfg(test)] A(crate::process::Cancel), #[cfg(test)] B(crate::process::Cancel) }",
         ] {

@@ -30,7 +30,7 @@ Open the shortcut list with `⌘/` on macOS, `Ctrl+/` on Linux or the **?** butt
 
 | Action | macOS | Linux |
 | --- | --- | --- |
-| **Open a file.** Fills an empty panel first, or replaces the candidate. Select an input tab first if you’re building a result. | <kbd>`⌘O`</kbd> | <kbd>`Ctrl+O`</kbd> |
+| **Open a file.** Fills the focused panel if empty, then the first empty panel, or replaces the candidate. Select an input tab first if you’re building a result. | <kbd>`⌘O`</kbd> | <kbd>`Ctrl+O`</kbd> |
 | **Close the window.** Asks first if you would lose [work you did here](privacy.md#before-closing-the-window). | <kbd>`⌘W`</kbd> | <kbd>`Ctrl+W`</kbd> |
 | **Quit.** Asks first if you would lose [work you did here](privacy.md#before-closing-the-window). | <kbd>`⌘Q`</kbd> | <kbd>`Ctrl+Q`</kbd> |
 
@@ -206,6 +206,7 @@ The header tells you which version delgui is comparing.
 | FOLLOWING | Changes saved to this file on disk are reloaded automatically. |
 | FOLLOW PAUSED | Following is paused while this panel has edits, so a disk change cannot overwrite them. |
 | CHANGED ON DISK | The file was written to after you edited this panel. Your text is what gets compared; Discard my edits loads the newer file. |
+| REMOVED ON DISK | The file was removed or is no longer reachable while you edited this panel. Your text here may be the only copy left. |
 | RELOAD FAILED | The file could not be read again. The text here stays as it was; Reload from disk tries again. |
 | NOT TEXT | Git handed over a file that is not text, so there is nothing to show on this side. |
 
@@ -219,7 +220,7 @@ The result sits in its own band, with **Save** (**Save…** before the first sav
 - the placement, below
 - the panels to start over from, and **Start empty**. Under `--mergetool`, also **What Git merged by itself**
 - **Stop building**, which puts the take controls away and keeps the text
-- **Remove the result panel**, when there are more than two panels
+- **Remove the result panel**, when there are more than two panels outside a Git merge
 
 Under `--mergetool` there is also **Save and return to Git**, in the menu if the window is small.
 
@@ -262,7 +263,7 @@ delgui --mergetool BASE LOCAL REMOTE MERGED
 | `--help` | Print usage to stdout and exit 0. |
 | `-h` | Same as `--help`. |
 
-Options may appear between files until `--`. An unknown option such as `--wach`, including a `--flag=value` spelling, is named on stderr and delgui exits with status 2. `--mergetool` takes exactly four paths and cannot follow other files or `--paste`.
+Options may appear between files until `--`. An unknown option such as `--wach`, including a `--flag=value` spelling, is named on stderr and delgui exits with status 2. `--mergetool` takes exactly four paths and cannot follow other files, `--paste` or `--combine`.
 
 In an ordinary comparison, files fill panels from the first empty one, adding panels as needed up to the limit of 6; files beyond it are not loaded and the window names them. Each FILE must be a regular file of up to 4 MB. A folder or a `<(command)` is refused.
 
@@ -456,13 +457,14 @@ Applied to both Git and delta on every render.
 | `COLORTERM` | **Set to `truecolor`, always.** A GUI process inherits none, and without it delta silently drops from 24-bit to 256 colours — invisible until you compare with your terminal. |
 | `TERM` | Set to `xterm-256color` only when unset. |
 | `GIT_DIR`, `GIT_WORK_TREE`, `GIT_ATTR_SOURCE` | Removed for Git, which compares outside every repository. `git difftool` sets the first two. |
-| `GIT_TRACE` and every variable that starts with it | Removed unless it names a file by its full path. Git would write the trace where delgui reads error messages. |
+| `GIT_TRACE` and every variable that starts with it | Removed, always, so Git trace output cannot reach stdout or stderr. |
 | `GIT_DIFF_OPTS` | Removed so the selected number of context lines takes effect. |
 | `GIT_EXTERNAL_DIFF` | Removed, always. |
 | `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*`, `GIT_CONFIG_VALUE_*` | Removed, always, so the launching environment cannot inject config into a diff of private content. |
 | `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM` | Set to `/dev/null`, `/dev/null` and `1` only when gitconfig inheritance is off. delta ignores `GIT_CONFIG_GLOBAL`, but the diff step honours it. The list of presets comes from the files that delta reads, whatever these three say. |
 | `BAT_THEME` | Read when discovering your configuration, for the [syntax theme](#syntax). Removed when gitconfig inheritance is off, because delta uses it even with `--no-gitconfig`. |
 | `DELTA_FEATURES` | Read when discovering your configuration — a leading `+` appends to `delta.features`, otherwise it replaces. Removed from child processes after discovery so it cannot override your selection. |
+| `DELTA_NAVIGATE`, `DELTA_EXPERIMENTAL_MAX_LINE_DISTANCE_FOR_NAIVELY_PAIRED_LINES` | Removed from child processes so environment overrides cannot alter delta's formatting or line matching. |
 
 delgui has no environment variable of its own: the `DELGUI_` variables in its source are read only by its tests.
 

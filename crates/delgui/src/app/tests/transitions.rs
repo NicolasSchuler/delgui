@@ -807,3 +807,45 @@ fn diff_copied_flash_stays_out_of_result_band_and_result_cannot_seed_itself() {
     app.stop_building();
     assert!(!app.result_seed_indices().any(|i| i == result));
 }
+
+#[test]
+fn exporting_over_merged_symlink_target_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = ["base", "local", "remote"].map(|name| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, name).unwrap();
+        path
+    });
+    let real_target = dir.path().join("real_merged");
+    let merged_link = dir.path().join("MERGED");
+    std::fs::write(&real_target, "conflict").unwrap();
+    std::os::unix::fs::symlink(&real_target, &merged_link).unwrap();
+
+    let (mut app, _) = test_mergetool_app(&files, merged_link);
+    app.write_result(app.reference, "exported".into(), &egui::Context::default());
+    assert!(matches!(
+        app.save_result_to(app.reference, real_target.clone(), SaveAction::SaveAs),
+        SaveOutcome::Refused(_)
+    ));
+    assert_eq!(std::fs::read(&real_target).unwrap(), b"conflict");
+}
+
+#[test]
+fn saving_over_non_text_difftool_input_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("blob.bin");
+    let text = dir.path().join("notes.txt");
+    std::fs::write(&binary, [0xff, 0xfe, 0x00, 0x01]).unwrap();
+    std::fs::write(&text, "hello\n").unwrap();
+
+    let mut app = test_app();
+    app.panels[0].bind_git_diff_input(binary.clone(), 0, &text).unwrap();
+    app.panels[1].bind_git_diff_input(text.clone(), 1, &binary).unwrap();
+    app.start_result(Some(1));
+    let result = app.result_panel().unwrap();
+    assert!(matches!(
+        app.save_result_to(result, binary.clone(), SaveAction::SaveAs),
+        SaveOutcome::Refused(_)
+    ));
+    assert_eq!(std::fs::read(&binary).unwrap(), [0xff, 0xfe, 0x00, 0x01]);
+}

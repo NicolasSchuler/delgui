@@ -51,7 +51,7 @@ impl App {
             });
         let flash = match self.flash.clone() {
             Some((text, at)) if at.elapsed() < FLASH => {
-                Some(text)
+                Some((text, FLASH.saturating_sub(at.elapsed())))
             }
             Some(_) => {
                 self.flash = None;
@@ -76,7 +76,7 @@ impl App {
     fn identity_widths(ui: &egui::Ui, view: &ResultIdentityView) -> (f32, Vec<f32>) {
         let gap = ui.spacing().item_spacing.x;
         let mut fixed = ui::text_width(ui, ui::micro(ui, "result")) + gap + ui::text_width(ui, ui::small(&view.state));
-        fixed += view.flash.iter().map(|text| gap + ui::text_width(ui, text)).sum::<f32>();
+        fixed += view.flash.iter().map(|(text, _)| gap + ui::text_width(ui, text)).sum::<f32>();
         let mut natural = Vec::new();
         if let Some(name) = &view.name {
             fixed += gap;
@@ -136,9 +136,9 @@ impl App {
         if let Some(detail) = detail {
             ui.label(quiet(detail.clone()));
         }
-        if let Some(text) = &view.flash {
+        if let Some((text, remaining)) = &view.flash {
             ui::status(ui, text, t.success);
-            ui.ctx().request_repaint_after(FLASH);
+            ui.ctx().request_repaint_after(*remaining);
         }
     }
 
@@ -180,6 +180,7 @@ impl App {
         }
         if ui::ghost_enabled(ui, "Copy", has_text)
             .on_hover_text("Copy the whole result to the clipboard")
+            .on_disabled_hover_text("The result is empty.")
             .clicked()
         {
             act.copy = true;
@@ -233,7 +234,10 @@ impl App {
                 act.stop = true;
                 ui.close();
             }
-            if self.panels.len() > 2 && ui::menu_item(ui, "Remove the result panel").clicked() {
+            if self.mergetool.is_none()
+                && self.panels.len() > 2
+                && ui::menu_item(ui, "Remove the result panel").clicked()
+            {
                 act.remove = true;
                 ui.close();
             }

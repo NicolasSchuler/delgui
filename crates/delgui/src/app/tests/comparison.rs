@@ -129,6 +129,7 @@ fn identical_then_edit_does_not_report_no_differences_from_stale_cache() {
             key: app.current_key(),
             lines: Vec::new().into(),
             columns: app.columns,
+            options: Options::default(),
             hunks: Vec::new(),
             problem: None,
             warnings: Vec::new(),
@@ -766,9 +767,7 @@ fn replaced_fonts_drop_shaped_rows_and_measurements_once_they_are_live() {
     // Two things only a rebuilt layout and a fresh measurement replace.
     let stale = Probe { space: -1.0, fixed_pitch: false };
     app.probe = Some(stale);
-    app.find_matches = Some(diff_view::Matches {
-        query: "marks the layout".into(), drawn: String::new(), places: Vec::new(), in_result: None,
-    });
+    app.find_matches = Some(diff_view::Matches::empty("marks the layout"));
 
     app.installed.0.ui = Some(fonts::Face {
         family: "the face before".into(), path: "/nonexistent/before.ttf".into(), index: 0,
@@ -796,6 +795,7 @@ fn opening_find_again_selects_the_query_so_typing_replaces_it() {
         key: app.current_key(),
         lines: ansi::parse(b"region=ap-south\nstatus=retry\n").into(),
         columns: app.columns,
+        options: Options::default(),
         hunks: Vec::new(),
         problem: None,
         warnings: Vec::new(),

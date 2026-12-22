@@ -19,6 +19,10 @@ const LARGE_TEXT: usize = 50 * 1024;
 /// seconds. egui draws several more frames after a movement by itself.
 const REST: f64 = 0.15;
 
+/// Longest continuous span a moving pointer may postpone an AccessKit update,
+/// so announcements and scroll-driven updates never stall indefinitely.
+const MAX_OMISSION: f64 = 1.0;
+
 #[derive(Default)]
 pub(super) struct ReaderTree {
     /// Something was reading the tree in the last frame that had one.
@@ -27,27 +31,52 @@ pub(super) struct ReaderTree {
     left_out: Option<Duration>,
     /// When the pointer moved last, if nothing else has happened since.
     moved_at: Option<f64>,
+    /// When the current continuous streak of omitted frames began.
+    omitting_since: Option<f64>,
 }
 
 impl ReaderTree {
-    /// Before a frame with this input and this much text in the panels.
-    pub(super) fn before_frame(&mut self, ctx: &egui::Context, input: &RawInput, text_bytes: usize) {
+    /// Before a frame with this input, this much text in the panels, and whether
+    /// non-pointer state changed (e.g. an open dialog, a new message, a finished
+    /// comparison, a dropped file or a viewport event).
+    pub(super) fn before_frame(
+        &mut self,
+        ctx: &egui::Context,
+        input: &RawInput,
+        text_bytes: usize,
+        state_changed: bool,
+    ) {
         let now = input.time.unwrap_or_else(|| ctx.input(|last| last.time) + f64::from(input.predicted_dt));
         let is_movement = |event: &Event| {
             matches!(event, Event::PointerMoved(_) | Event::MouseMoved(_) | Event::MouseWheel { .. })
         };
-        if !input.events.iter().all(is_movement) {
+        let has_viewport_events = input.viewports.values().any(|viewport| !viewport.events.is_empty());
+        let urgent = state_changed
+            || !input.dropped_files.is_empty()
+            || !input.hovered_files.is_empty()
+            || has_viewport_events;
+        if urgent || !input.events.iter().all(is_movement) {
             self.moved_at = None;
+            self.omitting_since = None;
         } else if !input.events.is_empty() {
             self.moved_at = Some(now);
+            self.omitting_since.get_or_insert(now);
         }
+        let within_cap = self.omitting_since.is_none_or(|since| now - since < MAX_OMISSION);
         self.left_out = self.moved_at
             .map(|moved_at| moved_at + REST - now)
-            .filter(|rest| self.attached && text_bytes > LARGE_TEXT && *rest > 0.0)
+            .filter(|rest| self.attached && text_bytes > LARGE_TEXT && *rest > 0.0 && within_cap)
             .map(Duration::from_secs_f64);
         if self.left_out.is_some() {
             ctx.disable_accesskit();
+        } else if !within_cap {
+            self.omitting_since = None;
         }
+    }
+
+    /// Whether AccessKit was deliberately paused for the current frame.
+    pub(super) fn is_paused(&self) -> bool {
+        self.left_out.is_some()
     }
 
     /// In that frame. egui has read the switch by now, so it goes back at once:

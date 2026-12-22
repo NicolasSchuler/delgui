@@ -137,13 +137,19 @@ const SYSTEM_UI_FONT: &str = "/System/Library/Fonts/SFNS.ttf";
 /// worse than one that never does.
 pub fn default_ui_face() -> Option<Face> {
     #[cfg(target_os = "macos")]
-    if std::path::Path::new(SYSTEM_UI_FONT).is_file() {
-        return Some(Face {
-            family: "System Font".into(),
-            path: SYSTEM_UI_FONT.into(),
-            index: 0,
-        });
+    {
+        static DEFAULT: OnceLock<Option<Face>> = OnceLock::new();
+        DEFAULT
+            .get_or_init(|| {
+                std::path::Path::new(SYSTEM_UI_FONT).is_file().then(|| Face {
+                    family: "System Font".into(),
+                    path: SYSTEM_UI_FONT.into(),
+                    index: 0,
+                })
+            })
+            .clone()
     }
+    #[cfg(not(target_os = "macos"))]
     None
 }
 
@@ -158,26 +164,47 @@ pub fn scan() -> Vec<Family> {
     scan_from_db(&db)
 }
 
+fn preferred_family_name(face: &fontdb::FaceInfo) -> Option<&str> {
+    // Prefer the English (US) family name over leading localized or dot-prefixed
+    // Apple internal names (e.g. SFNS.ttf's first record is ".SF NS", followed by
+    // Catalan, with "System Font" at English_UnitedStates).
+    face.families
+        .iter()
+        .find(|(name, lang)| *lang == fontdb::Language::English_UnitedStates && !name.starts_with('.'))
+        .or_else(|| face.families.iter().find(|(name, _)| !name.starts_with('.')))
+        .map(|(name, _)| name.as_str())
+}
+
+fn stretch_rank(stretch: fontdb::Stretch) -> u8 {
+    use fontdb::Stretch;
+    match stretch {
+        Stretch::Normal => 0,
+        Stretch::SemiCondensed | Stretch::SemiExpanded => 1,
+        Stretch::Condensed | Stretch::Expanded => 2,
+        Stretch::ExtraCondensed | Stretch::ExtraExpanded => 3,
+        Stretch::UltraCondensed | Stretch::UltraExpanded => 4,
+    }
+}
+
 fn scan_from_db(db: &fontdb::Database) -> Vec<Family> {
     // Keyed by family name so several weights of the same family collapse into
-    // one entry rather than flooding the list. The number is the weight of the
-    // regular face.
-    let mut families: BTreeMap<String, (u16, Family)> = BTreeMap::new();
+    // one entry rather than flooding the list. Track (stretch_rank, weight, path)
+    // for both regular and strong cuts so Normal stretch and closest weight win
+    // regardless of filesystem enumeration order.
+    struct Entry {
+        regular_key: (u8, i32, PathBuf),
+        strong_key: Option<(u8, i32, PathBuf)>,
+        family: Family,
+    }
+    let mut families: BTreeMap<String, Entry> = BTreeMap::new();
     for face in db.faces() {
         let fontdb::Source::File(path) = &face.source else {
             continue; // in-memory faces have no path to remember in settings
         };
-        let Some((name, _)) = face.families.first() else {
+        let Some(name) = preferred_family_name(face) else {
             continue;
         };
-        // Names beginning with a dot are Apple's private system faces; the
-        // usable ones are exposed under ordinary names as well.
-        if name.starts_with('.') {
-            continue;
-        }
-        // Never seed a family with an italic face. If it happens to be
-        // enumerated before the normal cut, an equal-weight normal face would
-        // otherwise tie in `better_regular` and never replace it.
+        // Never seed a family with an italic face.
         if face.style != fontdb::Style::Normal {
             continue;
         }
@@ -186,25 +213,34 @@ fn scan_from_db(db: &fontdb::Database) -> Vec<Family> {
         let Some(fixed_pitch) = db.with_face_data(face.id, letters_are_fixed_pitch).flatten() else {
             continue;
         };
+        let name = name.to_owned();
         let this = Face {
             family: name.clone(),
             path: path.clone(),
             index: face.index,
         };
         let weight = face.weight.0;
-        let (regular, family) = families.entry(name.clone())
-            .or_insert_with(|| (weight, Family { regular: this.clone(), strong: None, fixed_pitch }));
-        // "Regular" is whatever sits closest to 400 from below; SF Mono ships at
-        // 295, so an equality test would drop it.
-        if weight <= 450 && better_regular(weight, *regular) {
-            *regular = weight;
-            (family.regular, family.fixed_pitch) = (this.clone(), fixed_pitch);
+        let stretch = stretch_rank(face.stretch);
+        // Prefer <= 500 (so Medium 500 beats Bold 700, and SF Mono's 295 wins over heavy cuts).
+        let regular_score = (stretch, (400i32 - weight as i32).abs() + if weight > 500 { 1000 } else { 0 }, path.clone());
+        let entry = families.entry(name).or_insert_with(|| Entry {
+            regular_key: regular_score.clone(),
+            strong_key: None,
+            family: Family { regular: this.clone(), strong: None, fixed_pitch },
+        });
+        if regular_score < entry.regular_key {
+            entry.regular_key = regular_score;
+            (entry.family.regular, entry.family.fixed_pitch) = (this.clone(), fixed_pitch);
         }
         if (560..=760).contains(&weight) {
-            family.strong.get_or_insert(this);
+            let strong_score = (stretch, (600i32 - weight as i32).abs(), path.clone());
+            if entry.strong_key.as_ref().is_none_or(|best| strong_score < *best) {
+                entry.strong_key = Some(strong_score);
+                entry.family.strong = Some(this);
+            }
         }
     }
-    let mut out: Vec<Family> = families.into_values().map(|(_, family)| family).collect();
+    let mut out: Vec<Family> = families.into_values().map(|entry| entry.family).collect();
     out.sort_by_key(|f| f.name().to_lowercase());
     out
 }
@@ -215,6 +251,10 @@ fn scan_from_db(db: &fontdb::Database) -> Vec<Family> {
 /// pictures in their place.
 fn letters_are_fixed_pitch(data: &[u8], index: u32) -> Option<bool> {
     let font = read_fonts::FontRef::from_index(data, index).ok()?;
+    // Reject bitmap-only fonts (e.g. `.otb`) that have no outline tables skrifa can draw.
+    if font.glyf().is_err() && font.cff().is_err() && font.cff2().is_err() {
+        return None;
+    }
     let (_, record, characters) = font.cmap().ok()?.best_subtable()?;
     let has = |c: char| characters.map_codepoint(c).is_some();
     if record.is_symbol() || !('A'..='Z').chain('a'..='z').all(has) {
@@ -226,10 +266,6 @@ fn letters_are_fixed_pitch(data: &[u8], index: u32) -> Option<bool> {
     Some(ALIKE_IF_FIXED_PITCH.chars().all(|c| width(c) == Some(space)))
 }
 
-fn better_regular(candidate: u16, current: u16) -> bool {
-    (400i32 - candidate as i32).abs() < (400i32 - current as i32).abs()
-}
-
 /// Read a face and confirm the bytes parse. They hold no other face.
 ///
 /// The check is not paranoia: `FontsImpl::new` *panics* on data it cannot
@@ -239,7 +275,10 @@ fn better_regular(candidate: u16, current: u16) -> bool {
 pub fn load(face: &Face) -> Option<Cow<'static, [u8]>> {
     let read = || {
         let bytes = read_face(face).ok()?;
-        read_fonts::FontRef::new(&bytes).ok()?;
+        let parsed = read_fonts::FontRef::new(&bytes).ok()?;
+        if parsed.glyf().is_err() && parsed.cff().is_err() && parsed.cff2().is_err() {
+            return None;
+        }
         Some(bytes)
     };
     if default_ui_face().as_ref() != Some(face) {
@@ -247,49 +286,84 @@ pub fn load(face: &Face) -> Option<Cow<'static, [u8]>> {
     }
     // Two or three fonts of the set are cuts of this one file, and epaint keeps
     // a copy of its own of every font whose bytes it is not lent for good.
-    static SYSTEM: OnceLock<Option<Vec<u8>>> = OnceLock::new();
-    SYSTEM.get_or_init(read).as_deref().map(Cow::Borrowed)
+    // Cache only successful reads so a transient I/O error does not persist for the whole session.
+    static SYSTEM: OnceLock<Vec<u8>> = OnceLock::new();
+    if let Some(bytes) = SYSTEM.get() {
+        return Some(Cow::Borrowed(bytes.as_slice()));
+    }
+    let bytes = read()?;
+    let _ = SYSTEM.set(bytes);
+    SYSTEM.get().map(|bytes| Cow::Borrowed(bytes.as_slice()))
 }
+
+/// Maximum single font or collection size read from disk (256 MiB).
+const MAX_FONT_BYTES: u64 = 256 * 1024 * 1024;
 
 /// The bytes of `face` as a font file of its own. A collection can hold
 /// hundreds of faces in half a gigabyte, and one needs a few megabytes of it.
 fn read_face(face: &Face) -> std::io::Result<Vec<u8>> {
     let mut file = std::fs::File::open(&face.path)?;
-    let size = file.metadata()?.len();
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let size = metadata.len();
+    if size > MAX_FONT_BYTES {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
     // Stops at the end of the file, whatever a damaged one says about lengths.
     let mut read = |offset: u64, len: u64| {
-        let mut bytes = Vec::new();
+        if offset > size || len > size - offset {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(len).map_err(|_| std::io::ErrorKind::InvalidData)?);
         file.seek(SeekFrom::Start(offset))?;
-        (&file).take(len).read_to_end(&mut bytes).map(|_| bytes)
+        (&file).take(len).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != len {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(bytes)
     };
     let number = |bytes: &[u8], at: usize| {
         let digits = bytes.get(at..).and_then(|bytes| bytes.first_chunk()).ok_or(std::io::ErrorKind::UnexpectedEof)?;
         Ok::<_, std::io::Error>(u64::from(u32::from_be_bytes(*digits)))
     };
-    if read(0, 4)? != b"ttcf" {
-        return read(0, u64::MAX);
+    if size < 4 || read(0, 4)? != b"ttcf" {
+        return read(0, size);
+    }
+    let num_fonts = number(&read(8, 4)?, 0)?;
+    if u64::from(face.index) >= num_fonts {
+        return Err(std::io::ErrorKind::InvalidData.into());
     }
     // Where the list of tables is that belong to this face. Its first line ends
     // with how many there are, and the others are a name, a sum, a place and a
     // length, which all but the place are the same in a file of its own.
     let start = number(&read(12 + 4 * u64::from(face.index), 4)?, 0)?;
     let count = number(&read(start, 8)?, 4)? >> 16;
-    let mut font = read(start, 12 + 16 * count)?;
+    let dir_len = count.checked_mul(16).and_then(|n| n.checked_add(12)).ok_or(std::io::ErrorKind::InvalidData)?;
+    let cap = size.saturating_mul(2).min(MAX_FONT_BYTES);
+    if dir_len > cap {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let mut font = read(start, dir_len)?;
     for line in (12..font.len()).step_by(16) {
-        let table = read(number(&font, line + 8)?, number(&font, line + 12)?)?;
-        font.resize(font.len().next_multiple_of(4), 0);
-        let place = (font.len() as u32).to_be_bytes();
-        font[line + 8..][..4].copy_from_slice(&place);
-        font.extend(table);
-        // A damaged list can name the same bytes over and over.
-        if font.len() as u64 > 2 * size {
+        let table_offset = number(&font, line + 8)?;
+        let table_len = number(&font, line + 12)?;
+        let padded = (font.len() as u64).next_multiple_of(4);
+        // Check size budget *before* allocating/reading the table.
+        if padded.checked_add(table_len).is_none_or(|total| total > cap) {
             return Err(std::io::ErrorKind::InvalidData.into());
         }
+        let table = read(table_offset, table_len)?;
+        font.resize(usize::try_from(padded).map_err(|_| std::io::ErrorKind::InvalidData)?, 0);
+        let place = u32::try_from(font.len()).map_err(|_| std::io::ErrorKind::InvalidData)?.to_be_bytes();
+        font[line + 8..][..4].copy_from_slice(&place);
+        font.extend(table);
     }
     Ok(font)
 }
 
-fn font(bytes: Cow<'static, [u8]>, weight: Option<f32>) -> Arc<FontData> {
+fn ui_font(bytes: Cow<'static, [u8]>, weight: Option<f32>) -> Arc<FontData> {
     // An axis the face does not have is ignored, which is the correct
     // degradation: emphasis then falls back to the regular cut.
     let mut coords = VariationCoords::new([(b"opsz", OPTICAL_SIZE)]);
@@ -297,6 +371,12 @@ fn font(bytes: Cow<'static, [u8]>, weight: Option<f32>) -> Arc<FontData> {
         coords.push(b"wght", weight);
     }
     Arc::new(FontData { font: bytes, index: 0, tweak: FontTweak { coords, ..FontTweak::default() } })
+}
+
+fn mono_font(bytes: Cow<'static, [u8]>) -> Arc<FontData> {
+    // Do not pin `opsz` on monospace diff faces so harfrust matches epaint's
+    // `glyph_width` probe on variable monospace fonts.
+    Arc::new(FontData { font: bytes, index: 0, tweak: FontTweak::default() })
 }
 
 /// Everything the installed fonts depend on. They have to be installed again
@@ -332,10 +412,10 @@ impl FontSet {
             // A separate bold file wins over a variation axis, because a real
             // designed cut beats an interpolated one.
             let heavy = match self.ui_strong.as_ref().and_then(load) {
-                Some(heavy) => font(heavy, None),
-                None => font(bytes.clone(), Some(STRONG_WEIGHT)),
+                Some(heavy) => ui_font(heavy, None),
+                None => ui_font(bytes.clone(), Some(STRONG_WEIGHT)),
             };
-            defs.font_data.insert(UI_REGULAR.into(), font(bytes, None));
+            defs.font_data.insert(UI_REGULAR.into(), ui_font(bytes, None));
             defs.font_data.insert(UI_STRONG.into(), heavy);
             proportional.push(UI_REGULAR.to_owned());
             strong.push(UI_STRONG.to_owned());
@@ -343,7 +423,7 @@ impl FontSet {
         if let Some(face) = &self.mono
             && let Some(bytes) = load(face)
         {
-            defs.font_data.insert(MONO.into(), font(bytes, None));
+            defs.font_data.insert(MONO.into(), mono_font(bytes));
             defs.families.entry(FontFamily::Monospace).or_default().insert(0, MONO.to_owned());
         }
 
@@ -359,7 +439,7 @@ impl FontSet {
         if let Some(system) = system.filter(|system| self.ui.as_ref() != Some(system))
             && let Some(bytes) = load(&system)
         {
-            defs.font_data.insert(UI_SYSTEM.into(), font(bytes, None));
+            defs.font_data.insert(UI_SYSTEM.into(), ui_font(bytes, None));
             chord.insert(0, UI_SYSTEM.to_owned());
         }
         defs.families.insert(chord_family(), chord);
@@ -449,7 +529,7 @@ impl Specimen {
     /// belongs on a thread of its own.
     pub fn of_name(purpose: Purpose, choice: Option<&Face>, style: &SpecimenStyle) -> Option<Self> {
         let data = match choice {
-            Some(face) => font(load(face)?, None),
+            Some(face) => ui_font(load(face)?, None),
             None => FontDefinitions::default().font_data.remove(purpose.bundled())?,
         };
         let name = purpose.name_of(choice);
@@ -842,6 +922,34 @@ mod tests {
                 family.name(),
                 family.regular.path.display()
             );
+        }
+    }
+
+    #[test]
+    fn mono_font_has_no_ui_opsz_override_and_default_ui_face_has_readable_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mono_face = a_font_file(&dir, "mono.ttf");
+        let defs = FontSet {
+            ui: None,
+            ui_strong: None,
+            mono: Some(mono_face),
+            tab_width: 8,
+        }
+        .definitions();
+        let mono_data = defs.font_data.get(MONO).expect("mono font installed");
+        assert_eq!(
+            mono_data.tweak.coords,
+            egui::FontTweak::default().coords,
+            "mono font must not carry UI optical-size variation coords"
+        );
+        if let Some(default) = default_ui_face() {
+            assert!(!default.family.starts_with('.'), "default UI face name should be human-readable: {}", default.family);
+            let mut db = fontdb::Database::new();
+            db.load_font_file(&default.path).ok();
+            if let Some(face) = db.faces().next() {
+                let name = preferred_family_name(face).unwrap_or_default();
+                assert!(!name.starts_with('.'), "preferred_family_name returned internal name: {name:?}");
+            }
         }
     }
 }

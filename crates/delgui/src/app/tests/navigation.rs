@@ -131,6 +131,7 @@ fn refining_find_targets_the_current_query_and_keeps_navigation_working() {
         key: app.current_key(),
         lines: ansi::parse(text.as_bytes()).into(),
         columns: app.columns,
+        options: Options::default(),
         hunks: Vec::new(),
         problem: None,
         warnings: Vec::new(),
@@ -188,7 +189,7 @@ fn find_reuses_matches_until_the_layout_or_query_changes() {
     app.renders.cache.insert(app.shown, Cached {
         patch: Box::default(),
         key, lines: ansi::parse(b"target\nother\ntarget\n").into(),
-        columns: app.columns, hunks: Vec::new(), problem: None, warnings: Vec::new(), changes: 0, effects: None, fit: Default::default(),
+        columns: app.columns, options: Options::default(), hunks: Vec::new(), problem: None, warnings: Vec::new(), changes: 0, effects: None, fit: Default::default(),
         took: Duration::ZERO,
     });
     let ctx = egui::Context::default();
@@ -217,7 +218,7 @@ fn find_feedback_is_a_polite_accessibility_status() {
     app.renders.cache.insert(app.shown, Cached {
         patch: Box::default(),
         key: app.current_key(), lines: ansi::parse(b"present\n").into(),
-        columns: app.columns, hunks: Vec::new(), problem: None, warnings: Vec::new(), changes: 0, effects: None, fit: Default::default(),
+        columns: app.columns, options: Options::default(), hunks: Vec::new(), problem: None, warnings: Vec::new(), changes: 0, effects: None, fit: Default::default(),
         took: Duration::ZERO,
     });
     let ctx = egui::Context::default();

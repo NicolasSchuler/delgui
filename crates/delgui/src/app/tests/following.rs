@@ -104,6 +104,7 @@ fn a_failed_watched_reload_preserves_the_buffer_but_marks_the_diff_stale() {
             key: app.current_key(),
             lines: Vec::new().into(),
             columns: app.columns,
+            options: Options::default(),
             hunks: Vec::new(),
             problem: None,
             warnings: Vec::new(),
@@ -222,6 +223,7 @@ fn a_followed_file_whose_folder_is_removed_ends_like_a_deleted_one() {
         key: app.current_key(),
         lines: Vec::new().into(),
         columns: app.columns,
+        options: Options::default(),
         hunks: Vec::new(),
         problem: None,
         warnings: Vec::new(),
@@ -480,6 +482,31 @@ fn a_paused_panel_says_when_its_file_changed_underneath() {
     app.reload_panel(1);
     assert!(!app.panels[1].changed_on_disk && !app.panels[1].edited);
     assert_eq!(app.panels[1].text, "failed=2\nstatus=red\n");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn a_paused_panel_says_removed_on_disk_when_its_file_is_deleted() {
+    let dir = temp_path("paused-removed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gone.txt");
+    std::fs::write(&path, "original\n").unwrap();
+    let mut app = test_app();
+    app.panels[1].bind(path.clone()).unwrap();
+    app.panels[1].watch = true;
+    app.panels[1].text.push_str("local edit\n");
+    app.panels[1].edited_by_hand();
+    let ctx = egui::Context::default();
+
+    std::fs::remove_file(&path).unwrap();
+    app.following.changed(path, Instant::now() - WATCH_DEBOUNCE);
+    app.tick(&ctx);
+    assert!(app.panels[1].removed_on_disk);
+    assert!(!app.panels[1].changed_on_disk);
+    assert_eq!(
+        app.panels[1].tags(false).collect::<Vec<_>>(),
+        vec![Tag::Edited, Tag::FollowPaused, Tag::RemovedOnDisk]
+    );
     std::fs::remove_dir_all(dir).ok();
 }
 

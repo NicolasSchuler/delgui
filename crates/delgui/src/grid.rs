@@ -141,7 +141,13 @@ impl Cells {
             let cell = Rect::from_min_max(pos2(self.snap(left), 0.0), pos2(self.snap(right), height));
 
             if kind == Kind::Rule {
-                self.join(&drawn[0], &mut visuals.mesh, Rangef::new(natural, natural + advance), cell);
+                let fallback = job
+                    .sections
+                    .get(cut.sections.clone())
+                    .and_then(|sections| sections.iter().find(|s| s.format.line_height == Some(drawn[0].line_height)))
+                    .map_or(Color32::TRANSPARENT, |s| s.format.color);
+                self.join(&drawn[0], &mut visuals.mesh, Rangef::new(natural, natural + advance), cell, fallback);
+                moved = self.snap(right - cursor / self.pixels_per_point);
             } else {
                 // Nothing may reach into the next cell, and a character that is
                 // narrower than its own looks best in the middle.
@@ -150,9 +156,9 @@ impl Cells {
                 let inset = if kind == Kind::Cluster { (room - advance * scale) / 2.0 } else { 0.0 };
                 // egui draws a wide character on a whole pixel, and a narrow one
                 // at the fraction the shaper left, which is part of its picture.
-                let wide = kind == Kind::Cluster && columns > 1;
+                let wide = kind == Kind::Cluster && columns > 1 && !drawn[0].uv_rect.is_nothing();
                 let from = if wide { drawn[0].pos.x } else { natural };
-                if advance > 0.0 {
+                if advance > 0.0 || columns > 0 {
                     moved = self.snap(left + inset - from);
                 }
                 let pictures = visuals.mesh.vertices.get_mut(..after).unwrap_or_default();
@@ -207,21 +213,30 @@ impl Cells {
             return;
         }
         let mut all = Vec::with_capacity(glyphs.len());
+        let mut next_vertex = 0u32;
         for (text, own) in sections {
             if is_complete(&(text, own)) {
+                for glyph in own {
+                    if !glyph.uv_rect.is_nothing() {
+                        next_vertex = next_vertex.max(glyph.first_vertex + 4);
+                    }
+                }
                 all.extend_from_slice(own);
-            } else if text.contains(runs_backwards) {
-                // The letters in the order they are read in.
+            } else if first_strong_is_rtl(text) {
+                // The letters in the order they are read in. Split runs also
+                // after epaint's trailing empty continuations so two fallback
+                // runs with equal font metrics are not reversed across each other.
                 let mut letters = Vec::with_capacity(own.len());
-                for run in own.chunk_by(shaped_together) {
-                    let empty = run.iter().rev().take_while(|glyph| glyph.advance_width == 0.0 && glyph.uv_rect.is_nothing()).count();
+                let is_empty = |glyph: &Glyph| glyph.advance_width == 0.0 && glyph.uv_rect.is_nothing();
+                for run in own.chunk_by(|a, b| shaped_together(a, b) && !(is_empty(a) && !is_empty(b))) {
+                    let empty = run.iter().rev().take_while(|glyph| is_empty(glyph)).count();
                     letters.extend(run[..(run.len() - empty).max(1)].iter().rev());
                 }
                 let start = all.len();
-                self.deal_out(&letters, text, &mut all);
+                self.deal_out(&letters, text, &mut all, &mut next_vertex);
                 all[start..].chunk_by_mut(shaped_together).for_each(<[Glyph]>::reverse);
             } else {
-                self.deal_out(own, text, &mut all);
+                self.deal_out(own, text, &mut all, &mut next_vertex);
             }
         }
         *glyphs = all;
@@ -229,30 +244,74 @@ impl Cells {
 
     /// Append one glyph for each character of `text` to `all`. Each of `glyphs`
     /// names the first character of what it is a part of.
-    fn deal_out(&self, glyphs: &[Glyph], mut text: &str, all: &mut Vec<Glyph>) {
-        let mut parts = glyphs.chunk_by(|a, b| a.chr == b.chr).peekable();
-        while !text.is_empty() {
-            let mut own = parts.next().unwrap_or_default();
-            // They are for all characters up to the one that the next ones name.
-            let next = parts.peek().and_then(|next| text.char_indices().skip(1).find(|&(_, c)| c == next[0].chr));
-            let (letters, rest) = text.split_at(next.map_or(text.len(), |(at, _)| at));
-            text = rest;
+    fn deal_out(&self, glyphs: &[Glyph], text: &str, all: &mut Vec<Glyph>, next_vertex: &mut u32) {
+        let parts: Vec<&[Glyph]> = glyphs.chunk_by(|a, b| a.chr == b.chr).collect();
+        let chars: Vec<(usize, char)> = text.char_indices().collect();
+        // Match parts to character positions from the right so a ligature
+        // followed by a repeated internal character (e.g. `لمم` or `क्रर`)
+        // keeps its full cluster, and an unmatched glyph (`\u{FFFD}`) never
+        // swallows the rest of the word.
+        let mut starts = vec![None; parts.len()];
+        if !parts.is_empty() && !chars.is_empty() {
+            starts[0] = Some(0);
+            let mut limit = chars.len();
+            for p in (1..parts.len()).rev() {
+                let wanted = parts[p][0].chr;
+                let found = (p..limit).rev().find(|&i| chars[i].1 == wanted)
+                    .or_else(|| (1..limit).rev().find(|&i| chars[i].1 == wanted));
+                if let Some(pos) = found {
+                    starts[p] = Some(pos);
+                    limit = pos;
+                }
+            }
+        }
+        let mut char_pos = 0usize;
+        for (p, &part) in parts.iter().enumerate() {
+            if char_pos >= chars.len() {
+                part.iter().for_each(|glyph| leave_out(glyph, all, next_vertex));
+                continue;
+            }
+            let next_start = ((p + 1)..parts.len()).find_map(|q| starts[q]).unwrap_or(chars.len());
+            let end_char = if next_start > char_pos {
+                let unmatched_between = ((p + 1)..parts.len()).take_while(|&q| starts[q].is_none()).count();
+                if unmatched_between > 0 && next_start - char_pos > unmatched_between {
+                    next_start - unmatched_between
+                } else if starts[p].is_none() {
+                    (char_pos + 1).min(next_start)
+                } else {
+                    next_start
+                }
+            } else {
+                part.iter().for_each(|glyph| leave_out(glyph, all, next_vertex));
+                continue;
+            };
+            let byte_start = chars[char_pos].0;
+            let byte_end = chars.get(end_char).map_or(text.len(), |&(b, _)| b);
+            let letters = &text[byte_start..byte_end];
+            char_pos = end_char;
+
+            let mut own = part;
             let mut left = letters.chars().count();
             for (n, c) in letters.chars().enumerate() {
                 // One too many before a letter is a part of the letter that is
                 // drawn like an accent.
                 while n > 0 && !is_accent(c) && own.len() > left && own[0].advance_width <= 0.0 {
-                    leave_out(&own[0], all);
+                    leave_out(&own[0], all, next_vertex);
                     own = &own[1..];
                 }
                 match own.split_first() {
                     Some((glyph, others)) if own.len() >= left || glyph.chr == c => {
+                        if !glyph.uv_rect.is_nothing() {
+                            *next_vertex = (*next_vertex).max(glyph.first_vertex + 4);
+                        }
                         all.push(*glyph);
                         own = others;
                     }
                     _ => all.extend(all.last().copied().or(self.blank).map(|mut glyph| {
-                        // Behind the picture of another letter, but on that of its own.
-                        glyph.first_vertex += if n == 0 && !glyph.uv_rect.is_nothing() { 4 } else { 0 };
+                        // Behind all vertices of previous letters, or on its own letter's vertex.
+                        if n == 0 {
+                            glyph.first_vertex = *next_vertex;
+                        }
                         glyph.uv_rect.max = glyph.uv_rect.min;
                         (glyph.chr, glyph.advance_width) = (c, 0.0);
                         glyph
@@ -260,10 +319,18 @@ impl Cells {
                 }
                 left -= 1;
             }
-            own.iter().for_each(|glyph| leave_out(glyph, all));
+            own.iter().for_each(|glyph| leave_out(glyph, all, next_vertex));
         }
-        // What names no letter that is left still takes its room.
-        parts.flatten().for_each(|glyph| leave_out(glyph, all));
+        if char_pos < chars.len() {
+            for &(_, c) in &chars[char_pos..] {
+                all.extend(all.last().copied().or(self.blank).map(|mut glyph| {
+                    glyph.first_vertex = *next_vertex;
+                    glyph.uv_rect.max = glyph.uv_rect.min;
+                    (glyph.chr, glyph.advance_width) = (c, 0.0);
+                    glyph
+                }));
+            }
+        }
     }
 
     /// Share out the cells of a word among its letters, each as wide as its font
@@ -272,7 +339,7 @@ impl Cells {
         let (mut at, mut x) = (cell.min, left);
         for glyph in drawn.iter_mut() {
             if glyph.advance_width > 0.0 {
-                at = self.snap(x).max(at);
+                at = self.snap(x).clamp(at, cell.max);
             }
             x += glyph.advance_width;
             glyph.pos.x = at;
@@ -282,17 +349,18 @@ impl Cells {
         let mut right = cell.max;
         for glyph in drawn.iter_mut().rev() {
             if glyph.advance_width > 0.0 {
-                (glyph.advance_width, right) = (right - glyph.pos.x, glyph.pos.x);
+                (glyph.advance_width, right) = ((right - glyph.pos.x).max(0.0), glyph.pos.x);
             } else {
                 glyph.advance_width = 0.0;
             }
         }
         if let [first, ..] = drawn {
-            first.advance_width += right - cell.min;
+            first.advance_width += (right - cell.min).max(0.0);
         }
 
-        let mut text = text.peekable();
-        let backwards = text.peek().is_some_and(|&first| runs_backwards(first));
+        let word: String = text.take(drawn.len()).collect();
+        let backwards = first_strong_is_rtl(&word);
+        let mut text = word.chars();
         for run in drawn.chunk_by(shaped_together) {
             let mut run: Vec<&Glyph> = run.iter().collect();
             if backwards {
@@ -368,7 +436,7 @@ impl Cells {
     /// Draw a box-drawing character or a block from edge to edge of `cell`, so
     /// that it meets the one in the next cell and in the next row. `shaped` is
     /// how wide its font made it.
-    fn join(&self, glyph: &Glyph, mesh: &mut Mesh, shaped: Rangef, cell: Rect) {
+    fn join(&self, glyph: &Glyph, mesh: &mut Mesh, shaped: Rangef, cell: Rect, fallback_color: Color32) {
         let mut lines = self.lines(glyph.chr, cell).into_iter().filter(|line| line.is_positive());
         let Some(first) = lines.next() else {
             // Half a pixel larger than the cell: the edges of a picture are soft,
@@ -388,9 +456,20 @@ impl Cells {
         // colours the character colours that too.
         let corners = [first.left_top(), first.right_top(), first.left_bottom(), first.right_bottom()];
         let mut color = Color32::TRANSPARENT;
-        for (vertex, corner) in picture(glyph, mesh).iter_mut().zip(corners) {
-            color = vertex.color;
-            (vertex.pos, vertex.uv) = (corner, WHITE_UV);
+        let quad = picture(glyph, mesh);
+        if quad.is_empty() {
+            color = fallback_color;
+            if color != Color32::TRANSPARENT {
+                mesh.add_colored_rect(first, color);
+            }
+        } else {
+            for (vertex, corner) in quad.iter_mut().zip(corners) {
+                color = vertex.color;
+                (vertex.pos, vertex.uv) = (corner, WHITE_UV);
+            }
+        }
+        if color == Color32::TRANSPARENT {
+            color = fallback_color;
         }
         for line in lines {
             mesh.add_colored_rect(line, color);
@@ -460,7 +539,10 @@ fn shaped_together(a: &Glyph, b: &Glyph) -> bool {
 
 /// Let the last of `all` take the room of `glyph` too, which is not among them.
 /// What is drawn for it stays.
-fn leave_out(glyph: &Glyph, all: &mut [Glyph]) {
+fn leave_out(glyph: &Glyph, all: &mut [Glyph], next_vertex: &mut u32) {
+    if !glyph.uv_rect.is_nothing() {
+        *next_vertex = (*next_vertex).max(glyph.first_vertex + 4);
+    }
     if let Some(last) = all.last_mut() {
         last.advance_width += glyph.advance_width;
         last.first_vertex = last.first_vertex.min(glyph.first_vertex);
@@ -563,7 +645,8 @@ fn counted<'a>(row: &'a str, spans: impl IntoIterator<Item = &'a str>) -> impl I
 fn first_piece(text: &str) -> Option<(Kind, usize)> {
     let first = text.chars().next()?;
     if in_word(first) {
-        let goes_on = |c| is_accent(c) || in_word(c) && runs_backwards(c) == runs_backwards(first);
+        let group = rtl_script_group(first);
+        let goes_on = |c| is_accent(c) || (in_word(c) && runs_backwards(c) == runs_backwards(first) && rtl_script_group(c) == group);
         return Some((Kind::Word, text.find(|c| !goes_on(c)).unwrap_or(text.len())));
     }
     let plain = text.bytes().take(STRETCH).take_while(|byte| matches!(byte, b' '..=b'~')).count();
@@ -587,9 +670,18 @@ fn first_piece(text: &str) -> Option<(Kind, usize)> {
     // would take minutes in a row of thousands.
     let (mut last, mut end) = (0, after(0));
     while end < text.len() {
-        let longer = after(end);
-        // Two of these letters are one flag, and a third begins the next one.
-        let flag = last == 0 && text[..longer].chars().all(is_flag_letter);
+        let mut longer = after(end);
+        // Two regional-indicator letters form one flag (even with trailing zero-width
+        // marks or ZWJ), and a third begins the next one.
+        let next_is_flag = text[end..longer].chars().next().is_some_and(is_flag_letter);
+        let flag = last == 0 && is_flag_letter(first) && next_is_flag;
+        // A ZWJ followed by a two-letter flag pair (e.g. `👩\u{200d}🇩🇪`) collapses as one.
+        if !flag && text[last..end].ends_with('\u{200d}') && next_is_flag && longer < text.len() {
+            let pair = after(longer);
+            if text[longer..pair].chars().next().is_some_and(is_flag_letter) {
+                longer = pair;
+            }
+        }
         // A skin tone, or what stands behind a joiner, belongs to the emoji before it
         // if both together are narrower than one after the other.
         if !flag && width(last..longer) >= width(last..end) + width(end..longer) {
@@ -604,12 +696,24 @@ fn first_piece(text: &str) -> Option<(Kind, usize)> {
 /// inside it: the byte and the column that it begins with. The end of the row if there
 /// is none. `spans` are those of the row, because delta measures each by itself.
 pub fn character_at<'a>(row: &'a str, spans: impl IntoIterator<Item = &'a str>, column: usize) -> (usize, usize) {
+    let spans: Vec<&'a str> = spans.into_iter().collect();
     let (mut at, mut first) = (0, 0);
-    for (Piece { kind, text }, columns) in counted(row, spans) {
+    for (Piece { kind, text }, columns) in counted(row, spans.iter().copied()) {
         if first >= column {
             break;
         } else if kind == Kind::Plain && column < first + columns {
             return (at + column - first, column);
+        } else if kind == Kind::Word && column < first + columns {
+            // Step through base+accent clusters inside the word using delta's per-span widths.
+            let mut offset = 0usize;
+            while offset < text.len() {
+                let col = columns_before(spans.iter().copied(), at + offset);
+                if col >= column {
+                    return (at + offset, col);
+                }
+                let mut iter = text[offset..].char_indices().skip(1);
+                offset += iter.find(|&(_, c)| !is_accent(c)).map_or(text.len() - offset, |(i, _)| i);
+            }
         }
         (at, first) = (at + text.len(), first + columns);
     }
@@ -644,8 +748,37 @@ fn in_word(c: char) -> bool {
     has_words && !is_arabic_digit(c) && c.width() == Some(1)
 }
 
+/// Keep Hebrew and Arabic (and other RTL scripts) in separate words so two
+/// fallback fonts with equal metrics cannot merge inside one section.
+fn rtl_script_group(c: char) -> u8 {
+    if matches!(c, '\u{590}'..='\u{5FF}' | '\u{FB1D}'..='\u{FB4F}') {
+        1
+    } else if runs_backwards(c) {
+        2
+    } else {
+        0
+    }
+}
+
+/// Whether `harfrust::guess_segment_properties` sets `text` right-to-left:
+/// determined by the first non-accent character, falling back to accents if
+/// the piece consists solely of combining marks.
+fn first_strong_is_rtl(text: &str) -> bool {
+    text.chars()
+        .find(|&c| !is_accent(c))
+        .map_or_else(|| text.chars().any(runs_backwards), runs_backwards)
+}
+
 /// Whether `c` is from a script that the shaper sets from right to left.
+/// Excludes `Script::COMMON` characters (`،`, `؛`, `؟`, `ـ`, `﴾`, `﴿`, Siyaq
+/// numbers) which `harfrust` shapes left-to-right.
 fn runs_backwards(c: char) -> bool {
+    if matches!(
+        c,
+        '\u{60C}' | '\u{61B}' | '\u{61F}' | '\u{640}' | '\u{FD3E}' | '\u{FD3F}' | '\u{1EC70}'..='\u{1ED4F}'
+    ) {
+        return false;
+    }
     matches!(c, '\u{590}'..='\u{8FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFC}'
         | '\u{10800}'..='\u{10C7F}' | '\u{10D00}'..='\u{10FFF}' | '\u{1E800}'..='\u{1EFFF}')
 }
@@ -653,7 +786,11 @@ fn runs_backwards(c: char) -> bool {
 /// Whether `c` is one of the digits that the shaper sets from right to left with
 /// the letters around them, although their numbers run from left to right.
 fn is_arabic_digit(c: char) -> bool {
-    matches!(c, '\u{660}'..='\u{669}' | '\u{6F0}'..='\u{6F9}' | '\u{10D30}'..='\u{10D49}' | '\u{10E60}'..='\u{10E7E}')
+    matches!(
+        c,
+        '\u{660}'..='\u{669}' | '\u{6F0}'..='\u{6F9}' | '\u{10D30}'..='\u{10D49}'
+            | '\u{10E60}'..='\u{10E7E}' | '\u{1E950}'..='\u{1E959}'
+    )
 }
 
 fn is_plain(text: &str) -> bool {
@@ -675,6 +812,7 @@ pub fn append(job: &mut LayoutJob, spans: &[(&str, TextFormat)], line_height: f3
         }
         return None;
     }
+    let spans: Vec<(&str, &TextFormat)> = spans.iter().filter(|(text, _)| !text.is_empty()).map(|(t, f)| (*t, f)).collect();
     let LayoutJob { text, sections, .. } = job;
     let (mut at, first) = (text.len(), sections.len());
     let ends: Vec<usize> = spans.iter().scan(at, |end, (text, _)| {
@@ -703,7 +841,7 @@ pub fn append(job: &mut LayoutJob, spans: &[(&str, TextFormat)], line_height: f3
                 let (span, seam) = (holder(at), ends[holder(at)].min(end));
                 (span, text[seam..end].find(|c| !is_accent(c)).map_or(end, |accents| seam + accents))
             };
-            let same = |of: usize| of == span || spans[of].1 == spans[span].1;
+            let same = |of: usize| of == span || *spans[of].1 == *spans[span].1;
             let goes_on = last.is_some_and(|(of, shut)| same(of) && (at > start || !shut && !closed));
             match sections.last_mut() {
                 Some(section) if goes_on => section.byte_range.end = ByteIndex(to),
@@ -711,7 +849,7 @@ pub fn append(job: &mut LayoutJob, spans: &[(&str, TextFormat)], line_height: f3
                     // epaint forgets which section a glyph is from, but not the height of its
                     // line. So that differs from section to section, by less than any screen
                     // shows, and `TOP` keeps it out of the sums for where a letter stands.
-                    let height = f32::from_bits(line_height.to_bits().saturating_sub(1 + (sections.len() - first) as u32 % 1_000));
+                    let height = f32::from_bits(line_height.to_bits().saturating_sub(1 + (sections.len() - first) as u32 % 4_096));
                     let format = TextFormat { line_height: Some(height), valign: Align::TOP, ..spans[span].1.clone() };
                     sections.push(LayoutSection { leading_space: 0.0, byte_range: ByteIndex(at)..ByteIndex(to), format });
                 }
@@ -1464,5 +1602,39 @@ mod tests {
         let [(_, area)] = backgrounds(row)[..] else { panic!("one background") };
         assert_eq!((area.left(), area.right()), (row.glyphs[3].pos.x, row.glyphs[6].pos.x));
         assert_eq!(drawn_at(row, &row.glyphs[6]).unwrap().y_range(), Rangef::new(0.0, row.size.y));
+    }
+
+    #[test]
+    fn combining_marks_rtl_punctuation_and_adlam_digits_keep_order_and_columns() {
+        // Multi-glyph leave_out followed by a zero-glyph combining mark (C2).
+        let (row, cells) = reshaped("ทำงาน\u{0301}", |glyphs| {
+            let mut parts = [glyphs[0]; 3];
+            parts[1].advance_width = 0.0;
+            glyphs.splice(..2, parts);
+            glyphs.pop();
+        });
+        assert_eq!(row.glyphs.len(), "ทำงาน\u{0301}".chars().count());
+        assert_eq!(cells.len(), row.glyphs.len() + 1);
+        assert!(row.glyphs.windows(2).all(|p| p[0].pos.x <= p[1].pos.x));
+
+        // Arabic punctuation stays LTR (no spurious RTL reversal) (C3).
+        let (galley, _) = drawn(&[line("a،؛،b")], 1.0);
+        let chars: String = galley.rows[0].glyphs.iter().map(|g| g.chr).collect();
+        assert_eq!(chars, "a،؛،b");
+
+        // Flag + ZWJ does not panic or drop columns (H4).
+        let flag_zwj = "🇩🇪\u{200d}a";
+        let (galley, _) = drawn(&[line(flag_zwj)], 1.0);
+        assert_eq!(galley.rows[0].glyphs.len(), flag_zwj.chars().count());
+
+        // Mid-word column lookup returns an exact char boundary inside a Word piece (H5).
+        let word = "hello";
+        let (byte, col) = character_at(word, [word], 2);
+        assert_eq!((byte, col), (2, 2));
+
+        // Adlam digits are isolated like other RTL digits (M3).
+        let adlam = "\u{1E950}\u{1E951}";
+        let parts: Vec<&str> = pieces(adlam).map(|p| p.text).collect();
+        assert_eq!(parts, ["\u{1E950}", "\u{1E951}"]);
     }
 }

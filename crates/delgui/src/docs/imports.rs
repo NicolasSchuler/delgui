@@ -80,12 +80,26 @@ impl Sources {
                         place.pop();
                     }
                 }
+                ("extern", ["crate", name, "as", alias, ";", behind @ ..]) if is_word(name) && is_word(alias) => {
+                    self.modules.get_mut(&place).unwrap().imports.push(((*alias).to_owned(), vec![(*name).to_owned()]));
+                    rest = behind;
+                }
+                ("extern", ["crate", name, ";", behind @ ..]) if is_word(name) => {
+                    self.modules.get_mut(&place).unwrap().imports.push(((*name).to_owned(), vec![(*name).to_owned()]));
+                    rest = behind;
+                }
                 ("use", [first, ..]) if *first != "<" => {
                     let imports = &mut self.modules.get_mut(&place).unwrap().imports;
                     rest = import(behind, Vec::new(), imports);
                 }
                 // Behind a dot or a type in angle brackets is something of its own.
-                (word, _) if is_word(word) && before[1] != "." && before != [">", "::"] => {
+                // A multi-segment path after `>::` (such as `a > ::std::fs::read`)
+                // is still a crate-rooted path rather than a single associated item.
+                (word, _)
+                    if is_word(word)
+                        && before[1] != "."
+                        && (before != [">", "::"] || matches!(rest, ["::", next, ..] if is_word(next))) =>
+                {
                     let mut path = vec![word.to_owned()];
                     while let ["::", next, behind @ ..] = rest && is_word(next) {
                         path.push((*next).to_owned());
@@ -114,7 +128,9 @@ impl Sources {
         for (place, module) in self.modules.iter().filter(|(_, module)| module.file == file) {
             let globs = module.imports.iter().filter(|(name, _)| name == "*");
             let globs: Vec<Name> = globs.filter_map(|(_, path)| self.resolve(place, path, &[])).collect();
-            found.extend(module.imports.iter().filter_map(|(_, path)| self.resolve(place, path, &globs)));
+            found.extend(module.imports.iter().filter_map(|(_, path)| {
+                self.resolve(place, path, &globs).or_else(|| (path.len() == 1).then(|| path.clone()))
+            }));
             for path in &module.mentions {
                 let name = self.resolve(place, path, &globs);
                 // A variable can have the name of a module, and `ui` often does.
@@ -212,8 +228,13 @@ impl Sources {
             return Some(below);
         }
         let (_, path) = self.modules.get(place)?.imports.iter().find(|(name, _)| name == word)?;
-        // `use egui::{self, Ui}`: the first word is the crate and not the import.
-        if path[0] == word { Some(path.clone()) } else { self.resolve(place, path, &[]) }
+        // `use egui::{self, Ui}` or `extern crate libc as c`: a crate name
+        // itself has no local entry, so fall back to the single-word path.
+        if path[0] == word {
+            Some(path.clone())
+        } else {
+            self.resolve(place, path, &[]).or_else(|| (path.len() == 1).then(|| path.clone()))
+        }
     }
 }
 
@@ -270,12 +291,28 @@ fn tokens(source: &str) -> Vec<&str> {
         let hashes = rest[word..].len() - rest[word..].trim_start_matches('#').len();
         let raw = ["r", "br", "cr"].contains(&&rest[..word]) && rest[word + hashes..].starts_with('"');
         let until = |start: usize, end: &str| rest[start..].find(end).map_or(rest.len(), |at| start + at + end.len());
-        let (length, named) = if rest.starts_with("//") {
-            (until(0, "\n"), false)
+        let (length, token) = if rest.starts_with("//") {
+            (until(0, "\n"), None)
         } else if rest.starts_with("/*") {
-            (until(0, "*/"), false)
+            let bytes = rest.as_bytes();
+            let (mut i, mut depth) = (2, 1usize);
+            while i + 1 < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            (if depth == 0 { i } else { rest.len() }, None)
         } else if raw {
-            (until(word + hashes + 1, &format!("\"{}", "#".repeat(hashes))), false)
+            (until(word + hashes + 1, &format!("\"{}", "#".repeat(hashes))), None)
+        } else if rest.starts_with("r#") && rest[2..].starts_with(|c: char| c.is_alphabetic() || c == '_') {
+            let ident = rest[2..].find(|next: char| !next.is_alphanumeric() && next != '_').unwrap_or(rest.len() - 2);
+            (2 + ident, Some(&rest[2..2 + ident]))
         } else if first == '"' {
             let mut escaped = false;
             let end = rest[1..].find(|next| {
@@ -283,37 +320,62 @@ fn tokens(source: &str) -> Vec<&str> {
                 escaped = next == '\\' && !escaped;
                 ends
             });
-            (end.map_or(rest.len(), |end| end + 2), false)
+            (end.map_or(rest.len(), |end| end + 2), None)
         } else if rest.starts_with("'\\") {
-            (until(3, "'"), false)
+            (until(3, "'"), None)
         } else if first == '\'' {
             // A letter in quotes, or a lifetime.
             let letter = rest[1..].chars().next().map_or(1, |letter| 1 + letter.len_utf8());
             let name = rest[1..].find(|next: char| !next.is_alphanumeric() && next != '_');
-            (if rest[letter..].starts_with('\'') { letter + 1 } else { name.map_or(rest.len(), |end| end + 1) }, false)
+            (if rest[letter..].starts_with('\'') { letter + 1 } else { name.map_or(rest.len(), |end| end + 1) }, None)
         } else if word > 0 {
-            (word, !first.is_numeric())
+            (word, (!first.is_numeric()).then_some(&rest[..word]))
         } else if ["::", "..", "->", "=>"].iter().any(|sign| rest.starts_with(sign)) {
-            (2, true)
+            (2, Some(&rest[..2]))
         } else {
-            (first.len_utf8(), !first.is_whitespace())
+            let len = first.len_utf8();
+            (len, (!first.is_whitespace()).then_some(&rest[..len]))
         };
-        if named {
-            found.push(&rest[..length]);
+        if let Some(token) = token {
+            found.push(token);
         }
         rest = &rest[length..];
     }
     found
 }
 
+/// Whether `tokens` begins with an attribute that exists only under `cfg(test)`.
+fn is_test_attr(tokens: &[&str]) -> bool {
+    if tokens.starts_with(&["#", "[", "test", "]"]) || tokens.starts_with(&["#", "[", "cfg", "(", "test", ")"]) {
+        return true;
+    }
+    let Some(rest) = tokens.strip_prefix(&["#", "[", "cfg", "(", "all", "("]) else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let mut start = true;
+    for (i, &token) in rest.iter().enumerate() {
+        match token {
+            "(" => {
+                depth += 1;
+                start = false;
+            }
+            ")" if depth == 0 => return false,
+            ")" => depth -= 1,
+            "," if depth == 0 => start = true,
+            "test" if depth == 0 && start && matches!(rest.get(i + 1), Some(&"," | &")")) => return true,
+            _ if depth == 0 => start = false,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// The code that is built outside of tests as well.
 fn without_tests<'a>(tokens: &[&'a str]) -> Vec<&'a str> {
     let (mut kept, mut rest) = (Vec::new(), tokens);
     while let [token, behind @ ..] = rest {
-        let only_tests = [
-            &["#", "[", "test", "]"][..], &["#", "[", "cfg", "(", "test", ")"], &["#", "[", "cfg", "(", "all", "(", "test"],
-        ];
-        if only_tests.iter().any(|attribute| rest.starts_with(attribute)) {
+        if is_test_attr(rest) {
             rest = &rest[item(rest)..];
         } else {
             kept.push(*token);
@@ -326,8 +388,8 @@ fn without_tests<'a>(tokens: &[&'a str]) -> Vec<&'a str> {
 /// How many tokens the item at the start of `tokens` has, with its attributes:
 /// up to its semicolon, its last brace, or the comma behind a field.
 fn item(tokens: &[&str]) -> usize {
-    let (mut open, mut generics) = (0, 0);
-    let mut attribute = false;
+    let (mut open, mut generics) = (0usize, 0usize);
+    let (mut attribute, mut keyword_item) = (false, false);
     for (at, token) in tokens.iter().enumerate() {
         match *token {
             "#" if open == 0 => attribute = true,
@@ -340,9 +402,15 @@ fn item(tokens: &[&str]) -> usize {
                 }
                 attribute &= open > 0;
             }
-            "<" if open == 0 => generics += 1,
-            ">" if open == 0 => generics -= 1,
-            ";" | "," if open == 0 && generics == 0 && !attribute => return at + 1,
+            "fn" | "impl" | "trait" | "mod" | "use" | "const" | "static" | "type" | "extern" | "struct" | "enum" | "union"
+                if open == 0 && !attribute =>
+            {
+                keyword_item = true;
+            }
+            "<" if open == 0 && !attribute => generics += 1,
+            ">" if open == 0 && !attribute => generics = generics.saturating_sub(1),
+            ";" if open == 0 && !attribute => return at + 1,
+            "," if open == 0 && generics == 0 && !attribute && !keyword_item => return at + 1,
             _ => {}
         }
     }

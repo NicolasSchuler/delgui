@@ -49,9 +49,14 @@ impl Following {
                 self.changed((*path).clone(), Instant::now());
             }
         }
-        let wanted: Vec<_> = followed.iter().map(|(_, path)| *path).collect();
+        let mut wanted: Vec<&PathBuf> = Vec::new();
+        for (_, path) in &followed {
+            if !wanted.iter().any(|seen| same_entry(seen, path)) {
+                wanted.push(*path);
+            }
+        }
         self.followed = followed.iter().map(|(source, _)| *source).collect();
-        self.pending.retain(|path, _| wanted.contains(&path));
+        self.pending.retain(|path, _| wanted.iter().any(|w| same_entry(w, path)));
         if wanted.is_empty() {
             self.watcher = None;
             return Ok(Vec::new());
@@ -63,7 +68,7 @@ impl Following {
         let watcher = self.watcher.as_mut().expect("watcher created above");
         // A removed panel can no longer say which directory to release.
         for path in watcher.watched() {
-            if !wanted.iter().any(|wanted| **wanted == path) {
+            if !wanted.iter().any(|wanted| same_entry(wanted, &path)) {
                 watcher.unwatch(&path);
             }
         }
@@ -123,17 +128,17 @@ impl Following {
             // liveness interval.
             backend_error = self.poll();
         }
-        for path in panels.iter().filter(|p| p.watch && !p.edited && p.disk_stale.is_none()).filter_map(|p| p.path.as_ref()) {
+        for path in panels.iter().filter(|p| p.watch && p.disk_stale.is_none()).filter_map(|p| p.path.as_ref()) {
             let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-            if !parent.is_dir() {
-                self.pending.entry(path.clone()).or_insert(Written { first: self.checked, last: self.checked });
+            if !parent.is_dir() && !self.pending.keys().any(|existing| same_entry(existing, path)) {
+                self.pending.insert(path.clone(), Written { first: self.checked, last: self.checked });
             }
         }
         backend_error
     }
 
     /// Reconcile only the paths whose deadlines expired. Local edits suspend
-    /// reloading but still need a warning if the file changed on disk.
+    /// reloading but still need a warning if the file changed or disappeared on disk.
     pub(super) fn reload_due(&mut self, panels: &mut [Panel], ctx: &egui::Context) -> Reloads {
         let watch_error = self.check_directories(panels, ctx);
         let due = self.take_due(ctx);
@@ -148,7 +153,16 @@ impl Following {
                 continue;
             }
             if panel.edited {
-                panel.changed_on_disk = saved_file_stamp(path) != panel.loaded;
+                match saved_file_stamp(path) {
+                    None => {
+                        panel.changed_on_disk = false;
+                        panel.removed_on_disk = true;
+                    }
+                    Some(stamp) => {
+                        panel.removed_on_disk = false;
+                        panel.changed_on_disk = Some(stamp) != panel.loaded;
+                    }
+                }
             } else if panel.reload() == Reload::Changed {
                 changed.push(i);
             }

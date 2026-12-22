@@ -27,7 +27,15 @@ define_class!(
         // SAFETY: Matches -[NSApplication terminate:]. Returning keeps the
         // event loop alive until eframe has handled the request and saved.
         #[unsafe(method(terminate:))]
-        fn terminate(&self, _sender: Option<&AnyObject>) {
+        fn terminate(&self, sender: Option<&AnyObject>) {
+            let connected = CONTEXT.with(|slot| slot.get().is_some());
+            if !connected {
+                // Before eframe connects its Context (for example while a
+                // startup error alert is up), defer to AppKit's normal quit.
+                // SAFETY: Forwarding -[NSApplication terminate:] to superclass.
+                let _: () = unsafe { msg_send![super(self), terminate: sender] };
+                return;
+            }
             request_quit();
             if self.isHidden() {
                 self.unhide(None);

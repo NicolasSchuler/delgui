@@ -461,3 +461,71 @@ fn clear_remove_and_replace_ask_about_any_text_without_a_file() {
         }
     }
 }
+
+#[test]
+fn copying_elsewhere_or_failed_copy_still_asks_on_close() {
+    use egui_kittest::kittest::Queryable as _;
+
+    // Copying another text (e.g. Copy diff) overwrites the clipboard so the
+    // unsaved result is no longer safely on the clipboard (S1).
+    let dir = tempfile::tempdir().unwrap();
+    let mut window = open(plain(), combining(dir.path()));
+    click(&mut window, TAKE);
+    copied(&mut window, "Copy");
+    assert!(window.state().unsaved_panels().is_empty());
+    click(&mut window, "Copy diff");
+    assert_eq!(asked_about(&mut window), vec!['C']);
+
+    // A failed clipboard copy must report an error and keep the result unsaved (S2).
+    let dir = tempfile::tempdir().unwrap();
+    let mut window = open(plain(), combining(dir.path()));
+    click(&mut window, TAKE);
+    desktop::answers::fail_copy(Some("clipboard busy"));
+    window
+        .get_all_by(|node| node.label().as_deref() == Some("Copy"))
+        .next()
+        .expect("result Copy button")
+        .click();
+    settle(&mut window);
+    assert!(says(&window, "Could not copy the result to the clipboard: clipboard busy"));
+    desktop::answers::fail_copy(None);
+    assert_eq!(asked_about(&mut window), vec!['C']);
+}
+
+#[test]
+fn clear_asks_when_backing_file_was_deleted_or_saved_for_git() {
+    // Deleting the backing file on disk means clearing would lose the last copy (S8).
+    let dir = tempfile::tempdir().unwrap();
+    let a = file(dir.path(), "a.txt", BASE);
+    let b = file(dir.path(), "b.txt", OTHER);
+    let mut window = open(plain(), Launch { files: vec![a, b.clone()], ..Launch::default() });
+    std::fs::remove_file(&b).unwrap();
+    click(&mut window, "Panel B options");
+    click(&mut window, "Clear panel");
+    assert!(matches!(window.state().dialog, Some(Dialog::Discard { .. })));
+
+    // Confirming Clear on Panel B restores focus to Panel B's new editor (V1).
+    click(&mut window, "Clear panel");
+    assert!(super::window::focused(&window).1.starts_with("Panel B editor"));
+
+    // In mergetool mode, Remove the result panel is hidden (Gemini #1) and
+    // saving then undo/redo back to the saved text clears dirty (S3).
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ["base.txt", "local.txt", "remote.txt", "merged.txt"].map(|n| file(dir.path(), n, BASE));
+    std::fs::write(&paths[2], THEIRS).unwrap();
+    let (mut window, _) = mergetool(paths);
+    click(&mut window, "Result options");
+    assert!(!says(&window, "Remove the result panel"));
+    press(&mut window, Modifiers::NONE, Key::Escape);
+
+    press(&mut window, Modifiers::COMMAND, Key::S);
+    let result = window.state().result_panel().unwrap();
+    assert!(!window.state().panels[result].dirty);
+    click(&mut window, "Restore the original text");
+    assert!(window.state().panels[result].dirty);
+    press(&mut window, Modifiers::COMMAND, Key::Z);
+    assert!(
+        !window.state().panels[result].dirty,
+        "undoing back to the saved merge text must clear dirty"
+    );
+}

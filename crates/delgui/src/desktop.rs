@@ -9,6 +9,20 @@
 use std::ffi::OsString;
 #[cfg(not(test))]
 use std::path::PathBuf;
+#[cfg(all(not(test), target_os = "linux"))]
+use std::sync::Mutex;
+
+/// Where the pointer is while files are dragged over the window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DragAt {
+    /// Inside the window's content area, in physical-independent points from its top left.
+    At(egui::Pos2),
+    /// The desktop reported that the pointer is outside the window's content area
+    /// (for example over the macOS title bar).
+    Outside,
+    /// The desktop does not report pointer positions during a drag (e.g. X11).
+    Unknown,
+}
 
 /// The file picked in the system's open dialog, or `None` for Cancel.
 #[cfg(not(test))]
@@ -38,15 +52,63 @@ pub fn clipboard_text() -> Option<String> {
     pasteable(arboard::Clipboard::new().ok()?.get_text().ok()?)
 }
 
-/// Where the pointer is while files are dragged over the window, in points from its
-/// top left corner. `None` if the desktop does not say, and only macOS does: on X11
-/// winit learns the position and keeps it to itself.
+/// Write `text` to the system clipboard, returning an error if the clipboard
+/// cannot be accessed or updated.
 #[cfg(not(test))]
-pub fn dragging_at() -> Option<egui::Pos2> {
+pub fn copy_text(ctx: &egui::Context, text: String) -> Result<(), String> {
+    // On Wayland, `egui-winit`'s smithay-clipboard owns the focused display
+    // connection; `arboard` without `wayland-data-control` only speaks X11.
+    if cfg!(target_os = "linux") && on_wayland(|name| std::env::var_os(name)) {
+        ctx.copy_text(text);
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Keep one X11 clipboard owner alive for the process lifetime so the
+        // selection does not vanish when a temporary `arboard::Clipboard` drops.
+        static X11_CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
+        let mut guard = X11_CLIPBOARD.lock().unwrap_or_else(|poison| poison.into_inner());
+        if guard.is_none() {
+            *guard = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
+        }
+        if let Some(clipboard) = guard.as_mut() {
+            if let Err(first_err) = clipboard.set_text(text.clone()) {
+                // Reconnect once in case the X11 clipboard handle went stale.
+                match arboard::Clipboard::new() {
+                    Ok(mut fresh) => {
+                        let res = fresh.set_text(text).map_err(|e| e.to_string());
+                        *guard = Some(fresh);
+                        return res;
+                    }
+                    Err(_) => return Err(first_err.to_string()),
+                }
+            }
+            return Ok(());
+        }
+        Err("clipboard unavailable".into())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = ctx;
+        arboard::Clipboard::new()
+            .and_then(|mut clipboard| clipboard.set_text(text))
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Where the pointer is while files are dragged over the window, in points from its
+/// top left corner. `DragAt::Unknown` if the desktop does not say, and only macOS
+/// reports it: on X11 winit learns the position and keeps it to itself.
+#[cfg(not(test))]
+pub fn dragging_at() -> DragAt {
     #[cfg(target_os = "macos")]
-    let at = crate::pointer::in_window();
+    let at = match crate::pointer::in_window() {
+        crate::pointer::Found::At(pos) => DragAt::At(pos),
+        crate::pointer::Found::Outside => DragAt::Outside,
+        crate::pointer::Found::Unknown => DragAt::Unknown,
+    };
     #[cfg(not(target_os = "macos"))]
-    let at = None;
+    let at = DragAt::Unknown;
     at
 }
 
@@ -59,7 +121,7 @@ pub fn takes_drops() -> bool {
 
 /// Whether winit opens its windows on Wayland, by the rule it uses itself. It
 /// prefers Wayland to X11 where there are both.
-fn on_wayland(variable: impl Fn(&str) -> Option<OsString>) -> bool {
+pub(crate) fn on_wayland(variable: impl Fn(&str) -> Option<OsString>) -> bool {
     ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"].into_iter().any(|name| variable(name).is_some_and(|value| !value.is_empty()))
 }
 
@@ -73,7 +135,7 @@ fn pasteable(text: String) -> Option<String> {
 }
 
 #[cfg(test)]
-pub use answers::{choose_destination, choose_file, clipboard_text, dragging_at, takes_drops};
+pub use answers::{choose_destination, choose_file, clipboard_text, copy_text, dragging_at, takes_drops};
 
 /// The desktop as a test sets it up, one per test thread.
 #[cfg(test)]
@@ -82,12 +144,25 @@ pub mod answers {
     use std::collections::VecDeque;
     use std::path::PathBuf;
 
+    use super::DragAt;
+
     thread_local! {
         static PATHS: RefCell<VecDeque<PathBuf>> = const { RefCell::new(VecDeque::new()) };
         static CLIPBOARD: RefCell<String> = const { RefCell::new(String::new()) };
+        static COPY_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
         static PROPOSED: RefCell<Vec<(String, Option<PathBuf>)>> = const { RefCell::new(Vec::new()) };
-        static DRAGGING_AT: Cell<Option<egui::Pos2>> = const { Cell::new(None) };
+        static DRAGGING_AT: Cell<DragAt> = const { Cell::new(DragAt::Unknown) };
         static TAKES_DROPS: Cell<bool> = const { Cell::new(true) };
+    }
+
+    /// Reset all queued desktop answers on this test thread.
+    pub fn clear() {
+        PATHS.with_borrow_mut(VecDeque::clear);
+        CLIPBOARD.with_borrow_mut(String::clear);
+        COPY_ERROR.with_borrow_mut(|err| *err = None);
+        PROPOSED.with_borrow_mut(Vec::clear);
+        DRAGGING_AT.set(DragAt::Unknown);
+        TAKES_DROPS.set(true);
     }
 
     /// The next file dialog, to open or to save, answers with this path.
@@ -100,13 +175,18 @@ pub mod answers {
         CLIPBOARD.with_borrow_mut(|clipboard| text.clone_into(clipboard));
     }
 
+    /// Make `copy_text` fail with this error until cleared with `None`.
+    pub fn fail_copy(error: Option<&str>) {
+        COPY_ERROR.with_borrow_mut(|slot| *slot = error.map(str::to_owned));
+    }
+
     /// The name and folder every save dialog so far has proposed.
     pub fn proposed() -> Vec<(String, Option<PathBuf>)> {
         PROPOSED.with_borrow(Clone::clone)
     }
 
-    /// Say from now on that a drag is here.
-    pub fn drag_at(at: Option<egui::Pos2>) {
+    /// Say from now on where a drag is (or whether it is outside or unknown).
+    pub fn drag_at(at: DragAt) {
         DRAGGING_AT.set(at);
     }
 
@@ -115,7 +195,7 @@ pub mod answers {
         TAKES_DROPS.set(false);
     }
 
-    pub fn dragging_at() -> Option<egui::Pos2> {
+    pub fn dragging_at() -> DragAt {
         DRAGGING_AT.get()
     }
 
@@ -134,6 +214,15 @@ pub mod answers {
 
     pub fn clipboard_text() -> Option<String> {
         super::pasteable(CLIPBOARD.with_borrow(Clone::clone))
+    }
+
+    pub fn copy_text(ctx: &egui::Context, text: String) -> Result<(), String> {
+        if let Some(err) = COPY_ERROR.with_borrow(Clone::clone) {
+            return Err(err);
+        }
+        CLIPBOARD.with_borrow_mut(|clipboard| text.clone_into(clipboard));
+        ctx.copy_text(text);
+        Ok(())
     }
 }
 

@@ -10,7 +10,12 @@ const DELGUI: &str = env!("CARGO_BIN_EXE_delgui");
 
 fn without_dependencies(args: &[&str]) -> Output {
     let empty = tempfile::tempdir().unwrap();
-    Command::new(DELGUI).args(args).env("PATH", empty.path()).output().unwrap()
+    Command::new(DELGUI)
+        .args(args)
+        .env("PATH", empty.path())
+        .env("HOME", empty.path())
+        .output()
+        .unwrap()
 }
 
 #[test]
@@ -23,6 +28,24 @@ fn help_and_version_do_not_need_delta_or_git() {
         assert!(help.status.success());
         let usage = String::from_utf8(help.stdout).unwrap();
         assert!(usage.contains(r#"difftool.delgui.cmd 'delgui -- "$LOCAL" "$REMOTE"'"#));
+    }
+}
+
+#[test]
+fn closed_stdout_on_help_or_version_does_not_panic() {
+    for flag in ["--version", "--help"] {
+        let mut child = Command::new(DELGUI)
+            .arg(flag)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take());
+        let status = child.wait().unwrap();
+        let mut stderr = String::new();
+        std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+        assert!(status.success(), "{flag} failed on closed stdout: {status:?}, stderr={stderr:?}");
+        assert!(!stderr.contains("panicked"), "{flag} panicked on broken pipe: {stderr:?}");
     }
 }
 

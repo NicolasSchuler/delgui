@@ -278,6 +278,13 @@ impl Settings {
             this.ui_font_strong = None;
         }
         if this
+            .ui_font_strong
+            .as_ref()
+            .is_some_and(|f| crate::fonts::load(f).is_none())
+        {
+            this.ui_font_strong = None;
+        }
+        if this
             .mono_font
             .as_ref()
             .is_some_and(|f| crate::fonts::load(f).is_none())
@@ -413,7 +420,7 @@ impl Settings {
         fs::create_dir_all(profile_dir(file))?;
         let lock = File::options().create(true).truncate(false).read(true).write(true)
             .open(file.with_extension("lock"))?;
-        lock.lock()?;
+        acquire_lock(&lock, std::time::Duration::from_secs(1))?;
 
         let Profile { bytes, mut values, saved, intact } = Profile::read(file)?;
         let mut fields = saved.clone();
@@ -456,7 +463,12 @@ impl Profile {
         };
         let (saved, intact) = if let Some(text) = values.remove(eframe::APP_KEY) {
             Fields::read(&text)
-        } else if let Some(name) = values.keys().find(|name| !["window", "egui"].contains(&name.as_str())).cloned() {
+        } else if let Some(name) = values
+            .keys()
+            .filter(|name| !["window", "egui"].contains(&name.as_str()))
+            .min()
+            .cloned()
+        {
             // An entry that is not eframe's either is ours, with a slip in its name.
             (Fields::read(&values.remove(&name).unwrap_or_default()).0, false)
         } else {
@@ -526,10 +538,20 @@ impl Fields {
     ///
     /// A quote or a bracket that is missing makes one value swallow those behind
     /// it. So it counts only if it ends where a value has to end, and otherwise
-    /// this goes on right behind its name.
+    /// this goes on right behind its name. Complete comments and valid unknown
+    /// fields (such as a newer version's nested struct) are skipped whole so
+    /// names inside them are not mistaken for top-level settings.
     fn salvage(mut text: &str) -> Self {
         let mut fields = Self::default();
-        while let Some((name, behind)) = next_name(text) {
+        while !text.is_empty() {
+            let trimmed = skip_closed_comments(text);
+            if let Some(after_unknown) = skip_valid_unknown_field(trimmed) {
+                text = after_unknown;
+                continue;
+            }
+            let Some((name, behind)) = next_name(trimmed) else {
+                break;
+            };
             text = behind;
             if let Ok(mut ron) = ron::Deserializer::from_str(behind)
                 && let Ok(value) = Box::<RawValue>::deserialize(&mut ron)
@@ -567,13 +589,23 @@ impl Fields {
     }
 }
 
+/// Format a RON struct field name, adding `r#` whenever RON requires a raw
+/// identifier (such as hyphens or a leading digit).
+fn field_key(name: &str) -> String {
+    let mut chars = name.chars();
+    let plain = chars.next().is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric());
+    if plain { name.to_owned() } else { format!("r#{name}") }
+}
+
 /// As ron, the way the preferences are saved.
 impl fmt::Display for Fields {
     fn fmt(&self, out: &mut fmt::Formatter) -> fmt::Result {
-        let fields: Vec<_> = self.0.iter().map(|(name, value)| {
-            let plain = name.chars().all(|c| c == '_' || c.is_alphanumeric());
-            format!("{}{name}:{value}", if plain { "" } else { "r#" })
-        }).collect();
+        let fields: Vec<_> = self
+            .0
+            .iter()
+            .map(|(name, value)| format!("{}:{value}", field_key(name)))
+            .collect();
         write!(out, "({})", fields.join(","))
     }
 }
@@ -596,7 +628,70 @@ impl<'de> Visitor<'de> for &mut Fields {
 /// Whether this version can use `value` for the preference `name`. It has nothing
 /// against a name that it does not know.
 fn is_readable(name: &str, value: &RawValue) -> bool {
-    ron::from_str::<Settings>(&format!("({name}:{value})")).is_ok()
+    ron::from_str::<Settings>(&format!("({}:{value})", field_key(name))).is_ok()
+}
+
+/// Skip whitespace, leading delimiters, and *properly closed* RON comments.
+/// An unclosed comment (such as `// none` inside a single-line damaged file) is
+/// left intact so salvage can still recover fields written after it.
+fn skip_closed_comments(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        if let Some(rest) = text.strip_prefix("//") {
+            if let Some(nl) = rest.find('\n') {
+                text = &rest[nl + 1..];
+                continue;
+            }
+            break;
+        }
+        if let Some(rest) = text.strip_prefix("/*") {
+            let mut depth = 1usize;
+            let bytes = rest.as_bytes();
+            let mut i = 0;
+            while i + 1 < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth == 0 {
+                text = &rest[i..];
+                continue;
+            }
+            break;
+        }
+        break;
+    }
+    text
+}
+
+/// If `text` starts at a top-level unknown field with a complete valid RON
+/// value (e.g. `minimap:(theme:Light),`), skip past it so salvage never reads
+/// nested keys from inside it.
+fn skip_valid_unknown_field(text: &str) -> Option<&str> {
+    let trimmed = text.trim_start_matches([' ', '\t', '\r', '\n', '(', ',']);
+    let trimmed = skip_closed_comments(trimmed);
+    let rest = trimmed.strip_prefix("r#").unwrap_or(trimmed);
+    let end = rest
+        .find(|c: char| !(c == '_' || c == '-' || c.is_ascii_alphanumeric()))
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    let ident = &rest[..end];
+    if NAMES.iter().any(|(known, _)| *known == ident) {
+        return None;
+    }
+    let after_colon = rest[end..].trim_start().strip_prefix(':')?;
+    let mut ron = ron::Deserializer::from_str(after_colon).ok()?;
+    let _value = Box::<RawValue>::deserialize(&mut ron).ok()?;
+    let rem = ron.remainder();
+    rem.trim_start().starts_with([',', ')']).then_some(rem)
 }
 
 /// The next name of a preference in `text`, and what is behind its colon.
@@ -643,11 +738,50 @@ fn to_ron(value: &impl Serialize) -> io::Result<String> {
     ron::ser::to_string(value).map_err(io::Error::other)
 }
 
+fn acquire_lock(lock: &File, timeout: std::time::Duration) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "another delgui window is holding the preferences lock",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+}
+
+/// Resolve symlinks on the profile path so dotfiles links stay links and
+/// updates land on their target file.
+fn profile_target(file: &Path) -> io::Result<PathBuf> {
+    const LINKS: usize = 40;
+    let mut target = file.to_owned();
+    for _ in 0..=LINKS {
+        let Ok(next) = target.read_link() else {
+            return Ok(target);
+        };
+        target = target.parent().unwrap_or(Path::new("")).join(next);
+    }
+    Err(io::Error::other("preferences path is a symlink loop"))
+}
+
 fn write_profile(file: &Path, text: &str) -> io::Result<()> {
-    let mut temp = tempfile::NamedTempFile::new_in(profile_dir(file))?;
+    let target = profile_target(file)?;
+    let dir = profile_dir(&target);
+    fs::create_dir_all(dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    if let Ok(meta) = fs::symlink_metadata(&target) && meta.is_file() {
+        let _ = temp.as_file().set_permissions(meta.permissions());
+    }
     temp.write_all(text.as_bytes())?;
     temp.as_file().sync_all()?;
-    temp.persist(file)?;
+    temp.persist(&target)?;
     Ok(())
 }
 
@@ -687,7 +821,7 @@ fn backup_profile(file: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
 pub fn window_storage_path(file: &Path) -> PathBuf {
     let window = file.with_file_name("window.ron");
     if !window.exists() && let Err(error) = migrate_window_storage(file, &window) {
-        eprintln!("delgui: could not migrate the previous window state: {error}");
+        let _ = writeln!(io::stderr(), "delgui: could not migrate the previous window state: {error}");
     }
     window
 }
@@ -705,6 +839,7 @@ fn migrate_window_storage(file: &Path, window: &Path) -> io::Result<()> {
     }
     let mut temp = tempfile::NamedTempFile::new_in(profile_dir(file))?;
     temp.write_all(to_ron(&values)?.as_bytes())?;
+    temp.as_file().sync_all()?;
     match temp.persist_noclobber(window) {
         Ok(_) => Ok(()),
         Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
@@ -1245,6 +1380,50 @@ mod tests {
         let last = Settings { settings_open: !before.settings_open, ..before.clone() };
         last.save_to(&file, &before).unwrap();
         assert_eq!(Settings::load(Some(&file)).original, Settings { settings_open: last.settings_open, ..first });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn salvage_ignores_nested_unknown_fields_and_closed_comments() {
+        let dir = profile("salvage-nested");
+        let file = dir.join("app.ron");
+        // Nested struct with `theme:Dark` inside an unknown field, plus a closed
+        // block comment containing `theme:Dark`, must not corrupt the real field.
+        let body = "/* (theme:Dark) */\n(minimap:(theme:Dark,wrap:false),theme:Light,wrap:false,broken:@@@)";
+        let stored = Store::from([(eframe::APP_KEY.to_owned(), body.to_owned())]);
+        write_profile(&file, &to_ron(&stored).unwrap()).unwrap();
+        let loaded = Settings::load(Some(&file));
+        assert_eq!(loaded.settings.theme, ThemeChoice::Light);
+        assert!(!loaded.settings.wrap);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn write_profile_preserves_symlink_target_and_lock_times_out_when_held() {
+        let dir = profile("symlink-and-lock");
+        let real = dir.join("real.ron");
+        let link = dir.join("app.ron");
+        let before = Settings::default();
+        seed_profile(&real, &before);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        #[cfg(unix)]
+        {
+            let updated = Settings { wrap: false, ..before.clone() };
+            updated.save_to(&link, &before).unwrap();
+            assert!(link.symlink_metadata().unwrap().file_type().is_symlink(), "app.ron symlink was replaced");
+            assert!(!Settings::load(Some(&link)).settings.wrap);
+        }
+
+        // Holding an exclusive lock on the profile's lock file must fail
+        // save_to promptly rather than blocking the UI thread indefinitely.
+        let lock = File::create(real.with_extension("lock")).unwrap();
+        acquire_lock(&lock, std::time::Duration::from_secs(1)).unwrap();
+        let started = std::time::Instant::now();
+        let err = Settings { wrap: true, ..before.clone() }.save_to(&real, &before).unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "lock wait took too long: {:?}", started.elapsed());
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        drop(lock);
         fs::remove_dir_all(dir).unwrap();
     }
 }

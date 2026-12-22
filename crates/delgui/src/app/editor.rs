@@ -50,7 +50,7 @@ impl Lines<'_> {
     fn whole_line_ends(&self, mut range: CCursorRange, onwards: Option<CCursor>) -> CCursorRange {
         for place in [&mut range.primary, &mut range.secondary] {
             if self.splits_line_end(place.index) {
-                *place = if onwards.is_some_and(|from| from + 1 == *place) { *place + 1 } else { *place - 1 };
+                *place = if onwards.is_some_and(|from| from.index < place.index) { *place + 1 } else { *place - 1 };
             }
         }
         range
@@ -70,6 +70,7 @@ impl TextBuffer for Lines<'_> {
         if text.is_empty() {
             return 0;
         }
+        let at = if self.splits_line_end(at) { CharIndex(at.0 - 1) } else { at };
         let at = self.byte_index_from_char_index(at).0;
         let (before, after) = self.0.split_at(at);
         // As the line ends that it goes into, or the one before it if that is the last one.
@@ -114,6 +115,30 @@ impl TextBuffer for Lines<'_> {
         if end.index.0 == 0 { end } else { self.delete_selected_ccursor_range([end - 1, end]) }
     }
 
+    fn delete_surrounding_chars(
+        &mut self,
+        cursor_range: CCursorRange,
+        before_chars: usize,
+        after_chars: usize,
+    ) -> CCursorRange {
+        let [min, max] = cursor_range.sorted_cursors();
+        let len = self.as_str().chars().count();
+        if after_chars > 0 {
+            let end = CCursor::new(max.index.0.saturating_add(after_chars).min(len));
+            self.delete_selected_ccursor_range([max, end]);
+        }
+        if before_chars > 0 {
+            let start = CCursor::new(min.index.0.saturating_sub(before_chars));
+            let after_del = self.delete_selected_ccursor_range([start, min]);
+            let removed = min.index.0.saturating_sub(after_del.index.0);
+            return CCursorRange::two(
+                CCursor::new(cursor_range.secondary.index.0.saturating_sub(removed)),
+                CCursor::new(cursor_range.primary.index.0.saturating_sub(removed)),
+            );
+        }
+        cursor_range
+    }
+
     fn type_id(&self) -> std::any::TypeId {
         std::any::TypeId::of::<Lines<'static>>()
     }
@@ -128,9 +153,13 @@ impl App {
         let t = ui::tokens(ui);
         let id = self.panels[i].editor_id();
         let area = ui.available_rect_before_wrap();
-        // Of a text that just fits, the margin under the last row is out of view.
-        let fits = |field: egui::Rect| area.expand(EDITOR_PAD).contains_rect(field);
+        // Of a text that just fits vertically, the margin under the last row is out of view.
+        let fits = |field: egui::Rect| {
+            let expanded = area.expand(EDITOR_PAD);
+            field.top() >= expanded.top() && field.bottom() <= expanded.bottom()
+        };
         limit_undo(ui.ctx(), id, &self.panels[i].text);
+        let pre_edit_state = egui::TextEdit::load_state(ui.ctx(), id);
         let version = self.panels[i].version();
         let place = self.navigation.places.iter_mut().find(|place| place.version == version);
         // Somebody who is typing here is not taken anywhere.
@@ -159,7 +188,7 @@ impl App {
                 let margin = Margin::symmetric(8, EDITOR_PAD as i8);
                 // As high as the view and no higher: there is no text yet to scroll
                 // through. Where that is one row, the hint is shortened to it.
-                let room = view.size() - margin.sum();
+                let room = (view.size() - margin.sum()).max(Vec2::ZERO);
                 let one_row = view.height() - EDITOR_PAD < 1.5 * ui.text_style_height(&TextStyle::Monospace);
                 let hint = hint.atom_size(room).atom_max_width(if one_row { room.x } else { f32::INFINITY });
                 let field = egui::TextEdit::multiline(&mut text)
@@ -176,22 +205,22 @@ impl App {
                     .hint_text(hint);
                 // Drawn before the text, but only the laid out text says where.
                 let below = ui.painter().add(egui::Shape::Noop);
-                let cursor = |ctx| egui::TextEdit::load_state(ctx, id).and_then(|state| state.cursor.char_range());
-                let before = cursor(ui.ctx());
+                let before = pre_edit_state.as_ref().and_then(|state| state.cursor.char_range());
                 let mut output = field.show(&mut ui.new_child(egui::UiBuilder::new().max_rect(page)));
                 if let Some(range) = output.cursor_range.filter(|range| Some(*range) != before) {
                     let onwards = before.map(|range| range.primary).filter(|_| ui.input(goes_on_by_one));
-                    output.state.cursor.set_char_range(Some(text.whole_line_ends(range, onwards)));
-                    output.state.store(ui.ctx(), id);
+                    let adjusted = text.whole_line_ends(range, onwards);
+                    if adjusted != range {
+                        output.state.cursor.set_char_range(Some(adjusted));
+                        output.state.store(ui.ctx(), id);
+                        ui.ctx().request_repaint();
+                    }
                 }
                 let response = output.response.response;
                 if let Some((lines, found)) = &marked {
                     let start = mark_place(ui, &t, below, &output.galley, output.galley_pos, lines);
                     if let Some(found) = found {
-                        let [start, end] = [found.start, found.end]
-                            .map(|at| output.galley.pos_from_cursor(egui::text::CCursor::new(at)).translate(output.galley_pos.to_vec2()));
-                        let around = start.union(end).expand2(Vec2::new(1.0, 0.0));
-                        ui.painter().rect_stroke(around, 2.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Outside);
+                        outline_found(ui, &t, &output.galley, output.galley_pos, found);
                     }
                     if reveal {
                         go_to(ui, view.height(), start);
@@ -231,14 +260,23 @@ impl App {
             egui::OutputCommand::CopyText(text) => Some(TextStamp::of_copy(text)),
             _ => None,
         }));
-        if copied.is_some() && self.made_here(i) {
-            self.copied_here = copied;
+        if let Some(copied) = copied {
+            if self.made_here(i) {
+                self.copied_here = Some(copied);
+            }
+            self.result.clipboard_replaced(Some(copied));
         }
         let changed = edited.is_some_and(|text| match self.panels[i].accept_edit(text) {
             Ok(()) => true,
             Err(TooLarge) => {
                 self.messages.too_large();
-                forget_text_undo(ui.ctx(), id);
+                // Restore the pre-edit state (undo history, cursor, IME state)
+                // instead of wiping undo history when an oversized edit is refused.
+                if let Some(state) = pre_edit_state {
+                    state.store(ui.ctx(), id);
+                } else {
+                    forget_text_undo(ui.ctx(), id);
+                }
                 ui.ctx().request_repaint();
                 false
             }
@@ -253,6 +291,9 @@ impl App {
     pub(super) fn find_in_result(&mut self, ctx: &egui::Context) {
         let Some(i) = self.result_panel() else { return };
         let (text, query, id) = (&self.panels[i].text, &self.find_query, self.panels[i].editor_id());
+        if query.is_empty() {
+            return;
+        }
         let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
         let cursor = state.cursor.char_range().map_or(0, |range| range.primary.index.0);
         let after = text.char_indices().nth(cursor).map_or(text.len(), |(at, _)| at);
@@ -337,7 +378,7 @@ fn mark_place(
     let end = view.right() - ui.spacing().scroll.bar_width - 8.0;
     // Beside the text of the first row in view that is short enough, or over the end of
     // the first one if all of them are full.
-    let room = end - name(lines.end).size().x - 12.0 - text_at.x;
+    let room = end - name(lines.end.saturating_sub(1).max(lines.start)).size().x - 12.0 - text_at.x;
     let mut next_line = 0;
     let marked: Vec<(usize, egui::Rect)> = galley.rows.iter().filter_map(|row| {
         let line = next_line;
@@ -348,10 +389,47 @@ fn mark_place(
     let row = marked.iter().find(|(_, row)| row.right() <= room).or(marked.first());
     let (line, middle) = row.map_or((lines.start, top), |(line, row)| (*line, row.center().y + text_at.y));
     let name = name(line);
-    let at = egui::Align2::RIGHT_CENTER.anchor_size(egui::pos2(end, middle), name.size()).expand2(Vec2::new(4.0, 0.0));
+    let half = name.size().y / 2.0;
+    let clamped_middle = if view.height() >= name.size().y {
+        middle.clamp(view.top() + half, view.bottom() - half)
+    } else {
+        middle
+    };
+    let at = egui::Align2::RIGHT_CENTER.anchor_size(egui::pos2(end, clamped_middle), name.size()).expand2(Vec2::new(4.0, 0.0));
     ui.painter().rect(at, radius::CHIP, t.surface_overlay, Stroke::new(1.0, t.border_strong), egui::StrokeKind::Inside);
     ui.painter().galley(at.min + Vec2::new(4.0, 0.0), name, t.text_secondary);
     top
+}
+
+/// Outline a search match in the result editor, drawing one box per visual row
+/// when the match wraps across multiple lines.
+fn outline_found(ui: &egui::Ui, t: &Tokens, galley: &egui::Galley, galley_pos: egui::Pos2, found: &Range<usize>) {
+    let start_c = egui::text::CCursor::new(found.start);
+    let end_c = egui::text::CCursor::new(found.end);
+    let start_pos = galley.pos_from_cursor(start_c);
+    let end_pos = galley.pos_from_cursor(end_c);
+    if (start_pos.top() - end_pos.top()).abs() < 0.5 {
+        let around = start_pos
+            .union(end_pos)
+            .translate(galley_pos.to_vec2())
+            .expand2(Vec2::new(1.0, 0.0));
+        ui.painter().rect_stroke(around, 2.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Outside);
+        return;
+    }
+    let first_y = start_pos.center().y;
+    let last_y = end_pos.center().y;
+    for row in &galley.rows {
+        let rect = row.rect();
+        if rect.bottom() < first_y || rect.top() > last_y {
+            continue;
+        }
+        let left = if rect.y_range().contains(first_y) { start_pos.left() } else { rect.left() };
+        let right = if rect.y_range().contains(last_y) { end_pos.left() } else { rect.right() };
+        let band = egui::Rect::from_x_y_ranges(left..=right.max(left), rect.y_range())
+            .translate(galley_pos.to_vec2())
+            .expand2(Vec2::new(1.0, 0.0));
+        ui.painter().rect_stroke(band, 2.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Outside);
+    }
 }
 
 /// Scroll so that a row is in view, with up to three rows of what comes before it.
@@ -401,11 +479,12 @@ fn limit_undo(ctx: &egui::Context, id: egui::Id, text: &str) {
     let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
     let mut history = Undoer::with_settings(undoer::Settings { max_undos: allowed, ..Default::default() });
     if limit.is_some() {
-        // The number of steps is fixed once a history is made, so they move to a new one.
+        // The number of steps is fixed once a history is made, so move up to
+        // `allowed` recent steps into the new one without walking older ones.
         let mut old = state.undoer();
         state.clear_undoer();
         let mut steps = vec![(state.cursor.char_range().unwrap_or_default(), text.to_owned())];
-        while let Some(before) = old.undo(&steps[steps.len() - 1]) {
+        while steps.len() < allowed && let Some(before) = old.undo(&steps[steps.len() - 1]) {
             steps.push(before.clone());
         }
         for step in steps.into_iter().rev() {

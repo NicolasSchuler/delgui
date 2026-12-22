@@ -14,7 +14,7 @@ fn panel_line_detail_is_updated_with_content_metadata() {
 #[test]
 fn every_tag_of_a_panel_has_a_state_that_shows_it() {
     type Change = fn(&mut Panel);
-    let states: [(&str, Change, &[Tag]); 8] = [
+    let states: [(&str, Change, &[Tag]); 9] = [
         ("untouched", |_| {}, &[]),
         ("edited", |panel| panel.edited = true, &[Tag::Edited]),
         ("followed", |panel| panel.watch = true, &[Tag::Following]),
@@ -23,6 +23,11 @@ fn every_tag_of_a_panel_has_a_state_that_shows_it() {
             "and its file written to since",
             |panel| (panel.watch, panel.edited, panel.changed_on_disk) = (true, true, true),
             &[Tag::Edited, Tag::FollowPaused, Tag::ChangedOnDisk],
+        ),
+        (
+            "and its file removed since",
+            |panel| (panel.watch, panel.edited, panel.removed_on_disk) = (true, true, true),
+            &[Tag::Edited, Tag::FollowPaused, Tag::RemovedOnDisk],
         ),
         ("unreadable", |panel| panel.disk_stale = Some("It is gone.".into()), &[Tag::ReloadFailed]),
         (

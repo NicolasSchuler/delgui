@@ -105,6 +105,14 @@ impl ResultState {
         self.copied = Some(TextStamp::of(&panel.text));
     }
 
+    /// Another clipboard write happened inside delgui: withdraw the safety
+    /// credit for the result unless the clipboard still holds the same text.
+    pub(super) fn clipboard_replaced(&mut self, copied: Option<TextStamp>) {
+        if self.copied.is_some() && self.copied != copied {
+            self.copied = None;
+        }
+    }
+
     /// Whether the result holds work that no file has: a difference was taken or something
     /// typed, and it was not saved since. A save counts while the file still holds it.
     pub(super) fn made_here(&self, panel: &Panel) -> bool {
@@ -128,7 +136,7 @@ impl ResultState {
 
     fn mark_dirty(panel: &mut Panel) {
         panel.resniff();
-        panel.dirty = true;
+        panel.dirty = panel.saved_snapshot.as_deref() != Some(panel.text.as_str());
         panel.edited = panel.path.is_some();
     }
 

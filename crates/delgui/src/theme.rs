@@ -156,12 +156,12 @@ impl Tokens {
                 rgb(0x0f, 0x72, 0x85),
                 rgb(0x5a, 0x62, 0x6c),
                 rgb(0x6a, 0x73, 0x80), // bright black -- numbers of unchanged lines
-                rgb(0xe0, 0x55, 0x48),
-                rgb(0x2e, 0x9c, 0x4a),
-                rgb(0xa9, 0x74, 0x00),
-                rgb(0x3a, 0x7f, 0xd8),
-                rgb(0x9c, 0x68, 0xc0),
-                rgb(0x15, 0x9a, 0xb0),
+                rgb(0xc8, 0x37, 0x2d), // bright red
+                rgb(0x1c, 0x7d, 0x35), // bright green
+                rgb(0x92, 0x62, 0x00), // bright yellow
+                rgb(0x24, 0x66, 0xbd), // bright blue
+                rgb(0x85, 0x4f, 0xab), // bright magenta
+                rgb(0x0c, 0x76, 0x8a), // bright cyan
                 rgb(0x2b, 0x31, 0x38),
             ],
             dark: false,
@@ -297,9 +297,10 @@ pub fn spacing(s: &mut Style) {
         dormant_background_opacity: 0.0,
         active_background_opacity: 0.0,
         interact_background_opacity: 0.0,
-        dormant_handle_opacity: 0.5,
-        active_handle_opacity: 0.6,
-        interact_handle_opacity: 0.9,
+        // Clears 3.0:1 non-text contrast on both dark and light surfaces at rest.
+        dormant_handle_opacity: 0.67,
+        active_handle_opacity: 0.78,
+        interact_handle_opacity: 0.92,
         ..egui::style::ScrollStyle::thin()
     };
 }
@@ -457,6 +458,10 @@ mod tests {
             }
             let words = contrast(tokens.danger, tokens.danger_quiet);
             assert!(words >= 4.5, "{name} danger text under the pointer was {words:.3}:1");
+            let diff_sel = contrast(tokens.text_primary, tokens.diff_selection);
+            assert!(diff_sel >= 4.5, "{name} diff selection contrast was {diff_sel:.3}:1");
+            let rail = contrast(tokens.text_muted, tokens.surface_raised);
+            assert!(rail >= 3.0, "{name} slider rail contrast was {rail:.3}:1");
         }
     }
 
@@ -490,6 +495,13 @@ mod tests {
                 };
                 let ratio = contrast(color, tokens.surface_sunken);
                 assert!(ratio >= 4.5, "{name} {option} contrast was {ratio:.3}:1");
+            }
+            // All non-black foreground palette entries in light mode clear 4.5:1 on white.
+            if !tokens.dark {
+                for (index, color) in tokens.ansi16.iter().enumerate() {
+                    let ratio = contrast(*color, tokens.surface_sunken);
+                    assert!(ratio >= 4.5, "light ansi16[{index}] contrast was {ratio:.3}:1");
+                }
             }
         }
     }

@@ -376,14 +376,21 @@ impl Preferences {
         }
     }
 
-    pub(super) fn resume_features(&mut self) {
+    pub(super) fn resume_features(&mut self) -> Vec<String> {
         if !self.config_available {
             self.features = self.settings.features.clone().unwrap_or_default();
-            return;
+            return Vec::new();
         }
         self.features = self.settings.features.take().unwrap_or_else(|| self.gitconfig.active.clone());
         let selectable = self.gitconfig.selectable_features();
+        let gone: Vec<String> = self
+            .features
+            .iter()
+            .filter(|name| !selectable.contains(name))
+            .cloned()
+            .collect();
         self.features.retain(|name| selectable.contains(name));
+        gone
     }
 
     pub(super) fn adopt_inherited_view_modes(&mut self) {
@@ -458,7 +465,7 @@ impl Preferences {
         self.settings = settings;
         self.raised = Raised::default();
         if self.settings.inherit_gitconfig {
-            self.resume_features();
+            let _ = self.resume_features();
             self.adopt_inherited_view_modes();
         } else {
             self.features.clear();

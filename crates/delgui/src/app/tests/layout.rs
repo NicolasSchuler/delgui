@@ -984,6 +984,10 @@ fn nothing_in_a_panel_header_overlaps() {
                 window.run_steps(3);
                 let drawn = texts(&window);
                 for (i, card) in window.state().panel_rects.iter().enumerate() {
+                    if !card.is_positive() {
+                        // Panels scrolled wholly out of the strip have no visible header.
+                        continue;
+                    }
                     let header = egui::Rect::from_min_size(card.min, Vec2::new(card.width(), 30.0 + ui_pt));
                     let mut row: Vec<_> = drawn.iter().filter(|text| text.seen.is_positive() && header.contains(text.row.center())).collect();
                     row.sort_by(|a, b| a.seen.left().total_cmp(&b.seen.left()));

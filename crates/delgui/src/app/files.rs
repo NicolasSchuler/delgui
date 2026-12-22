@@ -158,6 +158,28 @@ pub(super) fn save_destination(path: &Path, merged: Option<&Path>) -> io::Result
     Err(io::Error::other("it is a link that leads back to itself"))
 }
 
+/// Whether `link` is a symbolic link whose target chain passes through or ends
+/// at the directory entry `entry`.
+///
+/// Unlike `paths_refer_to_same_file`, this returns `false` for a hard link to a
+/// regular `link`: atomically replacing a hard link leaves `link` pointing to
+/// the original inode, whereas replacing a symlink's target changes what `link`
+/// resolves to.
+pub(super) fn symlink_chain_contains(link: &Path, entry: &Path) -> bool {
+    const LINKS: usize = 40;
+    let mut current = link.to_owned();
+    for _ in 0..LINKS {
+        let Ok(target) = current.read_link() else {
+            return false;
+        };
+        current = current.parent().unwrap_or(Path::new("")).join(target);
+        if same_entry(&current, entry) {
+            return true;
+        }
+    }
+    false
+}
+
 static SAVE_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Replace `path` only after all bytes have reached a sibling file. A failed
@@ -172,21 +194,26 @@ fn write_then_replace(
     nonce: &AtomicU64,
     replace: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    if let Ok(metadata) = path.metadata() && !metadata.is_file() {
+    // Inspect the link itself rather than following it: `save_destination` has
+    // already resolved symlinks except when deliberately replacing Git's own
+    // `MERGED` entry (or an export link pointing to it).
+    let existing = path.symlink_metadata().ok();
+    if let Some(meta) = &existing
+        && !meta.is_file()
+        && !meta.file_type().is_symlink()
+    {
         return Err(io::Error::other("choose a regular file as the destination"));
     }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("result");
     let mut last_collision = None;
     for _ in 0..32 {
         let nonce = nonce.fetch_add(1, Ordering::Relaxed);
-        let temp = parent.join(format!(".{name}.delgui-{}-{nonce}", std::process::id()));
+        // Short sibling name independent of `path`'s file name so valid
+        // 236–255 byte target names never hit ENAMETOOLONG.
+        let temp = parent.join(format!(".delgui-{}-{nonce}.tmp", std::process::id()));
         let mut file = match OpenOptions::new().write(true).create_new(true).open(&temp) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -196,8 +223,12 @@ fn write_then_replace(
             Err(e) => return Err(e),
         };
         let result = (|| {
-            if let Ok(meta) = path.metadata() {
-                file.set_permissions(meta.permissions())?;
+            if let Some(meta) = &existing && meta.is_file() {
+                match file.set_permissions(meta.permissions()) {
+                    Ok(()) => {}
+                    Err(e) if matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported) => {}
+                    Err(e) => return Err(e),
+                }
             }
             file.write_all(bytes)?;
             file.sync_all()?;
@@ -238,11 +269,62 @@ pub(super) fn same_entry(a: &Path, b: &Path) -> bool {
 }
 
 /// Whether two names in one folder are the same entry, on a disk that ignores case
-/// or how an accent is written. The names of a hard link are not: the folder has both.
+/// or how an accent is written. Symlinks to a file and sibling hard links are
+/// distinct directory entries even when they refer to the same target inode.
 fn two_spellings(a: &Path, b: &Path) -> bool {
-    let listed = |path: &Path| path.parent().and_then(|folder| folder.read_dir().ok())
-        .is_some_and(|mut entries| entries.any(|entry| entry.is_ok_and(|entry| entry.path() == path)));
-    a.parent() == b.parent() && paths_refer_to_same_file(a, b) && !(listed(a) && listed(b))
+    let Some(parent) = a.parent().filter(|parent| Some(*parent) == b.parent()) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let (Ok(meta_a), Ok(meta_b)) = (a.symlink_metadata(), b.symlink_metadata()) else {
+            return false;
+        };
+        if meta_a.dev() != meta_b.dev() || meta_a.ino() != meta_b.ino() {
+            return false;
+        }
+        let target = (meta_a.dev(), meta_a.ino());
+        let Ok(entries) = parent.read_dir() else {
+            return false;
+        };
+        let same_inode: Vec<_> = entries
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .path()
+                    .symlink_metadata()
+                    .is_ok_and(|meta| (meta.dev(), meta.ino()) == target)
+            })
+            .map(|entry| entry.file_name())
+            .collect();
+        if same_inode.len() == 1 {
+            return true;
+        }
+        let resolve = |path: &Path| {
+            let name = path.file_name()?;
+            if let Some(exact) = same_inode.iter().find(|entry| entry.as_os_str() == name) {
+                return Some(exact);
+            }
+            let lower = name.to_string_lossy().to_lowercase();
+            let mut matched = same_inode
+                .iter()
+                .filter(|entry| entry.to_string_lossy().to_lowercase() == lower);
+            let first = matched.next()?;
+            matched.next().is_none().then_some(first)
+        };
+        resolve(a).zip(resolve(b)).is_some_and(|(ea, eb)| ea == eb)
+    }
+    #[cfg(not(unix))]
+    {
+        let listed = |path: &Path| {
+            parent
+                .read_dir()
+                .ok()
+                .is_some_and(|mut entries| entries.any(|entry| entry.is_ok_and(|entry| entry.path() == path)))
+        };
+        paths_refer_to_same_file(a, b) && !(listed(a) && listed(b))
+    }
 }
 
 /// Git's conflict target can contain all three inputs, markers and context.
@@ -298,7 +380,7 @@ mod tests {
     fn a_failed_replace_cleans_up_only_its_own_sibling() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("result");
-        let collision = dir.path().join(format!(".result.delgui-{}-0", std::process::id()));
+        let collision = dir.path().join(format!(".delgui-{}-0.tmp", std::process::id()));
         fs::write(&target, b"saved").unwrap();
         fs::write(&collision, b"someone else's file").unwrap();
         let nonce = AtomicU64::new(0);
@@ -320,7 +402,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("result");
         fs::write(&target, b"saved").unwrap();
-        let sibling = |i| dir.path().join(format!(".result.delgui-{}-{i}", std::process::id()));
+        let sibling = |i| dir.path().join(format!(".delgui-{}-{i}.tmp", std::process::id()));
         for i in 0..32 {
             fs::write(sibling(i), [i]).unwrap();
         }
@@ -331,6 +413,27 @@ mod tests {
         assert_eq!(fs::read(target).unwrap(), b"saved");
         for i in 0..32 {
             assert_eq!(fs::read(sibling(i)).unwrap(), [i]);
+        }
+    }
+
+    #[test]
+    fn long_file_names_and_hard_link_case_variants_behave_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = dir.path().join("a".repeat(250));
+        atomic_write(&long, b"long name").unwrap();
+        assert_eq!(fs::read(&long).unwrap(), b"long name");
+
+        let file = dir.path().join("file.txt");
+        let other = dir.path().join("other.txt");
+        fs::write(&file, b"hi").unwrap();
+        fs::hard_link(&file, &other).unwrap();
+        assert!(!same_entry(&dir.path().join("FILE.TXT"), &other));
+        assert!(!same_entry(&file, &other));
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.txt");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(!same_entry(&dir.path().join("FILE.TXT"), &link));
         }
     }
 }

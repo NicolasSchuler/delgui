@@ -71,6 +71,7 @@ fn random_use_never_breaks_the_window() {
 }
 
 fn use_at_random(seed: u64, steps: usize) {
+    answers::clear();
     let mut random = Random::new(seed);
     let dir = tempfile::tempdir().unwrap();
     let texts: Vec<PathBuf> = TEXTS.iter().enumerate()
@@ -184,7 +185,7 @@ pub(super) fn press_any_control(window: &mut Window, random: &mut Random) -> Str
 }
 
 fn check(app: &App) {
-    assert!((2..=MAX_PANELS + 1).contains(&app.panels.len()), "{} panels", app.panels.len());
+    assert!((2..=MAX_PANELS).contains(&app.panels.len()), "{} panels", app.panels.len());
     let (reference, shown) = (app.reference, app.shown);
     assert!(reference < app.panels.len() && shown < app.panels.len() && reference != shown, "{reference} against {shown}");
     assert!(app.panels.iter().filter(|panel| panel.result).count() <= 1, "two results");

@@ -448,12 +448,12 @@ fn a_drag_goes_where_the_desktop_says_that_it_is() {
     let dir = tempfile::tempdir().unwrap();
     let files = ["old\n", "new\n"].map(|text| file(dir.path(), text.trim_end(), text));
     let mut window = open(plain(), Launch::default());
-    desktop::answers::drag_at(Some(centre_of(&window, "Panel B editor")));
+    desktop::answers::drag_at(desktop::DragAt::At(centre_of(&window, "Panel B editor")));
     drop_at(&mut window, None, &files[..1]);
     settle(&mut window);
     assert_eq!(all_texts(&window), ["", "old\n"], "it was dropped on B");
 
-    desktop::answers::drag_at(Some(centre_of(&window, "Add the other version")));
+    desktop::answers::drag_at(desktop::DragAt::At(centre_of(&window, "Add the other version")));
     drop_at(&mut window, None, &files[1..]);
     settle(&mut window);
     assert_eq!(all_texts(&window), ["", "old\n"], "it was dropped beside the panels");
@@ -466,7 +466,7 @@ fn a_drag_goes_where_the_desktop_says_that_it_is() {
     let a = window.state().panel_rects[0];
     let at = egui::pos2(a.right() - 4.0, a.center().y);
     assert!(window.state().panel_rects[1].contains(egui::pos2(at.x * ZOOM, at.y)), "this point tells nothing");
-    desktop::answers::drag_at(Some((at.to_vec2() * ZOOM).to_pos2()));
+    desktop::answers::drag_at(desktop::DragAt::At((at.to_vec2() * ZOOM).to_pos2()));
     drop_at(&mut window, None, &files[1..]);
     settle(&mut window);
     assert_eq!(all_texts(&window), ["new\n", "old\n"], "it was dropped on A");
@@ -541,7 +541,7 @@ fn a_drag_with_a_position_outlines_the_panels_from_there_on() {
     let (a, diff) = (centre_of(&window, "Panel A editor"), centre_of(&window, "Copy diff"));
     for (at, dragged, outlines) in [(a, 1, vec![0]), (a, 2, vec![0, 1]), (diff, 1, Vec::new())] {
         for from_the_desktop in [false, true] {
-            desktop::answers::drag_at(from_the_desktop.then_some(at));
+            desktop::answers::drag_at(if from_the_desktop { desktop::DragAt::At(at) } else { desktop::DragAt::Unknown });
             drag_over(&mut window, (!from_the_desktop).then_some(at), dragged);
             assert_eq!(outlined(&window), outlines, "{dragged} files at {at:?}, {from_the_desktop}");
             assert!(!says(&window, "Drop to open"), "the pointer says it already");
@@ -572,4 +572,43 @@ fn a_window_that_takes_no_drops_does_not_invite_to_one() {
     };
     assert_eq!(invitations(true), [true; 4]);
     assert_eq!(invitations(false), [false; 4]);
+}
+
+#[test]
+fn drop_outside_window_content_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let dropped = [file(dir.path(), "outside.txt", "outside\n")];
+    let mut window = open(plain(), Launch::default());
+    desktop::answers::drag_at(desktop::DragAt::Outside);
+    drop_at(&mut window, None, &dropped);
+    settle(&mut window);
+    assert_eq!(all_texts(&window), ["", ""], "a drop outside the content area must not load files");
+    assert!(says(&window, "Drop files onto a panel to load them."));
+}
+
+#[test]
+fn combine_with_missing_first_file_does_not_auto_start_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("does-not-exist.txt");
+    let present = file(dir.path(), "b.txt", "hello\n");
+    let window = open(plain(), Launch { files: vec![missing, present], combine: true, ..Launch::default() });
+    assert!(window.state().result_panel().is_none(), "--combine must not seed an empty result when file 1 failed");
+    assert!(says(&window, "does-not-exist.txt"));
+}
+
+#[test]
+fn hotkey_capture_while_help_is_open_replays_after_closing() {
+    let mut window = open(plain(), Launch::default());
+    press(&mut window, Modifiers::COMMAND, Key::Slash);
+    assert!(says(&window, "Keyboard & gestures"));
+
+    desktop::answers::copy("captured while help was open\n");
+    window.state_mut().pending_captures.push(Ok(Some("captured while help was open\n".into())));
+    settle(&mut window);
+    assert_eq!(all_texts(&window), ["", ""], "capture must wait while a modal is open");
+
+    press(&mut window, Modifiers::NONE, Key::Escape);
+    settle(&mut window);
+    assert!(!says(&window, "Keyboard & gestures"));
+    assert_eq!(window.state().panels[0].text, "captured while help was open\n");
 }

@@ -12,7 +12,7 @@ use std::cmp::Reverse;
 use std::io::Write as _;
 use std::path::PathBuf;
 
-use super::{App, DestructiveAction, DocumentId, MAX_PANELS, SaveAction, panel_limit_notice};
+use super::{App, DestructiveAction, DocumentId, MAX_PANELS, PANELS_FULL, SaveAction, panel_limit_notice};
 use crate::desktop;
 use crate::ui::Tone;
 
@@ -175,6 +175,27 @@ impl Messages {
             // stay away.
             entry.standing || entry.message.about.repeats()
         });
+        // Cap closed repeating entries so long sessions with varying warnings
+        // never grow this list without bound.
+        const MAX_CLOSED_REPEATING: usize = 64;
+        let mut closed_repeating = self
+            .entries
+            .iter()
+            .filter(|entry| entry.closed && entry.message.about.repeats())
+            .count();
+        if closed_repeating > MAX_CLOSED_REPEATING {
+            self.entries.retain(|entry| {
+                if closed_repeating > MAX_CLOSED_REPEATING
+                    && entry.closed
+                    && entry.message.about.repeats()
+                {
+                    closed_repeating -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
     }
 
     /// The reader asked for another try. What they closed before is news again
@@ -296,8 +317,12 @@ impl App {
                 self.save_result(SaveAction::SaveAs);
             }
             Remedy::OpenInOtherPanel => {
-                if let Some(i) = self.free_panel() && let Some(path) = desktop::choose_file() {
-                    self.request_destructive(DestructiveAction::LoadFiles(vec![(i, path)]));
+                if let Some(i) = self.free_panel() {
+                    if let Some(path) = desktop::choose_file() {
+                        self.request_destructive(DestructiveAction::LoadFiles(vec![(i, path)]));
+                    }
+                } else {
+                    self.messages.report(About::RoomForText, Tone::Warning, PANELS_FULL.clone(), None);
                 }
             }
             Remedy::ListAgain => self.preferences.retry_catalogs(&self.delta, ctx),

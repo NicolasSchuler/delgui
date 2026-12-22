@@ -59,6 +59,11 @@ impl Binding {
     }
 
     fn matches_modifiers(&self, modifiers: Modifiers) -> bool {
+        // On macOS, egui's `cmd_ctrl_matches` ignores a held Control alongside
+        // Command. Reject Ctrl+Cmd chords for bindings that do not ask for Ctrl.
+        if modifiers.mac_cmd && modifiers.ctrl && !self.mods.ctrl {
+            return false;
+        }
         // Slash and backslash need Shift or Alt on some keyboard layouts. The
         // logical key already identifies the symbol, and neither has a second
         // binding that uses those modifiers. Keep every other chord exact so
@@ -242,9 +247,18 @@ pub fn pressed(input: &egui::InputState) -> Vec<Action> {
             continue;
         };
         let action = binding.action;
-        // Holding Take must never apply a second hunk. Other shortcuts keep
-        // their once-per-frame behavior even when two aliases arrive together.
-        if action == Action::TakeCurrentDifference && *repeat {
+        // Only navigation and undo/redo should repeat while a chord is held;
+        // holding Add/Remove/Take/Save/Close must never fire repeatedly.
+        let repeats_allowed = matches!(
+            action,
+            Action::NextMatch
+                | Action::PreviousMatch
+                | Action::NextChange
+                | Action::PreviousChange
+                | Action::UndoTake
+                | Action::RedoTake
+        );
+        if *repeat && !repeats_allowed {
             continue;
         }
         if !actions.contains(&action) {
@@ -269,17 +283,38 @@ pub struct PanelPastes {
     chord_was_held: bool,
 }
 
+fn matches_cmd_shift(modifiers: Modifiers) -> bool {
+    !(modifiers.mac_cmd && modifiers.ctrl) && modifiers.matches_exact(CMD_SHIFT)
+}
+
 impl PanelPastes {
-    /// Claim the pastes before a focused text field can insert them. `modifiers` are the
-    /// ones held before this input.
-    pub fn claim(&mut self, input: &mut egui::RawInput, mut modifiers: Modifiers) {
-        self.chord_was_held |= modifiers.matches_exact(CMD_SHIFT);
+    /// Record that an `Event::Paste` arrived and was stripped before [`Self::claim`]
+    /// (for example because it exceeded the panel byte limit), so releasing `V`
+    /// does not report an empty clipboard.
+    pub fn note_paste_intercepted(&mut self) {
+        self.v_is_down = true;
+    }
+
+    /// Claim the pastes before a focused text field can insert them. `modifiers`
+    /// are the ones held before this input. When `deliver` is `false` (for
+    /// example while a modal dialog is open), key and modifier state is still
+    /// tracked so nothing goes stale, but pastes are not queued.
+    pub fn claim(&mut self, input: &mut egui::RawInput, mut modifiers: Modifiers, deliver: bool) {
+        if matches_cmd_shift(modifiers) {
+            self.chord_was_held = true;
+        }
         input.events.retain_mut(|event| {
             match event {
                 // The modifiers at a paste can differ from those at either frame boundary.
                 egui::Event::ModifiersChanged(next) => {
                     modifiers = *next;
-                    self.chord_was_held |= modifiers.matches_exact(CMD_SHIFT);
+                    if matches_cmd_shift(modifiers) {
+                        self.chord_was_held = true;
+                    } else if modifiers.command {
+                        // A fresh non-Shift Command chord (e.g. plain ⌘V after
+                        // an earlier ⌘⇧Z) supersedes any earlier ⌘⇧ state.
+                        self.chord_was_held = false;
+                    }
                 }
                 egui::Event::WindowFocused(false) => {
                     modifiers = Modifiers::NONE;
@@ -287,17 +322,22 @@ impl PanelPastes {
                 }
                 egui::Event::Paste(text) => {
                     self.v_is_down = true;
-                    if modifiers.matches_exact(CMD_SHIFT) {
+                    if deliver && matches_cmd_shift(modifiers) {
                         self.waiting.push(Some(std::mem::take(text)));
                         return false;
                     }
                 }
                 egui::Event::Key { key: Key::V, pressed: true, .. } => self.v_is_down = true,
                 egui::Event::Key { key: Key::V, pressed: false, .. } => {
-                    if self.chord_was_held && !self.v_is_down {
+                    if deliver && self.chord_was_held && !self.v_is_down {
                         self.waiting.push(None);
                     }
-                    (self.v_is_down, self.chord_was_held) = (false, modifiers.matches_exact(CMD_SHIFT));
+                    (self.v_is_down, self.chord_was_held) = (false, matches_cmd_shift(modifiers));
+                }
+                egui::Event::Key { pressed: true, .. } => {
+                    // Another key used this ⌘⇧ chord (e.g. ⌘⇧Z), so a later
+                    // bare `V` release must not look like an empty ⌘⇧V.
+                    self.chord_was_held = false;
                 }
                 _ => {}
             }
@@ -377,7 +417,7 @@ mod tests {
         let (mut pastes, mut held) = (PanelPastes::default(), Modifiers::NONE);
         for events in frames {
             let mut input = egui::RawInput { events: events.clone(), ..Default::default() };
-            pastes.claim(&mut input, held);
+            pastes.claim(&mut input, held, true);
             for event in events {
                 match event {
                     egui::Event::ModifiersChanged(next) => held = *next,
@@ -785,5 +825,68 @@ mod tests {
                 b.describe
             );
         }
+    }
+
+    #[test]
+    fn macos_ctrl_cmd_and_key_repeat_and_paste_guard_behave_safely() {
+        // ⌃⌘F (mac_cmd + ctrl) must not match ⌘F (S16).
+        let ctrl_cmd = Modifiers { command: true, mac_cmd: true, ctrl: true, ..Modifiers::NONE };
+        assert!(dispatch(Key::F, ctrl_cmd).is_empty());
+
+        // Repeating non-navigation actions (e.g. ⌘N, ⌘⇧W) must be ignored (S18),
+        // while navigation actions (⌘⌥↓) may repeat. egui only keeps `repeat: true`
+        // when the key is already held from an earlier pass.
+        let repeat_dispatch = |key: Key, modifiers: Modifiers| {
+            let ctx = egui::Context::default();
+            let mut first = egui::RawInput::default();
+            first.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+            ctx.begin_pass(first);
+            let _ = ctx.input(pressed);
+            ctx.end_pass().textures_delta.clear();
+
+            let mut second = egui::RawInput::default();
+            second.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: true,
+                modifiers,
+            });
+            ctx.begin_pass(second);
+            let actions = ctx.input(pressed);
+            ctx.end_pass().textures_delta.clear();
+            actions
+        };
+        assert!(repeat_dispatch(Key::N, CMD).is_empty());
+        assert!(repeat_dispatch(Key::W, CMD_SHIFT).is_empty());
+        assert_eq!(repeat_dispatch(Key::ArrowDown, CMD_ALT), vec![Action::NextChange]);
+
+        // Holding ⌘⇧ for another key (e.g. ⌘⇧Z) and then pressing plain ⌘V
+        // must not trigger PasteIntoNewPanel (S24).
+        let mut pastes = PanelPastes::default();
+        let mut first = egui::RawInput::default();
+        first.events.push(egui::Event::ModifiersChanged(CMD_SHIFT));
+        first.events.push(egui::Event::Key {
+            key: Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: CMD_SHIFT,
+        });
+        pastes.claim(&mut first, CMD_SHIFT, true);
+        assert!(pastes.take().is_empty());
+
+        let mut second = egui::RawInput::default();
+        second.events.push(egui::Event::ModifiersChanged(CMD));
+        second.events.push(egui::Event::Paste("plain paste".into()));
+        pastes.claim(&mut second, CMD, true);
+        assert!(pastes.take().is_empty());
+        assert!(second.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
     }
 }

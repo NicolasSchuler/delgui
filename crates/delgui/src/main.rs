@@ -41,7 +41,7 @@ mod settings;
 mod theme;
 mod ui;
 
-use std::io::IsTerminal as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -93,7 +93,7 @@ delgui — paste two versions, see the real delta diff, merge them a click at a 
   -h, --help    this message
 
 Needs delta {major}.{minor} or newer and Git {git_major}.{git_minor} or newer (with named pipe support). Both are looked for on
-PATH, then where Homebrew, MacPorts and Cargo install them. Rendering is done by the real
+PATH, then where Homebrew, MacPorts, Cargo and ~/.local/bin install them. Rendering is done by the real
 delta binary, so your [delta] gitconfig applies.
 
 Drop files on the window to open them (not on Wayland). In the app, {help} or the
@@ -121,8 +121,9 @@ enum End {
     Misused(String),
     /// delta or Git is missing or not usable.
     CannotStart(DeltaError),
-    /// The system gave delgui no window, or took it away.
-    NoWindow(eframe::Error),
+    /// The system gave delgui no window, or took it away. Carries `merged`
+    /// so an already-saved Git merge does not lose its exit status on teardown.
+    NoWindow { error: eframe::Error, merged: Option<bool> },
 }
 
 impl End {
@@ -136,7 +137,9 @@ impl End {
         match self {
             Self::Done { merged } => app::mergetool_exit_status(*merged).unwrap_or(0),
             Self::Misused(_) => 2,
-            Self::CannotStart(_) | Self::NoWindow(_) => 1,
+            Self::CannotStart(_) => 1,
+            Self::NoWindow { merged: Some(true), .. } => 0,
+            Self::NoWindow { .. } => 1,
         }
     }
 
@@ -144,9 +147,13 @@ impl End {
     fn explain(&self) {
         match self {
             Self::Done { .. } => {}
-            Self::Misused(message) => eprintln!("delgui: {message}\nRun `delgui --help` for usage."),
+            Self::Misused(message) => {
+                let _ = writeln!(std::io::stderr(), "delgui: {message}\nRun `delgui --help` for usage.");
+            }
             Self::CannotStart(error) => explain_failed_start(error),
-            Self::NoWindow(error) => eprintln!("delgui: {error}"),
+            Self::NoWindow { error, .. } => {
+                let _ = writeln!(std::io::stderr(), "delgui: {error}");
+            }
         }
     }
 }
@@ -160,11 +167,11 @@ fn main() {
 fn run() -> End {
     let (inputs, watch, want_hotkey) = match cli::parse(std::env::args_os().skip(1)) {
         Ok(Command::Help) => {
-            print!("{}", usage());
+            let _ = write!(std::io::stdout(), "{}", usage());
             return End::Done { merged: None };
         }
         Ok(Command::Version) => {
-            println!("delgui {}", env!("CARGO_PKG_VERSION"));
+            let _ = writeln!(std::io::stdout(), "delgui {}", env!("CARGO_PKG_VERSION"));
             return End::Done { merged: None };
         }
         Ok(Command::Open { inputs, watch, hotkey }) => (inputs, watch, hotkey),
@@ -208,15 +215,16 @@ fn run() -> End {
             cc.egui_ctx.set_theme(settings.theme.preference());
             launch.hotkey = want_hotkey.then(|| hotkey::Hotkey::register(cc).map_err(|reason| {
                 let message = hotkey::unavailable_message(&reason);
-                eprintln!("delgui: {message}");
+                let _ = writeln!(std::io::stderr(), "delgui: {message}");
                 message
             }));
             Ok(Box::new(app::App::new(delta, catalogs, settings, launch)))
         }),
     );
+    let merged = resolved.map(|resolved| resolved.load(Ordering::Relaxed));
     match outcome {
-        Ok(()) => End::Done { merged: resolved.map(|resolved| resolved.load(Ordering::Relaxed)) },
-        Err(error) => End::NoWindow(error),
+        Ok(()) => End::Done { merged },
+        Err(error) => End::NoWindow { error, merged },
     }
 }
 
@@ -265,10 +273,15 @@ fn side_by_side(
     themes: impl FnOnce() -> Result<Vec<(String, bool)>, DeltaError> + Send,
     config: impl FnOnce() -> Result<DeltaConfig, DeltaError> + Send,
 ) -> Result<(Delta, Catalogs), DeltaError> {
+    let join_err = |what: &str| {
+        DeltaError::Io(std::io::Error::other(format!("{what} startup check panicked")))
+    };
     std::thread::scope(|scope| {
         let (delta, git, themes) = (scope.spawn(delta), scope.spawn(git), scope.spawn(themes));
         let config = config();
-        let (delta, git, themes) = (delta.join().unwrap(), git.join().unwrap(), themes.join().unwrap());
+        let delta = delta.join().unwrap_or_else(|_| Err(join_err("delta")));
+        let git = git.join().unwrap_or_else(|_| Err(join_err("git")));
+        let themes = themes.join().unwrap_or_else(|_| Err(join_err("themes")));
         let delta = delta?;
         git?;
         Ok((delta, Catalogs { themes, config }))
@@ -284,7 +297,7 @@ fn side_by_side(
 /// to repeat a sentence the terminal already shows -- once per file under
 /// `git difftool`.
 fn explain_failed_start(error: &DeltaError) {
-    eprintln!("delgui: {error}");
+    let _ = writeln!(std::io::stderr(), "delgui: {error}");
     if !std::io::stderr().is_terminal() {
         rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Error)
@@ -308,15 +321,36 @@ mod tests {
     #[test]
     fn git_hears_of_a_resolved_conflict_only_after_a_saved_merge() {
         assert_eq!(End::Done { merged: Some(true) }.status(), 0);
+        assert_eq!(
+            End::NoWindow {
+                error: eframe::Error::AppCreation("display lost".into()),
+                merged: Some(true),
+            }
+            .status(),
+            0,
+            "an already-saved merge keeps exit 0 even if window teardown fails",
+        );
         for (end, status) in [
             (End::Done { merged: Some(false) }, 1),
             (End::CannotStart(DeltaError::NotFound), 1),
-            (End::NoWindow(eframe::Error::AppCreation("no display".into())), 1),
+            (End::NoWindow { error: eframe::Error::AppCreation("no display".into()), merged: None }, 1),
+            (End::NoWindow { error: eframe::Error::AppCreation("no display".into()), merged: Some(false) }, 1),
             (End::Misused("too few files".into()), 2),
         ] {
             assert_eq!(end.status(), status);
         }
         assert_eq!(End::Done { merged: None }.status(), 0, "outside a merge, closing the window is no failure");
+    }
+
+    #[test]
+    fn a_panicking_startup_check_becomes_an_error() {
+        let out = side_by_side(
+            || panic!("boom"),
+            || Ok(()),
+            || Ok(Vec::new()),
+            || Ok(DeltaConfig::default()),
+        );
+        assert!(matches!(out, Err(DeltaError::Io(_))));
     }
 
     /// A flag that is understood and then forgotten is worse than an unknown one:

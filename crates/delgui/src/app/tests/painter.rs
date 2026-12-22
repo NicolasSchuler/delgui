@@ -60,6 +60,9 @@ impl egui_kittest::TestRenderer for Painter {
         let scale = ctx.pixels_per_point();
         let size = ctx.content_rect().size() * scale;
         let (width, height) = (size.x.round() as usize, size.y.round() as usize);
+        if width == 0 || height == 0 {
+            return Err("a frame without a size".into());
+        }
         let mut out = vec![0; width * height * 4];
         let part = ctx.data(|data| data.get_temp(Id::new("painted part"))).unwrap_or(Rect::EVERYTHING);
         for ClippedPrimitive { clip_rect, primitive } in ctx.tessellate(output.shapes.clone(), scale) {

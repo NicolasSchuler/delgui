@@ -219,22 +219,28 @@ fn a_ring_marks_the_line_of_a_menu_that_has_the_keyboard() {
         let mut window = open(Settings { settings_open: menu == "Syntax theme", ..plain() }, launch);
         window.state_mut().preferences.themes = vec![("Nord".into(), true), ("GitHub".into(), false)];
         settle(&mut window);
-        let controls = |window: &Window| places(window).into_iter().filter(|(role, ..)| is_control(*role)).collect::<Vec<_>>();
+        let controls = |window: &Window| {
+            window.get_all_by(|node| is_control(node.role()))
+                .map(|node| {
+                    let ak = node.accesskit_node();
+                    (ak.id(), ak.label().unwrap_or_default(), node.rect())
+                })
+                .collect::<Vec<_>>()
+        };
         let before = controls(&window);
         click(&mut window, menu);
         let lines: Vec<_> = controls(&window).into_iter().filter(|control| !before.contains(control)).collect();
         assert!(lines.len() >= least, "{menu} has only {lines:?}");
-        for (_, line, place) in lines {
-            // Some are called the same as a button outside the menu.
-            let control = window.query_all_by(|node| node.label().as_deref() == Some(line.as_str()))
-                .find(|control| control.rect() == place).unwrap_or_else(|| panic!("{line:?} has moved"));
+        for (id, line, place) in lines {
+            let control = window.query_by(|node| node.id() == id)
+                .unwrap_or_else(|| panic!("{line:?} has gone"));
             if control.accesskit_node().is_disabled() {
                 continue;
             }
             control.focus();
             settle(&mut window);
             let control = window.get_by(|node| node.is_focused());
-            assert_eq!(control.rect(), place, "{menu}: the keyboard is not on {line:?}");
+            assert_eq!(control.accesskit_node().id(), id, "{menu}: the keyboard is not on {line:?}");
             check_ring(&window, &line, place);
         }
     }

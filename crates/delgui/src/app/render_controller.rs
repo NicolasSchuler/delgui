@@ -91,6 +91,10 @@ pub(super) struct Cached {
     /// is not the same thing while a re-render is in flight, and padding the
     /// `ESC[K` fill to the wrong one is visible as a ragged right edge.
     pub(super) columns: usize,
+    /// Exact rendering options that produced this diff, so Find over a stale
+    /// cached diff still uses the tab width, layout mode and wrap marks that
+    /// were actually rendered.
+    pub(super) options: Options,
     /// How long Git and delta took. Measured by the worker, because a window
     /// that is covered may look at the result much later.
     pub(super) took: Duration,
@@ -130,6 +134,7 @@ pub(super) fn render_job(
         patch: comparison.patch,
         lines: comparison.lines,
         columns: usize::from(opts.width),
+        options: opts.clone(),
         hunks,
         problem,
         warnings: comparison.warnings,
@@ -198,8 +203,8 @@ pub(super) fn describe_render_failure(error: &DeltaError) -> String {
     }
 }
 
-/// How a job ended: the diff, or why there is none.
-type Outcome = Result<Cached, String>;
+/// How a job ended: the diff, or why there is none plus worker-measured duration.
+type Outcome = Result<Cached, (String, Duration)>;
 
 struct Running {
     key: RenderKey,
@@ -345,10 +350,11 @@ impl RenderController {
             // look at the channel after it was closed, not before.
             let _wake = wake;
             let answer = answer;
+            let started = Instant::now();
             let outcome = match work(&cancel) {
                 // Replaced, so nobody is listening any more.
                 Err(DeltaError::Cancelled) => return,
-                outcome => outcome.map_err(|error| describe_render_failure(&error)),
+                outcome => outcome.map_err(|error| (describe_render_failure(&error), started.elapsed())),
             };
             let _ = answer.send(outcome);
         });
@@ -361,15 +367,18 @@ impl RenderController {
             Ok(outcome) => outcome,
             Err(TryRecvError::Empty) => return None,
             // Waiting for a dead job would hold the only slot for good.
-            Err(TryRecvError::Disconnected) => Err("The comparison stopped before it was finished.".into()),
+            Err(TryRecvError::Disconnected) => Err((
+                "The comparison stopped before it was finished.".into(),
+                self.running.as_ref().map_or(Duration::ZERO, |r| r.started.elapsed()),
+            )),
         };
-        let Running { key, started, .. } = self.running.take()?;
+        let Running { key, .. } = self.running.take()?;
         match &outcome {
             Ok(cached) if cached.took < QUICK_COMPARISON => {
                 self.quick.insert(key.sources());
             }
             // A refused option says nothing about how long a comparison takes.
-            Err(_) if started.elapsed() < QUICK_COMPARISON => {}
+            Err((_, took)) if *took < QUICK_COMPARISON => {}
             Ok(_) | Err(_) => {
                 self.quick.remove(&key.sources());
             }
@@ -391,7 +400,7 @@ impl RenderController {
                 self.cache.insert(key.shown, cached);
                 Some(key.shown)
             }
-            Err(reason) => {
+            Err((reason, _)) => {
                 self.fail(key, reason);
                 None
             }
@@ -423,14 +432,15 @@ impl RenderController {
 
     /// A job for `key` that has just ended like this, in place of any other.
     #[cfg(test)]
-    pub(super) fn complete(&mut self, key: &RenderKey, outcome: Outcome) {
+    pub(super) fn complete(&mut self, key: &RenderKey, outcome: Result<Cached, String>) {
         let (answer, done) = channel();
-        answer.send(outcome).unwrap();
         let mut running = Running::new(key.clone(), done);
         // What `simulate_running` said about how long it has been running stays.
         if let Some(active) = self.running.take().filter(|active| active.key == *key) {
             running.started = active.started;
         }
+        let elapsed = running.started.elapsed();
+        answer.send(outcome.map_err(|reason| (reason, elapsed))).unwrap();
         self.running = Some(running);
     }
 }

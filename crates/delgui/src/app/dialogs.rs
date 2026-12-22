@@ -261,9 +261,12 @@ impl App {
 
     pub(super) fn request_destructive(&mut self, action: DestructiveAction) {
         let affected = self.affected_panels(&action);
-        let loses_work = affected
-            .iter()
-            .any(|&i| self.panel_has_unsaved_content(i));
+        let loses_work = match &action {
+            // Reloading an unedited panel whose file changed on disk is how the
+            // user gets the newer file; only local edits need confirmation.
+            DestructiveAction::Reload(_) => affected.iter().any(|&i| self.panel_has_unsaved_content(i)),
+            _ => affected.iter().any(|&i| self.panel_would_lose_content(i)),
+        };
         if loses_work {
             // A confirmation often originates in a popup. Its focused menu
             // item vanishes when the popup closes, so restoring that id after
@@ -373,6 +376,9 @@ impl App {
         ctx.memory_mut(|memory| memory.surrender_focus(safe_control));
         self.pending_modal_focus_restore =
             previous.map(|previous| (previous, ctx.cumulative_pass_nr()));
+        if self.pending_modal_focus_restore.is_some() {
+            ctx.request_repaint();
+        }
     }
 
     fn restore_pending_modal_focus(&mut self, ctx: &egui::Context) {
@@ -500,10 +506,14 @@ impl App {
         }
         let outcome = match self.result_panel() {
             Some(i) => {
-                if let Some(session) = &mut self.mergetool {
-                    session.accept(&self.panels[i].text);
+                let text = self.panels[i].text.clone();
+                let outcome = self.write_result_to(i, path, action);
+                if outcome == SaveOutcome::Saved
+                    && let Some(session) = &mut self.mergetool
+                {
+                    session.accept(&text);
                 }
-                self.write_result_to(i, path, action)
+                outcome
             }
             None => SaveOutcome::Cancelled,
         };
@@ -547,6 +557,9 @@ impl App {
             if confirm {
                 self.preferences.reset();
                 self.touch();
+                self.pending_modal_focus_restore = None;
+                self.focus_undo_reset = true;
+                ctx.request_repaint();
             }
         }
     }
@@ -560,7 +573,10 @@ impl App {
         let affected = self.affected_panels(action);
         let names = affected
             .iter()
-            .filter(|&&i| self.panel_has_unsaved_content(i))
+            .filter(|&&i| match action {
+                DestructiveAction::Reload(_) => self.panel_has_unsaved_content(i),
+                _ => self.panel_would_lose_content(i),
+            })
             .map(|&i| format!("{} · {}", title(i), self.panel_label(i)))
             .collect::<Vec<_>>()
             .join(", ");
@@ -577,7 +593,11 @@ impl App {
                 } else {
                     "Replace panels"
                 },
-                "Opening the selected file will replace text that exists only in delgui.",
+                if loads.len() == 1 {
+                    "Opening the selected file will replace text that exists only in delgui."
+                } else {
+                    "Opening the selected files will replace text that exists only in delgui."
+                },
             ),
             DestructiveAction::Reload(_) => (
                 "Discard edits and reload?",
@@ -602,7 +622,7 @@ impl App {
         };
         let result_affected = self
             .result_panel()
-            .is_some_and(|i| self.panels[i].dirty && affected.contains(&i));
+            .is_some_and(|i| self.panel_has_unsaved_content(i) && affected.contains(&i));
         #[derive(Clone, Copy)]
         enum Choice { SaveFirst, Discard }
         let mut answers = vec![Answer { tone: Tone::Destructive, label: verb, shortcut: "", choice: Choice::Discard }];
@@ -637,10 +657,27 @@ impl App {
             Some(Choice::Discard) => true,
             None => false,
         };
-        if (confirm || shown.dismissed) && let Some(Dialog::Discard { action, .. }) = self.dialog.take() {
+        let dismiss = shown.choice.is_none() && shown.dismissed;
+        if (confirm || dismiss) && matches!(self.dialog, Some(Dialog::Discard { .. })) {
+            let Some(Dialog::Discard { action, .. }) = self.dialog.take() else { unreachable!() };
             self.leave_modal_focus(ctx, modal_id);
             if confirm {
+                let is_reseed = matches!(action, DestructiveAction::Reseed(_));
                 self.apply_destructive(action);
+                // `apply_destructive` mints a fresh `DocumentId` on the affected
+                // panel, invalidating the pre-modal `restore_focus` id. Retarget
+                // focus restoration to the panel's new editor (or let `focus_diff`
+                // claim focus on Reseed) so focus does not fall back to Panel A.
+                if let Some(target) = self
+                    .focus_panel
+                    .and_then(|i| self.panels.get(i))
+                    .map(Panel::editor_id)
+                {
+                    self.pending_modal_focus_restore = Some((target, ctx.cumulative_pass_nr()));
+                    ctx.request_repaint();
+                } else if is_reseed {
+                    self.pending_modal_focus_restore = None;
+                }
             }
         }
     }
@@ -655,7 +692,9 @@ impl App {
     /// again never sees it.
     pub(super) fn hold_close_request(&mut self, ctx: &egui::Context) -> bool {
         if !ctx.input(|i| i.viewport().close_requested()) {
-            self.close_allowed = false;
+            if ctx.current_pass_index() == 0 {
+                self.close_allowed = false;
+            }
             return false;
         }
         // `unfinished_save_modal` takes the quit prompt's place, and cancels for
@@ -672,6 +711,7 @@ impl App {
         // is what the exit status is read from.
         let merge_unresolved = unresolved && !self.mergetool_load_failed;
         if self.closing || (self.unsaved_panels().is_empty() && !merge_unresolved) {
+            self.preferences.commit_ignore();
             self.close_allowed = true;
             return false;
         }
@@ -695,6 +735,7 @@ impl App {
     }
 
     fn close(&mut self, ctx: &egui::Context) {
+        self.preferences.commit_ignore();
         self.closing = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -707,7 +748,7 @@ impl App {
         // Re-check when `logic` did not already hold this frame's close, so an
         // edit drawn in this frame still holds it without duplicating the disk
         // check or `CancelClose`.
-        if !std::mem::take(&mut self.close_held_in_logic) {
+        if !self.close_held_in_logic {
             self.hold_close_request(ctx);
         }
         let modal_id = egui::Id::new("quit-guard");
@@ -841,12 +882,19 @@ impl App {
                 .unwrap_or(Path::new("."))
                 .canonicalize();
             if let Some(path) = desktop::choose_destination(name, folder.ok()) {
-                let input = self.panels.iter().filter_map(|panel| panel.path.as_ref())
-                    .any(|source| paths_refer_to_same_file(source, &path));
-                let failed = if input {
-                    Some("Choose a disk copy destination outside the open inputs.".to_owned())
-                } else {
-                    session.preserve_disk_copy(&path).err().map(|error| format!("Could not preserve Git's file. {error}"))
+                let resolved = super::files::save_destination(&path, Some(&session.merged));
+                let failed = match resolved {
+                    Err(error) => Some(format!("Could not preserve Git's file. {error}")),
+                    Ok(target) => {
+                        let input = self.panels.iter().filter_map(Panel::input_path).any(|source| {
+                            [&path, &target].iter().any(|to| paths_refer_to_same_file(source, to))
+                        });
+                        if input {
+                            Some("Choose a disk copy destination outside the open inputs.".to_owned())
+                        } else {
+                            session.preserve_disk_copy(&path).err().map(|error| format!("Could not preserve Git's file. {error}"))
+                        }
+                    }
                 };
                 if let Some(reason) = failed {
                     self.messages.report(About::DiskCopy, ui::Tone::Error, reason.clone(), None);

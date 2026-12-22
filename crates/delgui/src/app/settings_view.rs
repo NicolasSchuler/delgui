@@ -403,7 +403,7 @@ impl App {
                 });
             ui.add_space(6.0);
             if ui::ghost(ui, "Copy pipeline shape").clicked() {
-                ui.ctx().copy_text(argv);
+                let _ = self.copy_to_clipboard(ui.ctx(), argv);
             }
             for note in [
                 "/dev/fd/N marks private in-memory snapshots; this diagnostic shape is not a directly runnable command.",
@@ -429,11 +429,15 @@ impl App {
         ui.scope_builder(named, |ui| ui.horizontal_wrapped(|ui| {
             // First in the row, and so under the id that the other button has without
             // it: when the question closes, the keyboard is here.
-            if self.preferences.can_undo_reset()
-                && ui::ghost(ui, "Undo reset").on_hover_text("Put back what the reset changed").clicked()
-            {
-                self.preferences.undo_reset();
-                self.touch();
+            if self.preferences.can_undo_reset() {
+                let undo = ui::ghost(ui, "Undo reset").on_hover_text("Put back what the reset changed");
+                if std::mem::take(&mut self.focus_undo_reset) {
+                    undo.request_focus();
+                }
+                if undo.clicked() {
+                    self.preferences.undo_reset();
+                    self.touch();
+                }
             }
             let changes = self.preferences.changes_of_reset();
             let reset = ui::ghost_enabled(ui, "Reset to defaults…", !changes.is_empty())

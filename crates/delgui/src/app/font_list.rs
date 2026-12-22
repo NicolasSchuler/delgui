@@ -8,7 +8,7 @@
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use egui::emath::GuiRounding as _;
-use egui::{Align, Align2, Key, Layout, Modifiers, Rangef, Rect, Sense, TextStyle, TextureHandle, Vec2, pos2};
+use egui::{Align, Key, Layout, Modifiers, Rangef, Rect, Sense, TextStyle, TextureHandle, Vec2, pos2};
 
 use crate::fonts::{self, Face, Family, Purpose, Specimen, SpecimenStyle};
 use crate::theme::{Tokens, radius};
@@ -90,11 +90,23 @@ impl FontList {
         // Taken before the search field gets them, which would lose the
         // keyboard over some. And Esc would go on to the window, and close the
         // find bar behind the list.
-        let (steps, pages, take, cancel) = ui.input_mut(|input| {
+        let (steps, pages, home_end, take, cancel) = ui.input_mut(|input| {
             let mut pressed = |key| input.count_and_consume_key(Modifiers::NONE, key) as isize;
+            let home_end = if self.query.is_empty() {
+                if pressed(Key::Home) > 0 {
+                    Some(false)
+                } else if pressed(Key::End) > 0 {
+                    Some(true)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             (
                 pressed(Key::ArrowDown) - pressed(Key::ArrowUp),
                 pressed(Key::PageDown) - pressed(Key::PageUp),
+                home_end,
                 // Not the press that has just opened the list.
                 pressed(Key::Enter) > 0 && !self.opening,
                 pressed(Key::Escape) > 0,
@@ -125,14 +137,22 @@ impl FontList {
         let room = (ui.ctx().content_rect().height() / 2.0 / line_height).floor().clamp(3.0, LINES as f32);
         let height = room * line_height;
 
-        let lines = matching(self.purpose, catalog, &self.query);
+        let default_family = (self.purpose == Purpose::Interface)
+            .then(fonts::default_ui_face)
+            .flatten()
+            .map(|regular| Family { regular, strong: None, fixed_pitch: false });
+        let lines = matching(self.purpose, catalog, default_family.as_ref(), &self.query);
         let fonts: Vec<usize> = (0..lines.len()).filter(|&line| matches!(lines[line], Line::Font(_))).collect();
         let from = if search.changed() {
             0
         } else {
             fonts.iter().position(|&line| lines[line].is_font(self.marked.as_ref())).unwrap_or(0)
         };
-        let to = from.saturating_add_signed(steps + pages * (room as isize - 1)).min(fonts.len().saturating_sub(1));
+        let to = match home_end {
+            Some(false) => 0,
+            Some(true) => fonts.len().saturating_sub(1),
+            None => from.saturating_add_signed(steps + pages * (room as isize - 1)).min(fonts.len().saturating_sub(1)),
+        };
         let marked = fonts.get(to).copied();
         if (search.changed() || to != from) && let Some(Line::Font(family)) = marked.map(|line| &lines[line]) {
             self.marked = family.map(|family| family.regular.clone());
@@ -141,7 +161,7 @@ impl FontList {
             ui.close();
             return Some(Left::Chosen(family.cloned()));
         }
-        let used_arrows = steps != 0 || pages != 0;
+        let used_arrows = steps != 0 || pages != 0 || home_end.is_some();
         self.moved = used_arrows || self.moved && !search.changed();
 
         ui.add_space(6.0);
@@ -195,19 +215,21 @@ impl FontList {
             ui.ctx().accesskit_node_builder(search.id, |node| node.set_active_descendant(id.accesskit_id()));
         }
 
+        let _ = out;
         if !ui.is_sizing_pass() {
+            // Keep `max_width` independent of whether the scrollbar is present so
+            // filtering across the 12-row threshold does not drop cached previews
+            // or restart the worker.
+            let max_width = (WIDTH - 2.0 * PADDING - ui.spacing().icon_width - ui.spacing().scroll.bar_width).max(1.0);
             let style = SpecimenStyle {
                 size: TextStyle::Body.resolve(ui.style()).size,
-                max_width: (out.inner_rect.width() - 2.0 * PADDING - ui.spacing().icon_width).max(1.0),
+                max_width,
                 pixels_per_point: ui.pixels_per_point(),
                 options: ui.visuals().text_options,
             };
-            if self.specimens.as_ref().is_none_or(|specimens| specimens.style != style) {
-                self.specimens = Some(Specimens::new(ui.ctx(), self.purpose, style));
-            }
-            if let Some(specimens) = &mut self.specimens {
-                specimens.update(ui.ctx(), on_screen);
-            }
+            let specimens = self.specimens.get_or_insert_with(|| Specimens::new(ui.ctx(), self.purpose, style));
+            specimens.set_style(style);
+            specimens.update(ui.ctx(), on_screen);
         }
         if chosen.is_some() {
             ui.close();
@@ -246,7 +268,16 @@ impl FontList {
             }
         }
         if current {
-            painter.text(inner.right_center(), Align2::RIGHT_CENTER, "✓", font, t.accent);
+            // Draw a vector checkmark rather than `✓` (U+2713), which is absent
+            // from egui's bundled fonts and renders as tofu on Linux.
+            let right = inner.right() - 1.0;
+            let cy = inner.center().y;
+            let points = [
+                pos2(right - 9.0, cy + 0.5),
+                pos2(right - 5.5, cy + 4.0),
+                pos2(right, cy - 3.5),
+            ];
+            painter.add(egui::Shape::line(points.to_vec(), egui::Stroke::new(1.75, t.accent)));
         }
         response
     }
@@ -263,7 +294,12 @@ fn heading(ui: &mut egui::Ui, t: &Tokens, height: f32, title: &str, note: &str) 
 
 /// What the list consists of while `query` is typed in: the fonts whose names
 /// have all of its words.
-fn matching<'a>(purpose: Purpose, catalog: &'a [Family], query: &str) -> Vec<Line<'a>> {
+fn matching<'a>(
+    purpose: Purpose,
+    catalog: &'a [Family],
+    default_family: Option<&'a Family>,
+    query: &str,
+) -> Vec<Line<'a>> {
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     let matches = |name: &str| {
         let name = name.to_lowercase();
@@ -273,10 +309,19 @@ fn matching<'a>(purpose: Purpose, catalog: &'a [Family], query: &str) -> Vec<Lin
     let found = catalog.iter().filter(|family| matches(family.name()));
     match purpose {
         Purpose::Interface => {
-            let default = fonts::default_ui_face();
-            let (first, others): (Vec<_>, Vec<_>) = found.partition(|family| Some(&family.regular) == default.as_ref());
+            let default = default_family.map(|family| &family.regular);
+            let (first, others): (Vec<_>, Vec<_>) = found.partition(|family| Some(&family.regular) == default);
             let line = |family| Line::Font(Some(family));
-            first.into_iter().map(line).chain(bundled).chain(others.into_iter().map(line)).collect()
+            let leading: Vec<_> = if !first.is_empty() {
+                first.into_iter().map(line).collect()
+            } else {
+                default_family
+                    .filter(|family| matches(family.name()))
+                    .map(line)
+                    .into_iter()
+                    .collect()
+            };
+            leading.into_iter().chain(bundled).chain(others.into_iter().map(line)).collect()
         }
         Purpose::Diff => {
             let (fixed, others): (Vec<_>, Vec<_>) = found.partition(|family| family.fixed_pitch);
@@ -320,8 +365,9 @@ struct Picture {
 /// screen, because all of them would take reading gigabytes.
 struct Specimens {
     style: SpecimenStyle,
-    wishes: Sender<Vec<Option<Face>>>,
-    finished: Receiver<(Option<Face>, Option<Specimen>)>,
+    generation: u64,
+    wishes: Sender<(u64, SpecimenStyle, Vec<Option<Face>>)>,
+    finished: Receiver<(u64, Option<Face>, Option<Specimen>)>,
     on_screen: Vec<Option<Face>>,
     /// The oldest first. `None` for a font that cannot write its own name.
     drawn: Vec<(Option<Face>, Option<Picture>)>,
@@ -329,28 +375,56 @@ struct Specimens {
 
 impl Specimens {
     fn new(ctx: &egui::Context, purpose: Purpose, style: SpecimenStyle) -> Self {
-        let (wishes, wished) = channel::<Vec<Option<Face>>>();
+        let (wishes, wished) = channel::<(u64, SpecimenStyle, Vec<Option<Face>>)>();
         let (finish, finished) = channel();
         let repaint = ctx.clone();
         std::thread::spawn(move || {
+            let mut generation = 0u64;
+            let mut active_style = style;
             let mut open = Vec::new();
             loop {
                 // The last list counts: what was scrolled past needs no picture.
-                let newer = if open.is_empty() { wished.recv().ok() } else { wished.try_iter().last() };
+                let newer = if open.is_empty() {
+                    wished.recv().ok()
+                } else {
+                    match wished.try_recv() {
+                        Ok(first) => Some(wished.try_iter().last().unwrap_or(first)),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                    }
+                };
                 match newer {
-                    Some(list) => open = list.into_iter().rev().collect(),
+                    Some((batch_gen, next_style, list)) => {
+                        generation = batch_gen;
+                        active_style = next_style;
+                        open = list.into_iter().rev().collect();
+                    }
                     None if open.is_empty() => return,
                     None => {}
                 }
                 let Some(choice) = open.pop() else { continue };
-                let specimen = Specimen::of_name(purpose, choice.as_ref(), &style);
-                if finish.send((choice, specimen)).is_err() {
+                // Isolate panics in a malformed font so later previews still draw.
+                let specimen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    Specimen::of_name(purpose, choice.as_ref(), &active_style)
+                }))
+                .ok()
+                .flatten();
+                if finish.send((generation, choice, specimen)).is_err() {
                     return; // the list was closed
                 }
                 repaint.request_repaint();
             }
         });
-        Self { style, wishes, finished, on_screen: Vec::new(), drawn: Vec::new() }
+        Self { style, generation: 0, wishes, finished, on_screen: Vec::new(), drawn: Vec::new() }
+    }
+
+    fn set_style(&mut self, style: SpecimenStyle) {
+        if self.style != style {
+            self.style = style;
+            self.generation += 1;
+            self.drawn.clear();
+            self.on_screen.clear();
+        }
     }
 
     fn of(&self, choice: Option<&Face>) -> Option<&Picture> {
@@ -359,9 +433,16 @@ impl Specimens {
 
     /// Take what was drawn since the last frame, and ask for what is missing.
     fn update(&mut self, ctx: &egui::Context, on_screen: Vec<Option<Face>>) {
-        for (choice, specimen) in self.finished.try_iter() {
+        for (batch_gen, choice, specimen) in self.finished.try_iter() {
+            if batch_gen != self.generation {
+                continue;
+            }
+            let label = choice.as_ref().map_or("font-bundled", |face| face.family.as_str());
             let picture = specimen.map(|Specimen { image, offset }| {
-                Picture { texture: ctx.load_texture("font-name", image, egui::TextureOptions::LINEAR), offset }
+                Picture {
+                    texture: ctx.load_texture(format!("font-name:{label}"), image, egui::TextureOptions::NEAREST),
+                    offset,
+                }
             });
             self.drawn.retain(|(drawn, _)| *drawn != choice);
             self.drawn.push((choice, picture));
@@ -373,9 +454,7 @@ impl Specimens {
         }
         if on_screen != self.on_screen {
             let missing = on_screen.iter().filter(|choice| !self.drawn.iter().any(|(drawn, _)| drawn == *choice));
-            // Fails if a font made the thread panic. Its name, and those that
-            // would have come after it, stay in the font of the interface.
-            let _ = self.wishes.send(missing.cloned().collect());
+            let _ = self.wishes.send((self.generation, self.style, missing.cloned().collect()));
             self.on_screen = on_screen;
         }
     }

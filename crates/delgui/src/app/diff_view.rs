@@ -31,10 +31,10 @@ fn cut_lines_note(count: usize, side_by_side: bool, wrap: bool) -> (String, &'st
 /// Where the text in the find bar is, in the prepared diff.
 pub(super) struct Matches {
     pub(super) query: String,
-    /// The query as delta draws it.
-    pub(super) drawn: String,
     /// Where Previous and Next stop, in document order.
     pub(super) places: Vec<Match>,
+    /// Starting-row byte spans for each match in `places` (None for cut-off matches).
+    bytes: Vec<Option<Range<usize>>>,
     /// Which text of the result was searched too, and whether it has the query.
     pub(super) in_result: Option<((DocumentId, u64), bool)>,
 }
@@ -46,6 +46,30 @@ pub(super) struct Match {
     /// The text is in a line that is cut off before it, so `rows` can only be where the
     /// difference with that line starts.
     pub(super) cut_off: bool,
+}
+
+fn wrap_marks(options: &Options) -> render::WrapMarks<'_> {
+    let default = render::WrapMarks::default();
+    let get = |key: &str, flag: &str, fallback: &'static str| -> &str {
+        let mut iter = options.extra_args.iter();
+        while let Some(arg) = iter.next() {
+            if let Some(val) = arg.strip_prefix(flag).and_then(|s| s.strip_prefix('=')) {
+                return val;
+            }
+            if arg == flag && let Some(val) = iter.next() {
+                return val.as_str();
+            }
+        }
+        if options.inherit_gitconfig && let Some(val) = options.inherited.get(key) {
+            return val.as_str();
+        }
+        fallback
+    };
+    render::WrapMarks {
+        left_end: get("wrap-left-symbol", "--wrap-left-symbol", default.left_end),
+        right_end: get("wrap-right-symbol", "--wrap-right-symbol", default.right_end),
+        right_prefix: get("wrap-right-prefix-symbol", "--wrap-right-prefix-symbol", default.right_prefix),
+    }
 }
 
 impl Matches {
@@ -65,15 +89,23 @@ impl Matches {
         // pair keeps the width it was drawn with when the window gets another one.
         let drawn = Options { width: diff.columns as u16, ..options.clone() };
         let broken = hunks.iter().filter_map(|(hunk, rows)| Some((rows.clone(), comparison::text_columns(&drawn, hunk)?)));
-        let mut places: Vec<_> = prepared.layout.matching_rows(&text, broken).into_iter()
-            .map(|rows| Match { rows, cut_off: false }).collect();
+        let marks = wrap_marks(&drawn);
+        let mut combined: Vec<(Match, Option<Range<usize>>)> = prepared
+            .layout
+            .matching_rows(&text, broken, &marks)
+            .into_iter()
+            .map(|found| (Match { rows: found.rows, cut_off: false }, Some(found.bytes)))
+            .collect();
         let cut_off: Vec<_> = hunks.iter().filter(|(_, rows)| {
-            let next = places.partition_point(|place| place.rows.start < rows.start);
-            places.get(next).is_none_or(|place| place.rows.start >= rows.end)
-        }).map(|(_, rows)| Match { rows: rows.start..rows.start + 1, cut_off: true }).collect();
-        places.extend(cut_off);
-        places.sort_by_key(|place| place.rows.start);
-        Self { query: query.to_owned(), drawn: text, places, in_result: None }
+            let next = combined.partition_point(|(place, _)| place.rows.start < rows.start);
+            combined.get(next).is_none_or(|(place, _)| place.rows.start >= rows.end)
+        }).map(|(_, rows)| (Match { rows: rows.start..rows.start + 1, cut_off: true }, None)).collect();
+        combined.extend(cut_off);
+        combined.sort_by_key(|(place, bytes)| {
+            (place.rows.start, bytes.as_ref().map_or(usize::MAX, |b| b.start))
+        });
+        let (places, bytes) = combined.into_iter().unzip();
+        Self { query: query.to_owned(), places, bytes, in_result: None }
     }
 
     /// Whether the result has the query anywhere. Asked in every frame, and a long text
@@ -85,11 +117,22 @@ impl Matches {
         found
     }
 
-    /// The columns that match `n` takes in its row, if it is in one.
-    fn columns(&self, n: usize, layout: &render::PreparedLayout) -> Option<Range<usize>> {
+    /// Visual horizontal span `[left, right]` in points of match `n` on its
+    /// starting row, measured from the shaped galley.
+    fn x_range(&self, ctx: &egui::Context, n: usize, layout: &render::PreparedLayout) -> Option<[f32; 2]> {
         let place = self.places.get(n).filter(|place| !place.cut_off)?;
-        let before = self.places[..n].iter().rev().take_while(|other| other.rows == place.rows).count();
-        layout.columns_of_match(place.rows.start, &self.drawn, before)
+        let bytes = self.bytes.get(n)?.as_ref()?;
+        layout.match_x_range(ctx, place.rows.start, bytes.clone())
+    }
+
+    #[cfg(test)]
+    pub(super) fn empty(query: impl Into<String>) -> Self {
+        Self {
+            query: query.into(),
+            places: Vec::new(),
+            bytes: Vec::new(),
+            in_result: None,
+        }
     }
 }
 
@@ -268,8 +311,19 @@ impl App {
     /// comparison is on its way.
     fn tab_into_diff(&mut self, ui: &egui::Ui, fresh: bool, gap: f32) {
         let on_diff = ui.memory(|memory| memory.has_focus(render::diff_region_id()));
-        if !on_diff || !self.merging() || self.hunk_boxes.is_empty() || self.modal_active() {
+        if !on_diff || !self.merging() || self.modal_active() {
             self.navigation.enters = false;
+            return;
+        }
+        // If Tab waited for a fresh comparison that arrived with zero hunks,
+        // release the hold and move focus past the diff instead of trapping it.
+        if self.hunk_boxes.is_empty() {
+            if self.navigation.enters && fresh {
+                self.navigation.enters = false;
+                ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::Next));
+            } else {
+                self.navigation.enters = false;
+            }
             return;
         }
         let tab = |event: &egui::Event| matches!(
@@ -277,7 +331,11 @@ impl App {
         );
         // Without a comparison on its way, the buttons of an outdated diff stay disabled.
         let comparing = self.renders.in_flight().is_some() || self.pending_edit.is_some();
-        if (fresh || comparing) && ui.input(|input| input.events.iter().any(tab)) {
+        if !(fresh || comparing) {
+            self.navigation.enters = false;
+            return;
+        }
+        if ui.input(|input| input.events.iter().any(tab)) {
             ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
             self.navigation.enters = true;
         }
@@ -317,6 +375,19 @@ impl App {
             .unwrap_or_else(|| estimated_hunk_control_height(ui));
         self.sync_navigation();
         self.prepare_shown_diff(ctx, &font, &palette, line_height, control_height);
+        // Snapshot one-shot navigation requests before consuming them so a
+        // multipass discard triggered by an `above_diff` height change replays
+        // them cleanly on the real pass instead of losing them.
+        let nav_snapshot = (
+            self.navigation.wanted.clone(),
+            self.navigation.moving_on,
+            self.navigation.pending_find_move,
+            self.navigation.find_jump,
+            self.navigation.reveal_hunk,
+            self.navigation.restore_offset,
+            self.navigation.hunk_cursor,
+            self.navigation.find_cursor,
+        );
         let fresh = self.is_fresh();
         if fresh && let Some(Wanted { lines, or_near }) = self.navigation.wanted.take() {
             let away = |hunk: &Hunk| {
@@ -339,20 +410,21 @@ impl App {
         // The row with the take button above the rows of a difference.
         let gap = self.prepared.as_ref().and_then(|prepared| prepared.style.control_height).unwrap_or(0.0);
         self.tab_into_diff(ui, fresh, gap);
-        let copied_status = match self.diff_flash {
-            Some(at) if at.elapsed() < FLASH => true,
+        let copied_remaining = match self.diff_flash {
+            Some(at) if at.elapsed() < FLASH => Some(FLASH.saturating_sub(at.elapsed())),
             Some(_) => {
                 self.diff_flash = None;
-                false
+                None
             }
-            None => false,
+            None => None,
         };
         let mut move_hunk = 0;
         let mut one_column = false;
+        let mut copy_from_nav = false;
         let mut move_find = std::mem::take(&mut self.navigation.pending_find_move);
         let mut find_rows = None;
-        // The columns of what Find goes to.
-        let mut found = None;
+        // Visual horizontal span [left, right] of what Find goes to.
+        let mut found: Option<[f32; 2]> = None;
         // What to scroll to: where it starts, and how much of it has to be in view.
         let mut reveal = None;
         let mut click = None;
@@ -511,7 +583,7 @@ impl App {
                     if ui::ghost_enabled(ui, COPY, fresh)
                         .on_hover_text("Copy the unified diff with panel names and signed lines.")
                         .on_disabled_hover_text(
-                            "Re-render the current panels before copying this diff.",
+                            "The diff is out of date. Choose Compare first.",
                         )
                         .clicked()
                     {
@@ -526,16 +598,15 @@ impl App {
                             self.columns,
                         ));
                     }
-                    if copied_status || copy {
+                    if let Some(remaining) = copied_remaining {
                         ui::status(ui, "Diff copied", t.success);
-                        ctx.request_repaint_after(FLASH);
+                        ctx.request_repaint_after(remaining);
                     }
                     },
                 );
             }
-            if copy && let Some(text) = self.clipboard_diff() {
-                ctx.copy_text(text);
-                self.diff_flash = Some(Instant::now());
+            if copy {
+                copy_from_nav = true;
             }
             let top = ui.cursor().top();
             if self.show_find {
@@ -589,20 +660,25 @@ impl App {
                     if self.find_matches.as_ref().is_none_or(|matches| matches.query != self.find_query)
                         && let Some(diff) = self.renders.cache.get(&self.shown)
                     {
-                        self.find_matches = Some(Matches::of(&self.find_query, prepared, diff, &options));
+                        self.find_matches = Some(Matches::of(&self.find_query, prepared, diff, &diff.options));
                     }
                     let places = self.find_matches.as_ref().map_or(&[][..], |matches| &matches.places);
-                    if ui::ghost(ui, "Previous").clicked() {
+                    let walkable_matches = places.len() > 1;
+                    if ui::ghost_enabled(ui, "Previous", walkable_matches).clicked() {
                         move_find = -1;
                     }
-                    if ui::ghost(ui, "Next").clicked() {
+                    if ui::ghost_enabled(ui, "Next", walkable_matches).clicked() {
                         move_find = 1;
                     }
                     self.navigation.find_cursor = self.navigation.find_cursor.min(places.len().saturating_sub(1));
-                    if self.navigation.find_jump && !places.is_empty() {
-                        self.navigation.find_cursor = 0;
-                        find_rows = Some(places[0].rows.clone());
-                        self.navigation.find_jump = false;
+                    if self.navigation.find_jump {
+                        if !places.is_empty() {
+                            self.navigation.find_cursor = 0;
+                            find_rows = Some(places[0].rows.clone());
+                            self.navigation.find_jump = false;
+                        } else if fresh {
+                            self.navigation.find_jump = false;
+                        }
                     } else if move_find != 0 && !places.is_empty() {
                         self.navigation.find_cursor = moved_cursor(self.navigation.find_cursor, places.len(), move_find);
                         find_rows = Some(places[self.navigation.find_cursor].rows.clone());
@@ -678,7 +754,7 @@ impl App {
             {
                 reveal = Some((top, rows.len() as f32 * line_height));
                 found = self.find_matches.as_ref().zip(self.prepared.as_ref())
-                    .and_then(|(matches, prepared)| matches.columns(self.navigation.find_cursor, &prepared.layout));
+                    .and_then(|(matches, prepared)| matches.x_range(ctx, self.navigation.find_cursor, &prepared.layout));
                 // What the keyboard takes is what was found.
                 if let Some(n) = self.shown_diff().and_then(|diff| diff.hunks.iter().position(|(_, hunk)| hunk.contains(&rows.start))) {
                     self.navigation.hunk_cursor = n;
@@ -686,17 +762,48 @@ impl App {
             }
             if close_find {
                 self.show_find = false;
+                ctx.memory_mut(|memory| memory.request_focus(render::diff_region_id()));
+                ctx.request_repaint();
             }
             above_diff += ui.cursor().top() - top;
             ui.add_space(BEFORE_DIFF);
         }
+        if copy_from_nav && let Some(text) = self.clipboard_diff() {
+            match self.copy_to_clipboard(ctx, text) {
+                Ok(()) => {
+                    self.diff_flash = Some(Instant::now());
+                    ctx.request_repaint();
+                }
+                Err(error) => {
+                    self.messages.report(
+                        About::Paste,
+                        Tone::Error,
+                        format!("Could not copy the diff to the clipboard: {error}"),
+                        None,
+                    );
+                }
+            }
+        }
         // The other parts were given their height for what stood here the last time. If it is
-        // something else now, all of them are drawn again.
-        if (above_diff - self.above_diff).abs() >= 1.0 {
+        // something else now, restore any one-shot navigation state and draw the frame again
+        // with the updated height so nothing is consumed on the discarded pass.
+        if (above_diff - self.above_diff).abs() >= 1.0 && ctx.current_pass_index() == 0 {
             self.above_diff = above_diff;
+            (
+                self.navigation.wanted,
+                self.navigation.moving_on,
+                self.navigation.pending_find_move,
+                self.navigation.find_jump,
+                self.navigation.reveal_hunk,
+                self.navigation.restore_offset,
+                self.navigation.hunk_cursor,
+                self.navigation.find_cursor,
+            ) = nav_snapshot;
             ctx.request_discard("what stands above the diff has changed");
             ctx.request_repaint();
+            return;
         }
+        self.above_diff = above_diff;
 
         // How much of the diff is in view, with a scrollbar below it.
         let view = ui.available_height() - card.total_margin().sum().y - ui.spacing().scroll.allocated_width();
@@ -735,9 +842,7 @@ impl App {
                         if let Some(y) = restore {
                             area = area.vertical_scroll_offset(y);
                         }
-                        // Only one column can be wider than the view.
-                        if let Some(columns) = found {
-                            let place = [columns.start, columns.end].map(|column| column as f32 * glyph);
+                        if let Some(place) = found {
                             let view = ui.available_width() - ui.spacing().scroll.allocated_width();
                             area = area.horizontal_scroll_offset(sideways(place, self.navigation.diff_sideways, view, 3.0 * glyph));
                         }
@@ -747,7 +852,9 @@ impl App {
                             // delta's colours are reproduced exactly; the only
                             // thing that may be tinted is the selection over
                             // them, whose default washes out on a diff ground.
+                            // Keep selected text legible against `diff_selection`.
                             ui.visuals_mut().selection.bg_fill = t.diff_selection;
+                            ui.visuals_mut().selection.stroke.color = t.text_primary;
                             // ScrollArea salts its scroll state, but its child Ui also needs
                             // a document-specific scope for selection and Take button IDs.
                             ui.push_id((c.key.baseline, c.key.candidate), |ui| {
@@ -832,9 +939,9 @@ impl App {
                             {
                                 copy_empty = true;
                             }
-                            if copied_status || copy_empty {
+                            if let Some(remaining) = copied_remaining {
                                 ui::status(ui, "Diff copied", t.success);
-                                ctx.request_repaint_after(FLASH);
+                                ctx.request_repaint_after(remaining);
                             }
                         });
                     }
@@ -847,14 +954,32 @@ impl App {
                 self.note_pill(ui, ctx, &t);
             });
         if copy_empty && let Some(patch) = self.clipboard_diff() {
-            ctx.copy_text(patch);
-            self.diff_flash = Some(Instant::now());
+            match self.copy_to_clipboard(ctx, patch) {
+                Ok(()) => {
+                    self.diff_flash = Some(Instant::now());
+                    ctx.request_repaint();
+                }
+                Err(error) => {
+                    self.messages.report(
+                        About::Paste,
+                        Tone::Error,
+                        format!("Could not copy the diff to the clipboard: {error}"),
+                        None,
+                    );
+                }
+            }
         }
 
         self.navigation.diff_offset = offset;
         self.navigation.diff_sideways = scrolled_sideways;
         if let Some((rect, shown)) = drawn {
-            self.navigation.drawn(shown.min..shown.max, &self.hunk_boxes, gap, line_height);
+            self.navigation.drawn(
+                shown.min..shown.max,
+                &self.hunk_boxes,
+                gap,
+                line_height,
+                restore.is_some(),
+            );
             self.navigation.keyboard_is_on(on_button);
             self.mark_current_difference(ui, &t, rect, shown);
             if self.navigation.hunk_cursor != hunk_cursor || self.navigation.reveal_hunk {
@@ -865,19 +990,19 @@ impl App {
         }
         // Measured, not predicted: the control row is a button and a label in
         // whatever font and spacing the theme has, and every hunk below is
-        // placed by multiplying it. Off by even a pixel, each one would drift
-        // further from where its control was drawn, so a mismatch re-prepares
-        // the layout -- arithmetic, plus shaping what is on screen once more.
-        // Recorded once and then only on a real change, so a measurement that
-        // wobbled in the last bit could not re-prepare on every frame.
-        if let Some(height) = drawn_control_height
-            && self
+        // placed by multiplying it. Snap to physical pixels and re-prepare on
+        // any drift above 0.01 pt so cumulative drift across hundreds of hunks
+        // never builds up.
+        if let Some(height) = drawn_control_height {
+            let height = render::row_height(height, ctx.pixels_per_point());
+            if self
                 .hunk_control_height
-                .is_none_or(|known| (known - height).abs() > 0.5)
-        {
-            self.hunk_control_height = Some(height);
-            if (height - control_height).abs() > 0.5 {
-                ctx.request_repaint();
+                .is_none_or(|known| (known - height).abs() > 0.01)
+            {
+                self.hunk_control_height = Some(height);
+                if (height - control_height).abs() > 0.01 {
+                    ctx.request_repaint();
+                }
             }
         }
         match click {
@@ -960,13 +1085,28 @@ impl App {
                     } else {
                         ui::ringed(ui, radius::CHIP, add)
                     };
-                    // The shortcut never restores anything.
-                    let shortcut = if offer.restores { String::new() } else { format!("  {}", keys::take_label()) };
+                    // The shortcut only takes own changes (never Restore, Contested, or Mixed).
+                    let shortcut_applies = taking.is_none_or(|t| t.effect == Effect::OwnChange);
+                    let shortcut = if shortcut_applies {
+                        format!("  {}", keys::take_label())
+                    } else {
+                        String::new()
+                    };
+                    let (reference, shown) = self.pair();
+                    let disabled_reason = if self.panels[reference].disk_stale.is_some()
+                        || self.panels[shown].disk_stale.is_some()
+                    {
+                        "A file could not be read again — reload or compare first."
+                    } else if self.renders.failure(&self.current_key()).is_some() {
+                        "Comparison failed — choose Compare to retry."
+                    } else if self.renders.in_flight().is_some() || self.auto_renders() {
+                        "Re-reading the panels — this list is a moment out of date."
+                    } else {
+                        "The diff is out of date. Choose Compare first."
+                    };
                     let response = response
                         .on_hover_text(offer.details.clone() + &shortcut)
-                        .on_disabled_hover_text(
-                            "Re-reading the panels — this list is a moment out of date.",
-                        );
+                        .on_disabled_hover_text(disabled_reason);
                     ui.ctx().accesskit_node_builder(response.id, |node| {
                         node.set_label(format!("{} at {} — {}", offer.label, location(hunk), self.panel_label(self.shown)));
                         node.set_description(offer.details.as_str());
@@ -1007,7 +1147,7 @@ impl App {
         let side = |branch: Branch| self.side_panel(branch).map(title);
         let (label, note, mut details) = match taking.effect {
             Effect::OwnChange => (version, None, replace),
-            Effect::Contested => match taking.replaces.and_then(side) {
+            Effect::Contested => match taking.replaces.and_then(side).filter(|other| *other != shown) {
                 Some(other) => (
                     version,
                     Some(format!("replaces the change from {other}")),

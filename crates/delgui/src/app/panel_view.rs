@@ -178,6 +178,7 @@ impl App {
                                         let (colour, hint) = match tag {
                                             Tag::Baseline | Tag::Following => (t.accent, tag.meaning()),
                                             Tag::Edited | Tag::FollowPaused | Tag::ChangedOnDisk | Tag::NotText => (t.warning, tag.meaning()),
+                                            Tag::RemovedOnDisk => (t.danger, tag.meaning()),
                                             Tag::ReloadFailed => (t.danger, unreadable.as_deref().unwrap_or(tag.meaning())),
                                         };
                                         (ui::laid_out(ui, ui::micro(ui, tag.label()).color(colour)), hint)
@@ -276,7 +277,8 @@ impl App {
                         self.panel_edited(i, ui.ctx());
                     }
                 });
-                self.panel_rects[i] = card.response.rect;
+                let visible = card.response.rect.intersect(ui.clip_rect());
+                self.panel_rects[i] = if visible.is_positive() { visible } else { egui::Rect::NOTHING };
                 if reveal_target == Some(i) || editor_gained_focus {
                     card.response.scroll_to_me(Some(Align::Center));
                     panel_revealed |= reveal_target == Some(i);
@@ -441,7 +443,7 @@ impl App {
                 });
                 if language.changed() {
                     self.panels[i].language = (!text.trim().is_empty()).then_some(text);
-                    self.touch_panel(i);
+                    self.touch_edit(i);
                 }
                 // Keep the button above the asynchronous lookup result so a
                 // warning arriving during a click cannot move its target.

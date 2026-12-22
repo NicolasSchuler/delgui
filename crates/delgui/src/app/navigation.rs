@@ -23,6 +23,7 @@ pub(super) struct Place {
 
 /// Lines of the baseline to go to, once an up-to-date comparison can say which
 /// difference is there.
+#[derive(Clone)]
 pub(super) struct Wanted {
     pub(super) lines: Range<usize>,
     /// Without a difference in these very lines, go to the nearest one. Otherwise stay.
@@ -98,8 +99,16 @@ impl Navigation {
     ///
     /// `boxes` says where each difference starts and how high it is. The first `gap`
     /// points of that are for its take button, and the rest is rows as high as `row`.
-    pub(super) fn drawn(&mut self, view: Range<f32>, boxes: &[(f32, f32)], gap: f32, row: f32) {
-        self.waits &= self.view.as_ref().is_some_and(|before| before.start == view.start);
+    pub(super) fn drawn(
+        &mut self,
+        view: Range<f32>,
+        boxes: &[(f32, f32)],
+        gap: f32,
+        row: f32,
+        programmatic_scroll: bool,
+    ) {
+        self.waits &= programmatic_scroll
+            || self.view.as_ref().is_some_and(|before| before.start == view.start);
         // Less than half a row does not show what it says.
         let least = (row / 2.0).min(view.end - view.start);
         self.in_view = boxes.partition_point(|(top, height)| top + height < view.start + least)

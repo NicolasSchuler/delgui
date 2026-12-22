@@ -315,8 +315,14 @@ fn joined_changes_note(changes: usize, blocks: usize) -> String {
 /// defines. Named, because with several presets "a saved feature" does not say
 /// which one went.
 fn features_gone_notice(gone: &[&String]) -> Option<String> {
-    let names = gone.iter().map(|name| format!("“{name}”")).collect::<Vec<_>>().join(", ");
-    match gone.len() {
+    let mut unique = Vec::new();
+    for name in gone {
+        if !unique.contains(name) {
+            unique.push(*name);
+        }
+    }
+    let names = unique.iter().map(|name| format!("“{name}”")).collect::<Vec<_>>().join(", ");
+    match unique.len() {
         0 => None,
         1 => Some(format!(
             "The saved delta feature {names} is no longer defined by your gitconfig, so it was disabled."
@@ -336,9 +342,14 @@ struct Drag {
 }
 
 /// Where the pointer is while files are dragged or dropped, if anything says so.
-fn drag_position(ctx: &egui::Context) -> Option<egui::Pos2> {
-    let by_desktop = desktop::dragging_at().map(|at| (at.to_vec2() / ctx.zoom_factor()).to_pos2());
-    by_desktop.or_else(|| ctx.input(|i| i.pointer.latest_pos()))
+fn drag_position(ctx: &egui::Context) -> desktop::DragAt {
+    match desktop::dragging_at() {
+        desktop::DragAt::At(at) => desktop::DragAt::At((at.to_vec2() / ctx.zoom_factor()).to_pos2()),
+        desktop::DragAt::Outside => desktop::DragAt::Outside,
+        desktop::DragAt::Unknown => ctx
+            .input(|i| i.pointer.latest_pos())
+            .map_or(desktop::DragAt::Unknown, desktop::DragAt::At),
+    }
 }
 
 /// What a drop says when it holds more files than there are panels for them.
@@ -443,7 +454,7 @@ struct ResultIdentityView {
     /// What the path is, and the path.
     destination: Option<(&'static str, String)>,
     detail: Option<String>,
-    flash: Option<String>,
+    flash: Option<(String, Duration)>,
 }
 
 /// Whether the diff is to have the keyboard, which it can only take once it is drawn.
@@ -541,6 +552,9 @@ pub struct App {
     pending_edit: Option<f64>,
     following: Following,
     hotkey: Option<Result<Hotkey, String>>,
+    /// Global hotkey captures queued while a modal dialog was open, replayed as
+    /// soon as the dialog closes so captured text is not silently discarded.
+    pending_captures: Vec<crate::hotkey::Capture>,
     /// Held until the focused editor has applied the frame's ordinary typing and pastes.
     panel_pastes: keys::PanelPastes,
     /// What was last copied or cut out of a text made here. Pasted as a panel of its
@@ -549,6 +563,9 @@ pub struct App {
     /// Rects of the panels, recorded during layout so a dropped file can be
     /// routed to whichever one it landed on.
     panel_rects: Vec<egui::Rect>,
+    /// Rect of the floating Settings window when open on a narrow viewport, so
+    /// file drops landing on the drawer do not fall through to panels behind it.
+    settings_overlay_rect: Option<egui::Rect>,
     /// The pair that Compare was last pressed for. It is compared even while one
     /// of its panels is empty, see [`Self::compares`].
     asked: Option<SourcePair>,
@@ -590,6 +607,10 @@ pub struct App {
     /// Set only by `App::on_exit` so dropping an `App` in tests never exits.
     exit_on_drop: ExitOnDrop,
     reader_tree: reader_tree::ReaderTree,
+    /// Non-pointer state changed since the last AccessKit update (background
+    /// render, watch event, capture, message or dialog transition), so
+    /// `ReaderTree` must publish an update even while the pointer is moving.
+    accesskit_dirty: bool,
     focus_panel: Option<usize>,
     focus_diff: FocusDiff,
     /// One-shot requests that keep a keyboard-selected source card and
@@ -604,6 +625,9 @@ pub struct App {
     /// disappears. Restore on the following pass, after the old modal layer has
     /// been retired, rather than requesting an id egui cannot yet register.
     pending_modal_focus_restore: Option<(egui::Id, u64)>,
+    /// Focus the "Undo reset" button on the next pass after confirming a reset,
+    /// so repeated resets in one session still move focus onto "Undo reset".
+    focus_undo_reset: bool,
     /// The source panels show their editors although a result is being built in a window
     /// too short for that, because one of them is new or was cleared.
     open_sources: bool,
@@ -704,6 +728,7 @@ impl App {
         // reported alone as "is a folder", which says nothing about the pair or
         // about the flag that caused it, so the pair gets its own sentence.
         let two_folders = mergetool.is_none() && files.len() == 2 && files.iter().all(|f| f.is_dir());
+        let mut first_file_failed = false;
         for (n, f) in files.iter().enumerate() {
             let slot = if mergetool.is_some() {
                 while panels.len() <= n {
@@ -729,6 +754,9 @@ impl App {
             };
             if let Err(e) = bound {
                 mergetool_load_failed |= mergetool.is_some();
+                if n == 0 && slot == 0 {
+                    first_file_failed = true;
+                }
                 if !two_folders {
                     messages.report(About::Open(panels[slot].id()), Tone::Error, e, None);
                 }
@@ -804,9 +832,11 @@ impl App {
             pending_edit: None,
             following: Following::new(),
             hotkey,
+            pending_captures: Vec::new(),
             panel_pastes: keys::PanelPastes::default(),
             copied_here: None,
             panel_rects: Vec::new(),
+            settings_overlay_rect: None,
             asked: None,
             revision: 0,
             result: ResultState::default(),
@@ -823,12 +853,14 @@ impl App {
             close_allowed: false,
             exit_on_drop: ExitOnDrop::default(),
             reader_tree: reader_tree::ReaderTree::default(),
+            accesskit_dirty: true,
             focus_panel,
             focus_diff: FocusDiff::No,
             reveal_panel: None,
             reveal_pair: None,
             modal_focus: None,
             pending_modal_focus_restore: None,
+            focus_undo_reset: false,
             open_sources: false,
             above_diff: 0.0,
             flash: None,
@@ -842,7 +874,7 @@ impl App {
         };
         if app.mergetool.is_some() {
             app.start_merge();
-        } else if combine {
+        } else if combine && !first_file_failed {
             // The first panel is the one `--combine a.rs b.rs` names first, and
             // the likeliest starting point.
             app.start_result(Some(0));
@@ -1119,7 +1151,13 @@ impl App {
     }
 
     fn poll(&mut self) {
-        let Some(panel) = self.renders.poll(&self.current_key(), self.is_small()) else { return };
+        let before_failure = self.renders.failure(&self.current_key()).map(str::to_owned);
+        let polled = self.renders.poll(&self.current_key(), self.is_small());
+        let after_failure = self.renders.failure(&self.current_key());
+        if polled.is_some() || before_failure.as_deref() != after_failure {
+            self.accesskit_dirty = true;
+        }
+        let Some(panel) = polled else { return };
         if panel == self.shown {
             self.navigation.restore_offset = self.navigation.pending_offset.take();
         }
@@ -1255,6 +1293,27 @@ impl App {
                 panel.edited
             } else {
                 !panel.text.is_empty()
+            }
+        })
+    }
+
+    /// Whether discarding panel `i` (Clear, Remove, Replace or Reseed) would
+    /// lose text without a matching copy on disk or undo a finished Git merge
+    /// save. Stricter than closing the window, where unedited files close
+    /// without asking.
+    fn panel_would_lose_content(&self, i: usize) -> bool {
+        if self.panel_has_unsaved_content(i) {
+            return true;
+        }
+        self.panels.get(i).is_some_and(|panel| {
+            if panel.result {
+                self.mergetool
+                    .as_ref()
+                    .is_some_and(|session| session.is_saved(Some(panel)))
+            } else if let Some(path) = panel.path.as_deref() {
+                panel.loaded.is_some() && saved_file_stamp(path) != panel.loaded
+            } else {
+                false
             }
         })
     }
@@ -1417,8 +1476,19 @@ impl App {
     /// Go to a place in the result of a merge, with a side that differs there:
     /// the one whose change it is, or either of them in a conflict.
     fn show_place(&mut self, at: Range<usize>, change: Option<Branch>) {
-        let sides = [Branch::Ours, Branch::Theirs].into_iter().filter(|branch| change.is_none_or(|own| own == *branch));
-        let sides: Vec<usize> = sides.filter_map(|branch| self.side_panel(branch)).collect();
+        if !self.merging()
+            && let Some(result) = self.result_panel()
+        {
+            self.result.building = true;
+            self.make_result_baseline(result);
+        }
+        let sides = [Branch::Ours, Branch::Theirs]
+            .into_iter()
+            .filter(|branch| change.is_none_or(|own| own == *branch));
+        let sides: Vec<usize> = sides
+            .filter_map(|branch| self.side_panel(branch))
+            .filter(|&side| side != self.reference)
+            .collect();
         if let Some(&side) = sides.first() && !sides.contains(&self.shown) {
             self.show_candidate(side);
         }
@@ -1768,14 +1838,35 @@ impl App {
         }
     }
 
+    /// Write `text` to the system clipboard and withdraw the result's "copied"
+    /// credit when delgui itself replaces the clipboard with different text.
+    fn copy_to_clipboard(&mut self, ctx: &egui::Context, text: String) -> Result<(), String> {
+        let stamp = TextStamp::of(&text);
+        desktop::copy_text(ctx, text)?;
+        self.result.clipboard_replaced(Some(stamp));
+        Ok(())
+    }
+
     fn copy_result(&mut self, ctx: &egui::Context) {
         let Some(i) = self.result_panel() else { return };
-        ctx.copy_text(self.panels[i].text.clone());
-        if self.made_here(i) {
-            self.copied_here = Some(TextStamp::of_copy(&self.panels[i].text));
+        let text = self.panels[i].text.clone();
+        match desktop::copy_text(ctx, text) {
+            Ok(()) => {
+                if self.made_here(i) {
+                    self.copied_here = Some(TextStamp::of_copy(&self.panels[i].text));
+                }
+                self.result.copied(&self.panels[i]);
+                self.flash = Some(("Copied".into(), Instant::now()));
+            }
+            Err(error) => {
+                self.messages.report(
+                    About::Paste,
+                    Tone::Error,
+                    format!("Could not copy the result to the clipboard: {error}"),
+                    None,
+                );
+            }
         }
-        self.result.copied(&self.panels[i]);
-        self.flash = Some(("Copied".into(), Instant::now()));
     }
 
     /// The destination a plain Save should use without opening a dialog.
@@ -1863,11 +1954,25 @@ impl App {
             Ok(file) => file,
             Err(e) => return self.refuse_save(about, format!("Could not write {}: {e}.", path.display())),
         };
+        // When Git's MERGED target is itself a symlink, exporting directly to
+        // its target file (or an intermediate symlink in its chain) would
+        // mutate what Git reads through MERGED. Hard links to a regular MERGED
+        // remain safe because atomic_write replaces only the link's own entry.
+        if export_only
+            && let Some(tool) = &self.mergetool
+            && files::symlink_chain_contains(&tool.merged, &file)
+        {
+            return self.refuse_save(about, format!(
+                "{} is the file Git’s merge target {} points to. Exporting over it would \
+                 change Git’s file — choose another name.",
+                path.display(),
+                tool.merged.display(),
+            ));
+        }
         // Saving over an input would leave that panel showing text the file no
         // longer holds, and take the difference it was there to show with it.
         if let Some(j) = self.panels.iter().position(|p| {
-            p.path
-                .as_ref()
+            p.input_path()
                 .is_some_and(|input| [&path, &file].iter().any(|to| paths_refer_to_same_file(input, to)))
         }) {
             return self.refuse_save(about, format!(
@@ -2144,14 +2249,18 @@ impl App {
     /// if no panel is empty or the window is full, and the baseline never does.
     /// Several files dropped on an empty pair fill it from A wherever they land:
     /// from B on, there would be no baseline.
-    fn drop_targets(&self, at: Option<egui::Pos2>, count: usize) -> Vec<usize> {
+    fn drop_targets(&self, at: desktop::DragAt, count: usize) -> Vec<usize> {
         let empty = |i: &usize| self.panels.get(*i).is_some_and(Panel::is_empty);
         // The result is skipped rather than counted: its rect is `NOTHING` so a
         // drop cannot start on it, but a run of files dropped on an earlier
         // panel would otherwise spill into it and overwrite the merge.
         let input = |i: &usize| self.panels.get(*i).is_none_or(|p| !p.result);
         let mut targets: Vec<usize> = match at {
-            Some(at) if count == 1 || !empty(&0) || !empty(&1) => {
+            desktop::DragAt::Outside => return Vec::new(),
+            desktop::DragAt::At(at) if self.settings_overlay_rect.is_some_and(|rect| rect.contains(at)) => {
+                return Vec::new();
+            }
+            desktop::DragAt::At(at) if count == 1 || !empty(&0) || !empty(&1) => {
                 let Some(first) = self.panel_rects.iter().position(|r| r.contains(at)) else { return Vec::new() };
                 (first..MAX_PANELS.max(self.panels.len())).filter(input).collect()
             }
@@ -2173,9 +2282,6 @@ impl App {
     /// Route dropped files to the panels they landed on, spilling into the
     /// following panels when several arrive at once.
     fn accept_drops(&mut self, ctx: &egui::Context) {
-        if self.modal_active() {
-            return;
-        }
         let files: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -2186,15 +2292,25 @@ impl App {
         if files.is_empty() {
             return;
         }
+        if self.modal_active() {
+            self.messages.report(
+                About::Placing,
+                Tone::Warning,
+                "Close the open dialog before dropping files.",
+                None,
+            );
+            return;
+        }
         let at = drag_position(ctx);
         let targets = self.drop_targets(at, files.len());
+        let known_pos = !matches!(at, desktop::DragAt::Unknown);
         if targets.is_empty() {
-            let text = if at.is_some() { "Drop files onto a panel to load them." } else { NO_PANEL_CHOSEN.as_str() };
+            let text = if known_pos { "Drop files onto a panel to load them." } else { NO_PANEL_CHOSEN.as_str() };
             self.messages.report(About::Placing, Tone::Warning, text, None);
             return;
         }
         if targets.len() < files.len() {
-            let text = drop_too_large_notice(files.len(), targets.len(), at.is_some());
+            let text = drop_too_large_notice(files.len(), targets.len(), known_pos);
             self.messages.report(About::Placing, Tone::Warning, text, None);
             return;
         }
@@ -2229,6 +2345,8 @@ impl App {
             self.preferences.settings.inherit_gitconfig = false;
             self.set_aside_features();
             self.messages.report(About::Gitconfig, Tone::Warning, VIEW_OVERRIDES_GITCONFIG, None);
+        } else if self.preferences.settings.inherit_gitconfig {
+            self.preferences.adopt_inherited_view_modes();
         }
     }
 
@@ -2246,12 +2364,23 @@ impl App {
     /// switched inheritance off. And the toolbar went on showing the mode that
     /// had caused the override, beside a diff drawn in the gitconfig's.
     fn resume_gitconfig(&mut self) {
-        self.preferences.resume_features();
+        let gone = self.preferences.resume_features();
+        let refs: Vec<&String> = gone.iter().collect();
+        if let Some(notice) = features_gone_notice(&refs) {
+            self.messages.report(About::Note, Tone::Warning, notice, None);
+        }
         self.preferences.adopt_inherited_view_modes();
     }
 
     fn capture_keys(&self, ctx: &egui::Context) -> Vec<Action> {
         if self.modal_active() {
+            // Let ⌘/ close the Help modal the same way it opened it.
+            if matches!(self.dialog, Some(Dialog::Help))
+                && ctx.input(keys::pressed).contains(&Action::ToggleHelp)
+            {
+                ctx.input_mut(|input| keys::consume(input, Action::ToggleHelp));
+                return vec![Action::ToggleHelp];
+            }
             return Vec::new();
         }
         // egui's own undo fires only for the field that has focus, so ⌘Z over
@@ -2350,6 +2479,9 @@ impl App {
     fn handle_keys(&mut self, ctx: &egui::Context, actions: Vec<Action>) {
         let pastes = self.panel_pastes.take();
         if self.modal_active() {
+            if matches!(self.dialog, Some(Dialog::Help)) && actions.contains(&Action::ToggleHelp) {
+                self.toggle_help();
+            }
             return;
         }
         for text in pastes {
@@ -2400,7 +2532,8 @@ impl App {
                 // Walking the matches only makes sense once there is something
                 // to walk; before that ⌘G is the same request as ⌘F.
                 Action::NextMatch | Action::PreviousMatch => {
-                    if self.find_query.is_empty() {
+                    let has_diff = self.shown_diff().is_some_and(|cached| !cached.is_blank());
+                    if !has_diff || self.find_query.is_empty() {
                         self.open_find();
                     } else {
                         self.show_find = true;
@@ -2453,16 +2586,23 @@ impl App {
     }
 
     /// Esc closes one thing at a time: a menu, which does so by itself and may be
-    /// gone by now, then the Find bar, then Settings. The Esc that leaves a text
-    /// field does not close Settings as well.
+    /// gone by now, then a visible Find bar, then Settings. The Esc that leaves a
+    /// text field does not close Settings as well.
     fn escape(&mut self, ctx: &egui::Context, menu_was_open: bool) {
         if menu_was_open || self.modal_active() || !ctx.input(|i| i.key_pressed(Key::Escape)) {
             return;
         }
-        if self.show_find {
+        let find_visible = self.show_find && self.shown_diff().is_some_and(|cached| !cached.is_blank());
+        if find_visible {
             self.show_find = false;
-        } else if !self.drawer_focus.was_typing(ctx) {
-            self.set_settings_open(false, ctx);
+            ctx.memory_mut(|memory| memory.request_focus(render::diff_region_id()));
+            ctx.request_repaint();
+        } else {
+            // Clear a hidden Find flag so it cannot swallow Esc next time.
+            self.show_find = false;
+            if !self.drawer_focus.was_typing(ctx) {
+                self.set_settings_open(false, ctx);
+            }
         }
     }
 
@@ -2621,19 +2761,21 @@ impl App {
     }
 
     fn apply_global_captures(&mut self, ctx: &egui::Context, captures: Vec<crate::hotkey::Capture>) {
-        if captures.is_empty() {
+        if !captures.is_empty() {
+            // Brought forward even when a modal holds the capture back: the
+            // shortcut is pressed from another application, and the modal may be
+            // the quit prompt a close held while the window was out of sight
+            // (`hold_close_request`). Queue the captures until the modal closes
+            // so captured text is not silently discarded.
+            Self::show_window(ctx);
+            self.accesskit_dirty = true;
+            let room = (MAX_PANELS + 1).saturating_sub(self.pending_captures.len());
+            self.pending_captures.extend(captures.into_iter().take(room));
+        }
+        if self.modal_active() || self.pending_captures.is_empty() {
             return;
         }
-        // Brought forward even when a modal holds the capture back: the
-        // shortcut is pressed from another application, and the modal may be
-        // the quit prompt a close held while the window was out of sight
-        // (`hold_close_request`). Dropped unseen, the shortcut looked broken
-        // and the prompt went on waiting where nobody could answer it.
-        Self::show_window(ctx);
-        if self.modal_active() {
-            return;
-        }
-        for capture in captures {
+        for capture in std::mem::take(&mut self.pending_captures) {
             match capture {
                 Ok(text) => self.paste_into_new_panel(text),
                 Err(message) => self.messages.report(About::Paste, Tone::Warning, message, None),
@@ -2665,6 +2807,7 @@ impl App {
             ui::font_definitions_replaced(ctx);
             self.prepared = None;
             self.probe = None;
+            self.hunk_control_height = None;
         }
         let settings = &self.preferences.settings;
         let want = (settings.font_set(self.preferences.tab_width()), settings.ui_pt, settings.mono_pt);
@@ -2674,6 +2817,9 @@ impl App {
                 self.fonts_replaced = Some(ctx.cumulative_pass_nr());
                 // Nothing else guarantees the pass that puts them to use.
                 ctx.request_repaint();
+            }
+            if self.installed.0.ui != want.0.ui || self.installed.1 != want.1 {
+                self.hunk_control_height = None;
             }
             ctx.all_styles_mut(|s| crate::theme::type_scale(s, want.1, want.2));
             self.installed = want;
@@ -2918,7 +3064,7 @@ impl App {
         let at = drag_position(ctx);
         let targets = self.drop_targets(at, files);
         // Said as well as outlined: a panel that is yet to be added has no outline.
-        let caption = at.is_none().then(|| drop_caption(files, &targets));
+        let caption = matches!(at, desktop::DragAt::Unknown).then(|| drop_caption(files, &targets));
         Some(Drag { targets, caption })
     }
 
@@ -2944,6 +3090,9 @@ impl App {
     /// Debounced work, run once per frame after everything has been drawn.
     fn tick(&mut self, ctx: &egui::Context) {
         let reloads = self.following.reload_due(&mut self.panels, ctx);
+        if reloads.watch_error.is_some() || !reloads.changed.is_empty() {
+            self.accesskit_dirty = true;
+        }
         if let Some((error, affected)) = reloads.watch_error {
             self.handle_watch_backend_error(&error, &affected);
         }
@@ -3161,50 +3310,127 @@ fn result_panel_sizes(available: Vec2, placement: ResultPlacement, least: Least)
 /// frame, and what it keeps for the next start is a share, which suits any window. A plain
 /// `f32`, because egui finds a value again by its type, and a type of this crate becomes
 /// another one with every version.
+/// Axis and sign for keyboard resizing of a split panel handle.
+#[derive(Clone, Copy)]
+enum SplitAxis {
+    /// Top panel: Down grows, Up shrinks.
+    Top,
+    /// Bottom panel: Up grows, Down shrinks.
+    Bottom,
+    /// Left panel: Right grows, Left shrinks.
+    Left,
+    /// Right panel: Left grows, Right shrinks.
+    Right,
+}
+
 fn show_split(
     ui: &mut egui::Ui,
     id: &'static str,
     panel: egui::Panel,
+    axis: SplitAxis,
     available: f32,
     size: PanelSize,
     add: impl FnOnce(&mut egui::Ui),
-) {
+) -> (f64, f64, f64) {
     let share_id = egui::Id::new(id).with("share");
     // The id egui registers a panel's handle under.
-    let held = ui.ctx().read_response(egui::Id::new(id).with("__resize"))
+    let handle = ui.ctx().read_response(egui::Id::new(id).with("__resize"));
+    let held = handle
+        .as_ref()
         .is_some_and(|handle| handle.dragged() || handle.drag_stopped());
-    let share = ui.data_mut(|data| {
+    let mut share = ui.data_mut(|data| {
         if !held {
             data.remove::<egui::containers::panel::PanelState>(egui::Id::new(id));
         }
         data.get_persisted::<f32>(share_id)
+            .filter(|s| s.is_finite())
+            .map(|s| s.clamp(0.0, 1.0))
     });
+    let current = share
+        .map_or(size.start, |s| (s * available).clamp(size.min, size.max))
+        .round();
+    if let Some(handle) = &handle
+        && handle.has_focus()
+        && available > 0.0
+    {
+        let horizontal = matches!(axis, SplitAxis::Left | SplitAxis::Right);
+        ui.memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                handle.id,
+                egui::EventFilter {
+                    vertical_arrows: !horizontal,
+                    horizontal_arrows: horizontal,
+                    ..Default::default()
+                },
+            );
+        });
+        let step = 24.0;
+        let delta = ui.input_mut(|input| match axis {
+            SplitAxis::Top => {
+                if input.consume_key(egui::Modifiers::NONE, Key::ArrowDown) { step }
+                else if input.consume_key(egui::Modifiers::NONE, Key::ArrowUp) { -step }
+                else { 0.0 }
+            }
+            SplitAxis::Bottom => {
+                if input.consume_key(egui::Modifiers::NONE, Key::ArrowUp) { step }
+                else if input.consume_key(egui::Modifiers::NONE, Key::ArrowDown) { -step }
+                else { 0.0 }
+            }
+            SplitAxis::Left => {
+                if input.consume_key(egui::Modifiers::NONE, Key::ArrowRight) { step }
+                else if input.consume_key(egui::Modifiers::NONE, Key::ArrowLeft) { -step }
+                else { 0.0 }
+            }
+            SplitAxis::Right => {
+                if input.consume_key(egui::Modifiers::NONE, Key::ArrowLeft) { step }
+                else if input.consume_key(egui::Modifiers::NONE, Key::ArrowRight) { -step }
+                else { 0.0 }
+            }
+        });
+        if delta != 0.0 {
+            let next = (current + delta).clamp(size.min, size.max);
+            let next_share = (next / available).clamp(0.0, 1.0);
+            share = Some(next_share);
+            ui.data_mut(|data| data.insert_persisted(share_id, next_share));
+            ui.ctx().request_repaint();
+        }
+    }
     let before = ui.available_size();
     panel
         .resizable(true)
         .show_separator_line(false)
         // In whole points. Between them, texts and the buttons beside them would be
         // rounded to different pixels.
-        .default_size(share.map_or(size.start, |share| share * available).round())
+        .default_size(share.map_or(size.start, |s| s * available).round())
         .min_size(size.min)
         .max_size(size.max)
         .show(ui, add);
-    if held {
-        // It lies along one edge, so it takes from one side of the rest only.
-        let taken = (before - ui.available_size()).max_elem();
-        ui.data_mut(|data| data.insert_persisted(share_id, taken / available));
+    let taken = (before - ui.available_size()).max_elem();
+    if held && available > 0.0 {
+        let ratio = taken / available;
+        if ratio.is_finite() {
+            ui.data_mut(|data| data.insert_persisted(share_id, ratio.clamp(0.0, 1.0)));
+        }
     }
+    (f64::from(taken.round()), f64::from(size.min.round()), f64::from(size.max.round()))
 }
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.reader_tree.in_frame(ctx);
-        self.close_held_in_logic = false;
-        // eframe runs logic without drawing when the window is covered or minimized.
-        if let Some(Ok(hotkey)) = &self.hotkey {
-            let captures = hotkey.take_captures();
-            self.apply_global_captures(ctx, captures);
+        if self.reader_tree.is_paused() {
+            render::note_accesskit_paused(ctx);
         }
+        self.reader_tree.in_frame(ctx);
+        if ctx.current_pass_index() == 0 {
+            self.close_held_in_logic = false;
+        }
+        // eframe runs logic without drawing when the window is covered or minimized.
+        let captures = if let Some(Ok(hotkey)) = &self.hotkey {
+            hotkey.take_captures()
+        } else {
+            Vec::new()
+        };
+        self.apply_global_captures(ctx, captures);
         // Every frame, and after the captures so text that just arrived counts:
         // for a hidden window eframe decides a close request on this alone
         // (`update_logic_only`) and never replays it to `ui`, so a guard only
@@ -3225,21 +3451,43 @@ impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         #[cfg(target_os = "macos")]
         crate::menu::deliver_quit(input);
-        if !self.modal_active() {
-            // Reject a huge paste before egui can lay it out or delete the selection.
+        let modal = self.modal_active();
+        if !modal {
+            // Reject a huge paste or IME commit before egui can lay it out or
+            // delete the selection.
+            let mut stripped_paste = false;
             input.events.retain(|event| {
-                if let egui::Event::Paste(text) | egui::Event::Text(text) = event
-                    && text.len() > MAX_PANEL_BYTES
-                {
+                let oversized = match event {
+                    egui::Event::Paste(text) if text.len() > MAX_PANEL_BYTES => {
+                        stripped_paste = true;
+                        true
+                    }
+                    egui::Event::Text(text)
+                    | egui::Event::Ime(egui::ImeEvent::Commit(text))
+                        if text.len() > MAX_PANEL_BYTES =>
+                    {
+                        true
+                    }
+                    _ => false,
+                };
+                if oversized {
                     self.messages.too_large();
                     return false;
                 }
                 true
             });
-            self.panel_pastes.claim(input, ctx.input(|i| i.modifiers));
+            if stripped_paste {
+                self.panel_pastes.note_paste_intercepted();
+            }
         }
+        // Keep tracking V/modifier state even while a modal is open so key
+        // state never goes stale, while only queuing pastes outside modals.
+        self.panel_pastes.claim(input, ctx.input(|i| i.modifiers), !modal);
         let text = self.panels.iter().map(|panel| panel.text.len()).sum();
-        self.reader_tree.before_frame(ctx, input, text);
+        let state_changed = modal
+            || std::mem::take(&mut self.accesskit_dirty)
+            || !self.pending_captures.is_empty();
+        self.reader_tree.before_frame(ctx, input, text, state_changed);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -3315,13 +3563,14 @@ impl eframe::App for App {
             .show(ui, |ui| self.toolbar(ui, ctx));
 
         let mut split_panels = Vec::new();
+        self.settings_overlay_rect = None;
         if self.show_settings && ui.available_width() < 760.0 {
             // No title bar: `settings_drawer` draws its own heading and its own
             // close button, and egui's would stack a second "Settings" and a
             // second ✕ on top of them -- in default window chrome that matches
             // nothing else here, with a collapse triangle that folds the drawer
             // into a stub for no reason anyone asked for.
-            egui::Window::new("Settings")
+            let overlay = egui::Window::new("Settings")
                 .id(egui::Id::new("settings-overlay"))
                 .title_bar(false)
                 .resizable(true)
@@ -3339,23 +3588,30 @@ impl eframe::App for App {
                         .inner_margin(Margin::symmetric(16, 14)),
                 )
                 .show(ctx, |ui| self.settings_drawer(ui));
+            self.settings_overlay_rect = overlay.map(|inner| inner.response.rect);
         } else if self.show_settings {
             // The cap leaves the diff at least 360: at the 760 the branch above
             // switches over at, that is exactly one default-width drawer.
-            let max_width = (ui.available_width() - 360.0).clamp(240.0, 420.0);
-            split_panels.push(("settings", "Resize Settings"));
-            egui::Panel::right("settings")
-                .resizable(true)
-                .show_separator_line(false)
-                .default_size(SETTINGS_DRAWER_WIDTH.min(max_width))
-                .min_size(240.0)
-                .max_size(max_width)
-                .frame(
+            let available_x = ui.available_width();
+            let max_width = (available_x - 360.0).clamp(240.0, 420.0);
+            let value = show_split(
+                ui,
+                "settings",
+                egui::Panel::right("settings").frame(
                     Frame::new()
                         .fill(t.surface_raised)
                         .inner_margin(Margin::symmetric(16, 14)),
-                )
-                .show(ui, |ui| self.settings_drawer(ui));
+                ),
+                SplitAxis::Right,
+                available_x,
+                PanelSize {
+                    start: SETTINGS_DRAWER_WIDTH.min(max_width),
+                    min: 240.0,
+                    max: max_width,
+                },
+                |ui| self.settings_drawer(ui),
+            );
+            split_panels.push(("settings", "Resize Settings", Some(value)));
         }
 
         let building = self.result_panel().is_some();
@@ -3368,15 +3624,16 @@ impl eframe::App for App {
         // wanted while a third is written.
         let sources = if building { "panels-building" } else { "panels" };
         let available = ui.available_height();
-        split_panels.push((sources, "Resize the panels"));
-        show_split(
+        let sources_value = show_split(
             ui,
             sources,
             egui::Panel::top(sources).frame(Frame::new().fill(t.surface).inner_margin(SOURCES_MARGIN)),
+            SplitAxis::Top,
             available,
             source_panel_sizes(available, building, self.open_sources, least),
             |ui| self.panel_row(ui),
         );
+        split_panels.push((sources, "Resize the panels", Some(sources_value)));
 
         egui::Panel::top("pair")
             .show_separator_line(false)
@@ -3392,29 +3649,46 @@ impl eframe::App for App {
             let placement = effective_result_placement(available.x, self.preferences.settings.result_placement);
             // An id per placement, not one shared: a split is remembered under its
             // id, and a share of the height is not one of the width.
-            let (id, panel, available_along) = match placement {
+            let (id, panel, axis, available_along) = match placement {
                 // Costs the diff no width, which matters: delta lays out against
                 // a column count, and side by side is the widest thing here.
-                ResultPlacement::Bottom => ("result-bottom", egui::Panel::bottom("result-bottom"), available.y),
-                ResultPlacement::Left => ("result-left", egui::Panel::left("result-left"), available.x),
-                ResultPlacement::Right => ("result-right", egui::Panel::right("result-right"), available.x),
+                ResultPlacement::Bottom => ("result-bottom", egui::Panel::bottom("result-bottom"), SplitAxis::Bottom, available.y),
+                ResultPlacement::Left => ("result-left", egui::Panel::left("result-left"), SplitAxis::Left, available.x),
+                ResultPlacement::Right => ("result-right", egui::Panel::right("result-right"), SplitAxis::Right, available.x),
             };
-            split_panels.push((id, "Resize the result"));
-            show_split(
+            let result_value = show_split(
                 ui,
                 id,
                 panel.frame(Frame::new().fill(t.surface_raised).inner_margin(RESULT_MARGIN)),
+                axis,
                 available_along,
                 result_panel_sizes(available, placement, least),
                 |ui| self.result_band(ui, ctx),
             );
+            split_panels.push((id, "Resize the result", Some(result_value)));
         }
 
         egui::CentralPanel::no_frame()
             .frame(Frame::new().fill(t.surface).inner_margin(DIFF_MARGIN))
             .show(ui, |ui| self.diff_area(ui, ctx, glyph));
-        for (panel, name) in split_panels {
-            ui::split_handle(ui, panel, name);
+        for (panel, name, value) in split_panels {
+            ui::split_handle(ui, panel, name, value);
+        }
+
+        // If any widget (for example label selection in the diff) wrote other
+        // text to the clipboard this frame, withdraw the result's "copied" credit.
+        let copied_stamps: Vec<TextStamp> = ctx.output(|output| {
+            output
+                .commands
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    egui::OutputCommand::CopyText(text) => Some(TextStamp::of(text)),
+                    _ => None,
+                })
+                .collect()
+        });
+        for stamp in copied_stamps {
+            self.result.clipboard_replaced(Some(stamp));
         }
 
         self.handle_keys(ctx, actions);
@@ -3426,6 +3700,10 @@ impl eframe::App for App {
         self.reset_settings_modal(ctx);
         self.help_modal(ctx);
         self.unfinished_save_modal(ctx);
+        // Replay any global hotkey capture queued while a modal was open.
+        if !self.modal_active() && !self.pending_captures.is_empty() {
+            self.apply_global_captures(ctx, Vec::new());
+        }
         self.accept_drops(ctx);
         self.sync_watches(ctx);
         self.draw_drop_hint(ctx, ui);

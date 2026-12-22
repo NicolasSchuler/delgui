@@ -73,21 +73,76 @@ pub fn button_width(ui: &Ui, label: &str) -> f32 {
 /// to, and the end which one it is and of what kind. If a folder follows the name,
 /// as in "name — folder", it is the folder that is cut first, but not its end,
 /// which tells two folders apart.
+/// Group `text` into user-perceived grapheme clusters so middle truncation
+/// never splits a decomposed accent (macOS NFD), regional-indicator flag or
+/// ZWJ emoji sequence across `…`.
+fn grapheme_clusters(text: &str) -> Vec<&str> {
+    use unicode_width::UnicodeWidthChar as _;
+
+    let is_flag = |c: char| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c);
+    let mut clusters = Vec::new();
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        let mut end = first.len_utf8();
+        let mut flag_waiting = is_flag(first);
+        let mut after_zwj = first == '\u{200d}';
+        while end < rest.len() {
+            let Some(next) = rest[end..].chars().next() else { break };
+            if flag_waiting && is_flag(next) {
+                end += next.len_utf8();
+                flag_waiting = false;
+                continue;
+            }
+            if after_zwj {
+                end += next.len_utf8();
+                after_zwj = next == '\u{200d}';
+                flag_waiting = false;
+                continue;
+            }
+            if next == '\u{200d}' {
+                end += next.len_utf8();
+                after_zwj = true;
+                flag_waiting = false;
+                continue;
+            }
+            if next.width() == Some(0) || matches!(next, '\u{1F3FB}'..='\u{1F3FF}') {
+                end += next.len_utf8();
+                flag_waiting = false;
+                continue;
+            }
+            break;
+        }
+        let (cluster, after) = rest.split_at(end);
+        clusters.push(cluster);
+        rest = after;
+    }
+    clusters
+}
+
 pub fn shortened(ui: &Ui, text: &str, width: f32, dress: impl Fn(String) -> RichText) -> String {
     const END_OF_FOLDER: usize = 8;
     let fits = |text: &str| text_width(ui, dress(text.to_owned())) <= width;
     if fits(text) {
         return text.to_owned();
     }
-    let letters: Vec<char> = text.chars().collect();
-    let name = text.split_once(" — ").map_or(0, |(name, _)| name.chars().count() + 3);
+    let clusters = grapheme_clusters(text);
+    // Split on the *last* `" — "` so a filename containing `" — "` is not cut as a folder.
+    let name = text.rsplit_once(" — ").map_or(0, |(name, _)| grapheme_clusters(name).len() + 3);
     let cut = |kept: usize| {
         let start = kept.div_ceil(2).max(name.min(kept.saturating_sub(END_OF_FOLDER)));
-        let (start, end) = (&letters[..start], &letters[letters.len() - (kept - start)..]);
-        start.iter().chain(&['…']).chain(end).collect::<String>()
+        let (start, end) = (&clusters[..start], &clusters[clusters.len() - (kept - start)..]);
+        let mut out = String::new();
+        for cluster in start {
+            out.push_str(cluster);
+        }
+        out.push('…');
+        for cluster in end {
+            out.push_str(cluster);
+        }
+        out
     };
-    // One letter more makes it wider, so the longest that fits can be searched for by halves.
-    let (mut fitting, mut too_long) = (0, letters.len());
+    // One cluster more makes it wider, so the longest that fits can be searched for by halves.
+    let (mut fitting, mut too_long) = (0, clusters.len());
     while fitting + 1 < too_long {
         let kept = usize::midpoint(fitting, too_long);
         if fits(&cut(kept)) { fitting = kept } else { too_long = kept }
@@ -237,12 +292,22 @@ pub fn text_line(ui: &mut Ui, enabled: bool, line: egui::TextEdit<'_>) -> egui::
 /// egui draws a line under the pointer and nothing before that, so a handle is
 /// only found by someone who knows it is there. Call this after all the panels:
 /// the handle lies half on the next one, which would cover it.
-pub fn split_handle(ui: &Ui, panel: impl Into<egui::Id>, name: &str) {
+pub fn split_handle(
+    ui: &Ui,
+    panel: impl Into<egui::Id>,
+    name: &str,
+    value: Option<(f64, f64, f64)>,
+) {
     // The id egui registers a panel's handle under.
     let Some(handle) = ui.ctx().read_response(panel.into().with("__resize")) else { return };
     ui.ctx().accesskit_node_builder(handle.id, |node| {
         node.set_role(egui::accesskit::Role::Splitter);
         node.set_label(name);
+        if let Some((current, min, max)) = value {
+            node.set_numeric_value(current);
+            node.set_min_numeric_value(min);
+            node.set_max_numeric_value(max);
+        }
     });
     let t = tokens(ui);
     let (line, grip, width) = if handle.hovered() || handle.dragged() || handle.has_focus() {
@@ -279,7 +344,7 @@ pub fn primary_among(ui: &mut Ui, t: &Tokens, label: &str, others: &[&str], shor
     let pointed_at = ui.read_response(ui.next_auto_id())
         .is_some_and(|button| button.hovered() || button.is_pointer_button_down_on());
     let mut button = Button::new(RichText::new(label).color(t.on_accent))
-        .fill(if enabled && pointed_at { t.accent_solid_hover } else { t.accent_solid })
+        .fill(if enabled && ui.is_enabled() && pointed_at { t.accent_solid_hover } else { t.accent_solid })
         .stroke(Stroke::NONE)
         .corner_radius(radius::CONTROL)
         .min_size(Vec2::new(if others.is_empty() { 0.0 } else { (widest + hint).ceil() }, 28.0));
@@ -465,22 +530,14 @@ fn marked(ui: &mut Ui, on: bool, add: impl FnOnce(&mut Ui) -> egui::Response) ->
 /// A slider is the one control whose *fill* is the affordance -- a button has
 /// its label and a checkbox its mark, but a track with no contrast is just an
 /// empty box. egui paints the rail with `widgets.inactive.bg_fill`
-/// (egui-0.36.1/src/widgets/slider.rs:775), which [`crate::theme::visuals`] sets
-/// to `surface_overlay` for every widget; the settings drawer's own ground is
-/// `surface_raised`. Measured, that is `#1E2126` on `#191B1F` in dark -- and in
-/// light both tokens are `#FFFFFF`, so the rail was drawn in exactly its own
-/// background colour. What reached the screen was an outlined pill floating
-/// beside a number, with no track, no range and no sense of position.
-///
-/// So: a rail that contrasts with any surface, and the trailing fill turned on,
-/// which is what makes the current value readable at a glance rather than only
-/// from the number beside it. That fill takes the colour of selected text, which
-/// is why the number is a control of its own and not the slider's: a number that
-/// is being typed starts out selected.
+/// (`Slider::allocate_slider_space`), which [`crate::theme::visuals`] sets to
+/// `surface_overlay` for every widget; the settings drawer's own ground is
+/// `surface_raised`. Using `text_muted` keeps the unfilled rail above 3.0:1
+/// non-text contrast in both themes while the trailing fill stays accent blue.
 pub fn slider(ui: &mut Ui, t: &Tokens, name: &str, slider: egui::Slider) -> egui::Response {
     let selected = std::mem::replace(&mut ui.visuals_mut().selection.bg_fill, t.accent);
     let slider = slider.show_value(false).trailing_fill(true);
-    let response = dressed(ui, |widgets| widgets.inactive.bg_fill = t.border_strong, |ui| ui.add(slider));
+    let response = dressed(ui, |widgets| widgets.inactive.bg_fill = t.text_muted, |ui| ui.add(slider));
     ui.visuals_mut().selection.bg_fill = selected;
     focus_ring(ui, &response, radius::CONTROL);
     ui.ctx().accesskit_node_builder(response.id, |node| node.set_label(name));
@@ -602,7 +659,7 @@ pub fn choice<T: PartialEq + Copy>(
             // buttons is 2; the theme's 8px vertical rhythm (theme.rs
             // `spacing`) is the gap *between* stacked controls, not between the
             // rows of one of them. A wrapped row is placed at
-            // `min_rect.bottom() + spacing.y` (egui-0.36.1/src/layout.rs:520),
+            // `min_rect.bottom() + spacing.y` in egui's `Layout`,
             // so leaving y at 8 split the segmented control into two objects
             // the moment the drawer got narrow enough to wrap.
             ui.spacing_mut().item_spacing = Vec2::splat(2.0);
@@ -689,13 +746,13 @@ pub fn banners(ui: &mut Ui, t: &Tokens, banners: &[Banner], rows: usize) -> Opti
             let beside = |ui: &Ui, more: Option<&str>| -> f32 {
                 first.action.into_iter().chain(more).chain(["×"]).map(|label| gap + button_width(ui, label)).sum()
             };
-            let width = ui.available_width();
+            let width = ui.available_width().max(0.0);
             let mut more = (!rest.is_empty()).then(|| format!("+{} more", rest.len()));
-            let mut text_width = width - beside(ui, more.as_deref());
+            let mut text_width = (width - beside(ui, more.as_deref())).max(0.0);
             let mut text = cut_to(ui, first.text, fg, text_width, rows);
             if text.elided && more.is_none() {
                 more = Some("Read all".to_owned());
-                text_width = width - beside(ui, more.as_deref());
+                text_width = (width - beside(ui, more.as_deref())).max(0.0);
                 text = cut_to(ui, first.text, fg, text_width, rows);
             }
             let cut = text.elided;
@@ -728,7 +785,18 @@ pub fn banners(ui: &mut Ui, t: &Tokens, banners: &[Banner], rows: usize) -> Opti
                 } else {
                     ui.skip_ahead_auto_ids(1);
                 }
-                if icon(ui, "×", "Dismiss message", Some(fg)).on_hover_text("Dismiss message").clicked() {
+                let dismiss = if first.tone == Tone::Error {
+                    // Keep red dismiss icon above 4.5:1 on hover/active fill.
+                    dressed(ui, |widgets| {
+                        for state in [&mut widgets.hovered, &mut widgets.active] {
+                            state.weak_bg_fill = t.danger_quiet;
+                            state.bg_stroke.color = t.danger;
+                        }
+                    }, |ui| icon(ui, "×", "Dismiss message", Some(fg)))
+                } else {
+                    icon(ui, "×", "Dismiss message", Some(fg))
+                };
+                if dismiss.on_hover_text("Dismiss message").clicked() {
                     pressed = Some((0, Pressed::Dismiss));
                 }
             });
@@ -797,20 +865,20 @@ fn cut_to(ui: &Ui, text: &str, color: Color32, width: f32, rows: usize) -> std::
 /// Centred guidance for a region with nothing in it yet. A one-line hint in the
 /// top-left corner reads as a status message; this reads as an invitation.
 pub fn empty_state(ui: &mut Ui, t: &Tokens, title: &str, body: &str, rows: &[(&str, &str)]) {
-    let _ = empty_state_scroll(ui, t, title, body, Guidance { rows, ..Default::default() });
+    let _ = empty_state_scroll(ui, t, title, body, Guidance { rows, region_label: title, ..Default::default() });
 }
 
 /// `empty_state` for something that did not work, with a button for the one thing
 /// to do about it and the button's shortcut. True on the frame it is clicked.
 pub fn failed_state(ui: &mut Ui, t: &Tokens, title: &str, body: &str, action: (&str, &str)) -> bool {
-    let guidance = Guidance { actions: &[action], failure: true, ..Default::default() };
+    let guidance = Guidance { actions: &[action], failure: true, region_label: title, ..Default::default() };
     empty_state_scroll(ui, t, title, body, guidance).inner.2.is_some()
 }
 
 /// An empty state with buttons for what comes next, the first of them the likely
 /// one. Returns which one was pressed.
 pub fn next_step(ui: &mut Ui, t: &Tokens, title: &str, body: &str, actions: &[(&str, &str)]) -> Option<usize> {
-    empty_state_scroll(ui, t, title, body, Guidance { actions, ..Default::default() }).inner.2
+    empty_state_scroll(ui, t, title, body, Guidance { actions, region_label: title, ..Default::default() }).inner.2
 }
 
 /// The first-run screen: `empty_state` with one more row whose description is a
@@ -828,7 +896,7 @@ pub fn getting_started(
     link: (&str, &str),
     tip: &str,
 ) -> bool {
-    let guidance = Guidance { rows, link: Some(link), tip: Some(tip), ..Default::default() };
+    let guidance = Guidance { rows, link: Some(link), tip: Some(tip), region_label: "Getting started", ..Default::default() };
     empty_state_scroll(ui, t, title, body, guidance).inner.2.is_some()
 }
 
@@ -839,6 +907,7 @@ struct Guidance<'a> {
     actions: &'a [(&'a str, &'a str)],
     /// This is about something that went wrong, and nothing else reports it.
     failure: bool,
+    region_label: &'a str,
     rows: &'a [(&'a str, &'a str)],
     link: Option<(&'a str, &'a str)>,
     tip: Option<&'a str>,
@@ -883,7 +952,7 @@ fn empty_state_scroll(
     body: &str,
     guidance: Guidance,
 ) -> egui::scroll_area::ScrollAreaOutput<(egui::Rect, egui::Rect, Option<usize>)> {
-    let Guidance { actions, failure, rows, link, tip } = guidance;
+    let Guidance { actions, failure, region_label, rows, link, tip } = guidance;
     let failure = failure.then(|| format!("{title}. {body}"));
     let viewport_height = ui.available_height();
     // Where there is little room, a button is worth more than the space above it.
@@ -900,7 +969,7 @@ fn empty_state_scroll(
             let accessibility = ui.unique_id();
             ui.ctx().accesskit_node_builder(accessibility, |node| {
                 node.set_role(scroll_region_role());
-                node.set_label("Getting started");
+                node.set_label(if region_label.is_empty() { "Getting started" } else { region_label });
             });
             // A scroll area's content width follows its children. Hold it open
             // to the viewport so the existing centred hierarchy stays centred
@@ -963,9 +1032,8 @@ fn empty_state_scroll(
                                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                         // A selectable link is published to
                                         // AccessKit as a Label once it is on
-                                        // screen (egui-0.36.1/src/text_selection/
-                                        // label_text_selection.rs:670), so a
-                                        // screen reader would not offer it as
+                                        // screen by egui's label text selection,
+                                        // so a screen reader would not offer it as
                                         // something to press.
                                         ui.style_mut().interaction.selectable_labels = false;
                                         clicked = clicked.or(ui.link(what).clicked().then_some(actions.len()));
@@ -1228,7 +1296,7 @@ pub fn field<R>(
             // justifies the *response* to the column width -- which is what
             // holds the column open -- and then re-aligns the galley's own rect
             // inside it with the layout's `Center`
-            // (`allocate_exact_size`, egui-0.36.1/src/ui.rs:1150-1156), so the
+            // (in egui's `Ui::allocate_exact_size`), so the
             // glyphs land halfway across the column and `Label::halign` never
             // gets a say: it aligns the text within its rect, and the rect is
             // the thing that moved. `set_min_size` is what keeps the column
