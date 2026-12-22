@@ -1,8 +1,9 @@
 //! Presses, types, drops and closes at random, and checks after every step what
 //! must hold in any window.
 //!
-//! The suite makes a few short runs with fixed seeds. A longer hunt is
-//! `DELGUI_RANDOM_SEEDS=1..40 DELGUI_RANDOM_STEPS=500` with this one test. A
+//! The suite makes a few short runs with fixed seeds. For a longer hunt set
+//! `DELGUI_RANDOM_SEEDS=1..40` and `DELGUI_RANDOM_STEPS=500`, and run this one
+//! test with `cargo test`, because nextest stops a test after 30 seconds. A
 //! failure names its seed and the steps that led to it. Rendering runs on its
 //! own thread, so a seed repeats the input and not every timing.
 

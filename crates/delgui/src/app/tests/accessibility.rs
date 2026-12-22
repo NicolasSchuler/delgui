@@ -1,0 +1,96 @@
+use super::*;
+
+/// Two panels with this much text each, drawn until they are at rest.
+fn window_with(bytes: usize, reader: bool) -> (App, egui::Context, egui::Rect) {
+    let mut app = test_app();
+    let text = "a line of ordinary text\n".repeat(bytes / 24);
+    app.panels[0].replace(text.clone());
+    app.panels[1].replace(text);
+    let (ctx, screen) = modal_test_context();
+    if !reader {
+        ctx.disable_accesskit();
+    }
+    for _ in 0..3 {
+        drawn_frame(&mut app, &ctx, screen_input(screen));
+    }
+    (app, ctx, screen)
+}
+
+/// Whether a frame with these events tells a screen reader anything, and how
+/// soon the window wants to draw the next one. Frames are 10 ms apart.
+fn tree_after(app: &mut App, ctx: &egui::Context, screen: egui::Rect, events: Vec<egui::Event>) -> (bool, Duration) {
+    let time = Some(ctx.input(|input| input.time) + 0.01);
+    let output = drawn_frame(app, ctx, egui::RawInput { events, time, ..screen_input(screen) });
+    let next = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    (output.platform_output.accesskit_update.is_some(), next)
+}
+
+fn wheel() -> egui::Event {
+    egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: Vec2::new(0.0, -20.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+#[test]
+fn pointing_and_scrolling_over_large_files_leave_the_screen_readers_tree_alone() {
+    let (mut app, ctx, screen) = window_with(200_000, true);
+    for event in [wheel(), egui::Event::PointerMoved(egui::pos2(300.0, 200.0))] {
+        assert!(!tree_after(&mut app, &ctx, screen, vec![event.clone()]).0, "{event:?} listed every row again");
+    }
+    // egui draws a few more frames by itself. Then the pointer has rested, and
+    // the window must have asked for the frame that says what is under it now.
+    let mut rested = Duration::MAX;
+    for frame in 1.. {
+        let (listed, next) = tree_after(&mut app, &ctx, screen, Vec::new());
+        if listed {
+            assert!(frame > 10, "listed every row again {frame} frames after a movement");
+            break;
+        }
+        assert!(frame < 20, "the tree is missing although the pointer rests");
+        rested = next;
+    }
+    assert!(rested <= Duration::from_millis(150), "nothing brings the tree up to date");
+}
+
+#[test]
+fn a_screen_reader_hears_of_everything_but_pointer_movement() {
+    let (mut app, ctx, screen) = window_with(200_000, true);
+    let moved = egui::Event::PointerMoved(egui::pos2(300.0, 200.0));
+    let key = |pressed| egui::Event::Key {
+        key: Key::Tab, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+    };
+    let click = |pressed| egui::Event::PointerButton {
+        pos: egui::pos2(300.0, 200.0), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+    for event in [key(true), key(false), click(true), click(false), egui::Event::Text("x".into())] {
+        assert!(!tree_after(&mut app, &ctx, screen, vec![moved.clone()]).0);
+        assert!(tree_after(&mut app, &ctx, screen, vec![moved.clone(), event.clone()]).0, "{event:?}");
+    }
+
+    let (mut small, ctx, screen) = window_with(5_000, true);
+    assert!(tree_after(&mut small, &ctx, screen, vec![moved]).0, "small files cost nothing worth saving");
+}
+
+/// The window turns the tree on when something attaches and off when it leaves.
+#[test]
+fn leaving_out_the_tree_never_turns_it_on_for_nobody() {
+    let (mut app, ctx, screen) = window_with(200_000, false);
+    for frame in 0..40 {
+        let events = if frame % 20 == 0 { vec![wheel()] } else { Vec::new() };
+        assert!(!tree_after(&mut app, &ctx, screen, events).0);
+    }
+
+    ctx.enable_accesskit();
+    assert!(tree_after(&mut app, &ctx, screen, Vec::new()).0);
+    assert!(!tree_after(&mut app, &ctx, screen, vec![wheel()]).0);
+    let listed = (0..20).any(|_| tree_after(&mut app, &ctx, screen, Vec::new()).0);
+    assert!(listed, "the tree is missing although the pointer rests");
+    ctx.disable_accesskit();
+    for frame in 0..60 {
+        let events = if frame % 20 == 19 { vec![wheel()] } else { Vec::new() };
+        assert!(!tree_after(&mut app, &ctx, screen, events).0, "turned on again after it was detached");
+    }
+}

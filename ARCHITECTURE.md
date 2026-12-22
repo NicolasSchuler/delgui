@@ -33,6 +33,7 @@ crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
     app/render_controller single-flight worker, Cancel, RenderKey cache [-> delgui-core::comparison]
     app/navigation       per-pair hunk, Find, and scroll positions
     app/preferences      committed settings, drafts, discovery, effective Options [-> settings, core]
+    app/reader_tree      frames that go without an accessibility tree
   Presentation & platform leaves:
     theme        colour/spacing/type Tokens -> egui Visuals (no app deps)
     ui           reusable styled controls [-> theme]

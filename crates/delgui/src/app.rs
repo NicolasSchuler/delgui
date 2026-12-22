@@ -8,6 +8,7 @@ mod follow;
 mod merge_session;
 mod navigation;
 mod preferences;
+mod reader_tree;
 mod render_controller;
 mod result;
 mod settings_view;
@@ -482,6 +483,7 @@ pub struct App {
     /// Fallback status for a macOS exit without an accepted window close.
     /// Set only by `App::on_exit` so dropping an `App` in tests never exits.
     exit_on_drop: ExitOnDrop,
+    reader_tree: reader_tree::ReaderTree,
     focus_panel: Option<usize>,
     /// One-shot requests that keep a keyboard-selected source card and
     /// candidate tab visible inside their independent horizontal scroll areas.
@@ -702,6 +704,7 @@ impl App {
             close_held_in_logic: false,
             close_allowed: false,
             exit_on_drop: ExitOnDrop::default(),
+            reader_tree: reader_tree::ReaderTree::default(),
             focus_panel,
             reveal_panel: None,
             reveal_pair: None,
@@ -2542,6 +2545,7 @@ fn result_panel_sizes(available: f32, placement: ResultPlacement) -> (f32, f32, 
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.reader_tree.in_frame(ctx);
         self.close_held_in_logic = false;
         // eframe runs logic without drawing when the window is covered or minimized.
         if let Some(Ok(hotkey)) = &self.hotkey {
@@ -2581,6 +2585,8 @@ impl eframe::App for App {
             });
             keys::take_panel_pastes(input, ctx.input(|i| i.modifiers), &mut self.pending_panel_pastes);
         }
+        let text = self.panels.iter().map(|panel| panel.text.len()).sum();
+        self.reader_tree.before_frame(ctx, input, text);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

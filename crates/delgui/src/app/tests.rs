@@ -1,5 +1,6 @@
 //! Shared fixtures for headless window, document and comparison tests.
 
+mod accessibility;
 mod comparison;
 mod dialogs;
 mod following;
