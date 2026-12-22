@@ -5,13 +5,17 @@ mod dialogs;
 mod following;
 mod git;
 mod interaction;
+mod journeys;
 mod layout;
 mod lifecycle;
 mod navigation;
+mod painter;
 mod panels;
 mod preferences;
+mod random_use;
 mod result;
 mod transitions;
+mod window;
 
 use super::dialogs::Then;
 use super::settings_view::shell_quote;
@@ -74,10 +78,11 @@ fn logic_only_close(
     output.viewport_commands.remove(&egui::ViewportId::ROOT).unwrap_or_default()
 }
 
-/// A drawn frame as eframe runs one (`EpiIntegration::update`): `logic`,
-/// then `ui`, in the same pass.
-fn drawn_frame(app: &mut App, ctx: &egui::Context, input: egui::RawInput) -> egui::FullOutput {
+/// A drawn frame as eframe runs one (`EpiIntegration::update`): the input hook,
+/// `logic`, then `ui`, all three in one pass.
+fn drawn_frame(app: &mut App, ctx: &egui::Context, mut input: egui::RawInput) -> egui::FullOutput {
     let mut frame = eframe::Frame::_new_kittest();
+    eframe::App::raw_input_hook(app, ctx, &mut input);
     let mut output = ctx.run_ui(input, |ui| {
         eframe::App::logic(app, ui.ctx(), &mut frame);
         eframe::App::ui(app, ui, &mut frame);
@@ -265,11 +270,7 @@ fn app_ui_test_output(
     input.events = events;
     // Separate TextEdit undo snapshots without sleeps.
     input.time = Some(ctx.cumulative_frame_nr() as f64 * 1.1);
-    let mut frame = eframe::Frame::_new_kittest();
-    eframe::App::raw_input_hook(app, ctx, &mut input);
-    let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
-    output.textures_delta.clear();
-    output.platform_output
+    drawn_frame(app, ctx, input).platform_output
 }
 
 fn rendered_for(key: RenderKey) -> Cached {
@@ -329,14 +330,16 @@ fn close_request(screen: egui::Rect) -> egui::RawInput {
 }
 
 fn labelled_bounds(update: &egui::accesskit::TreeUpdate, label: &str) -> Option<egui::Rect> {
-    update.nodes.iter().find_map(|(_, node)| {
-        let name = node.label().or(node.value())?;
-        let bounds = (name == label || name.starts_with(&format!("{label} "))).then(|| node.bounds())??;
+    let named = |matches: &dyn Fn(&str) -> bool| update.nodes.iter().find_map(|(_, node)| {
+        let bounds = matches(node.label().or(node.value())?).then(|| node.bounds())??;
         Some(egui::Rect::from_min_max(
             egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
             egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
         ))
-    })
+    });
+    // The exact name first, so that a longer one that begins the same way, like
+    // a new row of the shortcut list, is not measured in its place.
+    named(&|name| name == label).or_else(|| named(&|name| name.starts_with(&format!("{label} "))))
 }
 
 fn node_texts(update: &egui::accesskit::TreeUpdate) -> Vec<String> {

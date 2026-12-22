@@ -1,0 +1,199 @@
+//! A whole window without a desktop: the real [`App`] with the real delta and
+//! git, drawing real frames, driven by the names a screen reader announces.
+//!
+//! The other fixtures call `App` methods or set its fields. A test on a
+//! [`Window`] only clicks, types, drops and reads, so it fails when a control is
+//! no longer wired to what its name says. It also keeps the accessibility tree
+//! that a screen reader would see, and that tree panics on a focus it does not
+//! contain, the way the platform's own adapter does.
+//!
+//! No dialog opens and no clipboard is read: see [`crate::desktop::answers`].
+
+use std::path::{Path, PathBuf};
+
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
+
+use super::*;
+
+pub(super) type Window = Harness<'static, App>;
+
+/// The preferences most window tests want: nobody's gitconfig, always dark.
+pub(super) fn plain() -> Settings {
+    Settings { inherit_gitconfig: false, theme: ThemeChoice::Dark, ..Settings::default() }
+}
+
+/// A window at its default size, at rest.
+pub(super) fn open(settings: Settings, launch: Launch) -> Window {
+    open_sized(Vec2::new(1240.0, 860.0), settings, launch)
+}
+
+pub(super) fn open_sized(size: Vec2, settings: Settings, launch: Launch) -> Window {
+    open_with(Delta::discover().expect("these tests need `delta` on PATH"), size, settings, launch)
+}
+
+pub(super) fn open_with(delta: Delta, size: Vec2, settings: Settings, launch: Launch) -> Window {
+    let mut window = Harness::builder()
+        .with_size(size)
+        .with_theme(egui::Theme::Dark)
+        .with_os(egui::os::OperatingSystem::Mac)
+        .renderer(painter::Painter::default())
+        .build_eframe(|cc| {
+            cc.egui_ctx.set_fonts(fonts::test_definitions());
+            crate::theme::install(&cc.egui_ctx, settings.ui_pt, settings.mono_pt);
+            cc.egui_ctx.set_theme(settings.theme.preference());
+            cc.egui_ctx.all_styles_mut(|style| style.visuals.text_cursor.blink = false);
+            App::new_with_environment(delta, settings, launch, Vec::new(), DeltaConfig::default())
+        });
+    settle(&mut window);
+    window
+}
+
+/// Draw frames until nothing has been rendering or waiting for a few in a row.
+pub(super) fn settle(window: &mut Window) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut quiet = 0;
+    while quiet < 4 {
+        assert!(Instant::now() < deadline, "the window never came to rest");
+        window.step();
+        let app = window.state();
+        let busy = app.renders.in_flight().is_some() || app.pending_resize.is_some() || app.pending_edit.is_some();
+        quiet = if busy { 0 } else { quiet + 1 };
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The names on screen that start with `prefix`.
+pub(super) fn names(window: &Window, prefix: &str) -> Vec<String> {
+    window.get_all_by(|_| true)
+        .filter_map(|node| node.accesskit_node().label())
+        .filter(|name| name.starts_with(prefix))
+        .collect()
+}
+
+/// Whether some text on screen, a name or a plain label, contains `part`.
+pub(super) fn says(window: &Window, part: &str) -> bool {
+    window.get_all_by(|_| true).any(|node| {
+        let node = node.accesskit_node();
+        [node.label(), node.value()].into_iter().flatten().any(|text| text.contains(part))
+    })
+}
+
+/// Click the first enabled control whose name starts with `prefix`, scrolling
+/// to it first, and let the window come to rest.
+pub(super) fn click(window: &mut Window, prefix: &str) {
+    let enabled = |node: &egui_kittest::kittest::AccessKitNode<'_>| {
+        !node.is_disabled() && node.label().is_some_and(|name| name.starts_with(prefix))
+    };
+    let Some(control) = window.query_all_by(enabled).next() else {
+        panic!("nothing enabled is called {prefix:?}; on screen: {:#?}", names(window, ""));
+    };
+    control.scroll_to_me();
+    settle(window);
+    window.query_all_by(enabled).next().expect("scrolling keeps the control").click();
+    settle(window);
+}
+
+/// Press a shortcut and let the window come to rest.
+pub(super) fn press(window: &mut Window, modifiers: egui::Modifiers, key: Key) {
+    window.key_press_modifiers(modifiers, key);
+    settle(window);
+}
+
+/// Click into the editor whose name starts with `editor` and type.
+pub(super) fn type_into(window: &mut Window, editor: &str, typed: &str) {
+    window.get_all_by(|node| node.label().is_some_and(|name| name.starts_with(editor))).next().unwrap().click();
+    window.step();
+    window.event(egui::Event::Text(typed.into()));
+    window.step();
+}
+
+/// Press the copy button called exactly `name`, and what it put on the clipboard.
+pub(super) fn copied(window: &mut Window, name: &str) -> String {
+    window.get_all_by(|node| node.label().as_deref() == Some(name)).next()
+        .unwrap_or_else(|| panic!("no {name}")).click();
+    window.step();
+    let text = window.output().platform_output.commands.iter().find_map(|command| match command {
+        egui::OutputCommand::CopyText(text) => Some(text.clone()),
+        _ => None,
+    });
+    settle(window);
+    text.unwrap_or_else(|| panic!("{name} copied nothing"))
+}
+
+/// Ask the window to close, the way its close button does.
+pub(super) fn request_close(window: &mut Window) {
+    window.input_mut().viewports.get_mut(&egui::ViewportId::ROOT).unwrap()
+        .events.push(egui::ViewportEvent::Close);
+    settle(window);
+}
+
+pub(super) fn text(window: &Window, panel: usize) -> &str {
+    &window.state().panels[panel].text
+}
+
+#[derive(Debug)]
+struct Dropped(PathBuf);
+
+impl egui::DroppedFile for Dropped {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|error| error.to_string())
+    }
+}
+
+/// Drop files with the pointer over the control whose name starts with `target`.
+pub(super) fn drop_on(window: &mut Window, target: &str, files: &[PathBuf]) {
+    let at = window.get_all_by(|node| node.label().is_some_and(|name| name.starts_with(target)))
+        .next().unwrap().rect().center();
+    drop_at(window, Some(at), files);
+    settle(window);
+}
+
+/// Drop files at a point, or without any: a file manager's drag can end without
+/// the window ever hearing where the pointer is.
+pub(super) fn drop_at(window: &mut Window, at: Option<egui::Pos2>, files: &[PathBuf]) {
+    match at {
+        Some(at) => window.hover_at(at),
+        None => window.remove_cursor(),
+    }
+    window.step();
+    window.input_mut().dropped_files =
+        files.iter().map(|path| Arc::new(Dropped(path.clone())) as egui::DroppedFileHandle).collect();
+}
+
+pub(super) fn file(dir: &Path, name: &str, contents: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, contents).unwrap();
+    path
+}
+
+/// Compare a drawn picture with the committed one of that name, and say what is
+/// different. `DELGUI_BLESS=1` replaces the committed one instead.
+///
+/// One pixel in ten thousand may move by more than a rounding error, which is
+/// what different processors need.
+pub(super) fn differs_from_golden(name: &str, now: &image::RgbaImage) -> Option<String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden").join(format!("{name}.png"));
+    if std::env::var_os("DELGUI_BLESS").is_some() {
+        now.save(&path).unwrap();
+        return None;
+    }
+    let golden = image::open(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display())).into_rgba8();
+    if golden.dimensions() != now.dimensions() {
+        return Some(format!("{name}: {:?} became {:?}", golden.dimensions(), now.dimensions()));
+    }
+    let moved = golden.pixels().zip(now.pixels())
+        .filter(|(a, b)| a.0.iter().zip(b.0).any(|(a, b)| a.abs_diff(b) > 4))
+        .count();
+    let allowed = (now.width() * now.height()) as usize / 10_000;
+    if moved <= allowed {
+        return None;
+    }
+    let seen = std::env::temp_dir().join(format!("delgui-{name}-now.png"));
+    now.save(&seen).unwrap();
+    Some(format!("{name}: {moved} pixels changed ({allowed} may); drawn now: {}", seen.display()))
+}

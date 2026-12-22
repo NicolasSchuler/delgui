@@ -822,3 +822,11 @@ fn a_skipped_paste_is_said_in_the_window() {
     assert_eq!(app.notice.as_deref(), Some("The clipboard held no text, so --paste was skipped."));
     assert!(test_app().notice.is_none());
 }
+
+#[test]
+fn a_file_of_exactly_the_limit_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("full.txt");
+    std::fs::write(&path, "x".repeat(MAX_PANEL_BYTES)).unwrap();
+    assert!(files::read_panel_text(&path).is_ok_and(|text| text.len() == MAX_PANEL_BYTES));
+}

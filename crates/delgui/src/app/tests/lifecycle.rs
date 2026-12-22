@@ -309,6 +309,7 @@ fn a_capture_under_a_waiting_quit_prompt_brings_the_prompt_into_view() {
         let commands = output.viewport_commands.get(&egui::ViewportId::ROOT).cloned().unwrap_or_default();
         assert_eq!(commands, [Visible(true), Minimized(false), Focus], "{window:?}");
         assert_eq!(app.panels.len(), 2, "{window:?}: nothing lands under the prompt");
+        assert_eq!(app.panels[1].text, "", "{window:?}: nor in the empty panel");
         assert!(asks_to_quit(&app), "{window:?}");
     }
 }

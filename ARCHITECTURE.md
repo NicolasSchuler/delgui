@@ -42,9 +42,12 @@ crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
     settings     RON persistence + #[serde(remote)] mirrors [-> delgui-core::delta, fonts]
     hotkey       global capture shortcut + hotkey/linux.rs X11 adapter [-> app constants, keys]
     menu         (macOS) NSApplication subclass routing Quit to window close guard
+    desktop      system file dialogs and clipboard text; tests queue the answers
   Test-only harnesses:
     docs         (#[cfg(test)]) generates & enforces docs/reference.md, <kbd> chords, GIT_SETUP
     app/showcase offscreen egui_kittest screenshot generator
+    app/tests/window   whole headless window, driven by accessible names (journeys, random_use)
+    app/tests/painter  CPU painter for the tests that look at pixels
 ```
 
 **Dependency rules:** `delgui` → `delgui-core` (never reversed). Pure modules in `delgui-core` (`ansi`, `merge`, `markers`, `language`) never import `process`, `delta`, `config`, or `watch`. Leaf UI modules (`theme`, `ui`, `render`, `keys`, `fonts`, `cli`) never depend on `app` state. `app/*` state owners stay decoupled from egui widget drawing (`app.rs`/`ui.rs`/`render.rs`).

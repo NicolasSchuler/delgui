@@ -50,6 +50,12 @@ impl Binding {
         chord(self.mac, self.other)
     }
 
+    /// The keys themselves, for a test that presses them.
+    #[cfg(test)]
+    pub fn chord(&self) -> (Modifiers, Key) {
+        (self.mods, self.key)
+    }
+
     fn matches_modifiers(&self, modifiers: Modifiers) -> bool {
         // Slash and backslash need Shift or Alt on some keyboard layouts. The
         // logical key already identifies the symbol, and neither has a second

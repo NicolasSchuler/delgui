@@ -720,3 +720,32 @@ fn removing_the_result_restores_the_baseline_it_displaced() {
     app.remove_panel(result);
     assert_eq!(app.panels[app.reference].text, "draft 1\n");
 }
+
+#[test]
+fn a_new_take_ends_the_redo_history() {
+    let ctx = egui::Context::default();
+    let mut app = merging_app("a\nb\nc\n", "A\nB\nc\n", vec![(hunk(0..1, 0..1), 0..1)]);
+    app.take_hunk(0, &ctx);
+    app.undo_take(&ctx);
+    assert!(app.result.can_redo());
+    app.result.take(&app.panels[2], &app.panels[1], &hunk(1..2, 1..2)).unwrap();
+    assert!(!app.result.can_redo());
+}
+
+#[test]
+fn a_result_started_from_a_panel_counts_as_unsaved() {
+    let mut app = test_app();
+    app.panels[0].text = "a\n".into();
+    app.start_result(Some(0));
+    let result = app.result_panel().unwrap();
+    assert!(app.unsaved_panels().contains(&result));
+}
+
+#[test]
+fn a_result_with_takes_is_not_called_unchanged() {
+    let mut app = merging_app("a\n", "A\n", vec![(hunk(0..1, 0..1), 0..1)]);
+    app.result.start(&mut app.panels[2], "a\n".into(), None, true);
+    assert!(app.result.needs_confirmation(&app.panels[2]));
+    app.result.take(&app.panels[2], &app.panels[1], &hunk(0..1, 0..1)).unwrap();
+    assert!(!app.result.needs_confirmation(&app.panels[2]));
+}

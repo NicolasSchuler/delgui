@@ -608,3 +608,23 @@ fn an_unusable_merge_window_closes_without_asking() {
     assert!(!texts.iter().any(|text| text.contains("Git merge is not saved")), "{texts:?}");
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn a_target_deleted_during_the_merge_is_not_recreated_unasked() {
+    let dir = tempfile::tempdir().unwrap();
+    let merged = dir.path().join("merged");
+    std::fs::write(&merged, "conflict\n").unwrap();
+    let session = MergeSession::open(MergeTool { merged: merged.clone(), resolved: Arc::new(AtomicBool::new(false)) });
+    assert!(session.overwrite_refusal().is_none());
+    std::fs::remove_file(&merged).unwrap();
+    assert!(session.overwrite_refusal().is_some());
+}
+
+#[test]
+fn compare_does_nothing_when_gits_inputs_did_not_load() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.mergetool_load_failed = true;
+    app.compare_now(&ctx);
+    assert!(app.notice.as_deref().is_some_and(|notice| notice.contains("did not load")), "{:?}", app.notice);
+}

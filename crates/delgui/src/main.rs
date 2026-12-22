@@ -16,12 +16,14 @@
 //! frontend over it: [`app`] coordinates document state and the frame loop, [`render`]
 //! places parsed lines by arithmetic and shapes only the rows near the
 //! viewport, [`theme`], [`fonts`] and [`ui`] are how it looks, [`keys`] is the
-//! single keymap, [`settings`] is what survives a restart, and [`hotkey`] and
-//! `menu` handle the system-wide paste shortcut and macOS Quit requests.
+//! single keymap, [`settings`] is what survives a restart, [`desktop`] asks for
+//! files and the clipboard, and [`hotkey`] and `menu` handle the system-wide
+//! paste shortcut and macOS Quit requests.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
 mod cli;
+mod desktop;
 /// Compiled only for tests: it exists to generate `docs/reference.md` and to
 /// fail when the code it documents moves out from under it.
 #[cfg(test)]
@@ -126,7 +128,7 @@ fn main() -> eframe::Result<()> {
     };
     #[cfg(target_os = "macos")]
     menu::install();
-    let pasted = paste.then(clipboard_text);
+    let pasted = paste.then(desktop::clipboard_text);
     // Asked for and not possible, which the window says: the flag would
     // otherwise be dropped without a word, and the first file would sit in the
     // panel the paste was meant for.
@@ -228,33 +230,8 @@ fn cannot_start<T>(error: DeltaError) -> T {
     std::process::exit(1);
 }
 
-/// The clipboard's contents as text, or `None` if the clipboard cannot be
-/// opened or holds no text.
-///
-/// Every failure folds into `None` because both callers -- `--paste` at launch
-/// and pasting into a fresh panel -- have the same answer to all of them: there
-/// is nothing to paste. Both say so; the second points at dropping a file.
-pub fn clipboard_text() -> Option<String> {
-    pasteable(arboard::Clipboard::new().ok()?.get_text().ok()?)
-}
-
-/// Text worth pasting, which the empty string is not.
-///
-/// An emptied clipboard does not read as "no text": arboard answers
-/// `Ok("")` after `pbcopy </dev/null`. Passed on as text, that skipped the
-/// paste without the notice that says it was skipped.
-fn pasteable(text: String) -> Option<String> {
-    (!text.is_empty()).then_some(text)
-}
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn an_emptied_clipboard_holds_no_text_to_paste() {
-        assert_eq!(super::pasteable(String::new()), None);
-        assert_eq!(super::pasteable(" \n".into()).as_deref(), Some(" \n"));
-    }
-
     /// A flag the parser accepts and `--help` never mentions is a flag nobody
     /// finds. Whole words, because a substring test passes `-h` on the strength
     /// of `--hotkey`.

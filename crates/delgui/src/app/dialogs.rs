@@ -9,6 +9,7 @@ use super::document::Panel;
 use super::files::paths_refer_to_same_file;
 use super::merge_session::{MergeSession, SaveAction};
 use super::{App, DestructiveAction, MAX_PANELS, tagged_file_name, title};
+use crate::desktop;
 use crate::keys::{self, Action};
 use crate::theme::Tokens;
 use crate::ui;
@@ -257,7 +258,17 @@ impl App {
             && ctx.cumulative_pass_nr() > closed_at
         {
             self.pending_modal_focus_restore = None;
-            ctx.memory_mut(|memory| memory.request_focus(target));
+            // Clear, Reload and Start over give the panel a new editor, and a
+            // prompt that opened over Help remembers Help's own button. A screen
+            // reader's adapter panics on a focus that is not on screen, so only
+            // something this pass has drawn gets it.
+            let candidates = std::iter::once(target).chain(self.panels.iter().map(Panel::editor_id));
+            let drawn = ctx.viewport(|viewport| {
+                candidates.into_iter().find(|id| viewport.this_pass.used_ids.contains_key(id))
+            });
+            if let Some(id) = drawn {
+                ctx.memory_mut(|memory| memory.request_focus(id));
+            }
         }
     }
 
@@ -595,17 +606,13 @@ impl App {
         self.enter_modal_focus(ctx, modal_id, shown.safe_control, None);
         if preserve_disk && let Some(session) = &self.mergetool {
             let name = tagged_file_name(&session.merged, "on-disk");
-            let mut dialog = rfd::FileDialog::new().set_file_name(name);
-            if let Ok(folder) = session
+            let folder = session
                 .merged
                 .parent()
                 .filter(|dir| !dir.as_os_str().is_empty())
                 .unwrap_or(Path::new("."))
-                .canonicalize()
-            {
-                dialog = dialog.set_directory(folder);
-            }
-            if let Some(path) = dialog.save_file() {
+                .canonicalize();
+            if let Some(path) = desktop::choose_destination(name, folder.ok()) {
                 let input = self.panels.iter().filter_map(|panel| panel.path.as_ref())
                     .any(|source| paths_refer_to_same_file(source, &path));
                 if input {

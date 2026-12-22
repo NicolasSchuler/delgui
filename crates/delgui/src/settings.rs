@@ -772,4 +772,43 @@ mod tests {
         assert!(!default.sanitise_syntax_theme(&available));
         assert_eq!(default.syntax_theme, None);
     }
+
+    /// A release that adds a setting must not reset everybody's others.
+    #[test]
+    fn preferences_from_an_older_version_keep_every_choice_they_hold() {
+        let dir = profile("older");
+        let file = dir.join("app.ron");
+        let stored = Store::from([(eframe::APP_KEY.to_owned(), "(theme:Light,wrap:false)".to_owned())]);
+        write_profile(&file, &to_ron(&stored).unwrap()).unwrap();
+        let loaded = Settings::load(Some(&file));
+        assert!(loaded.notices.is_empty(), "{:?}", loaded.notices);
+        let expected = Settings { theme: ThemeChoice::Light, wrap: false, ..Settings::default() };
+        assert_eq!(loaded.settings, expected.sanitised());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_window_that_closes_last_keeps_every_choice_of_the_other() {
+        let dir = profile("two-windows");
+        let file = dir.join("app.ron");
+        let before = Settings::default();
+        seed_profile(&file, &before);
+        let face = |family: &str| Some(Face { family: family.into(), path: format!("{family}.ttf").into(), index: 0 });
+        // Every field, so that a new setting has to be added here too.
+        let first = Settings {
+            theme: ThemeChoice::Light, ui_font: face("One"), ui_font_strong: face("One Bold"), mono_font: face("Two"),
+            ui_pt: 15.0, mono_pt: 20.0, side_by_side: !before.side_by_side, line_numbers: !before.line_numbers,
+            wrap: !before.wrap, hunk_headers: !before.hunk_headers, context: Context::Whole,
+            whitespace: Whitespace::All, granularity: Granularity::Line,
+            ignore_blank_lines: !before.ignore_blank_lines, ignore_cr_at_eol: !before.ignore_cr_at_eol,
+            ignore_matching: "^//".into(), syntax_theme: Some("Nord".into()),
+            inherit_gitconfig: !before.inherit_gitconfig, features: Some(vec!["review".into()]),
+            settings_open: before.settings_open, result_placement: before.result_placement,
+        };
+        first.save_to(&file, &before).unwrap();
+        let last = Settings { settings_open: !before.settings_open, ..before.clone() };
+        last.save_to(&file, &before).unwrap();
+        assert_eq!(Settings::load(Some(&file)).original, Settings { settings_open: last.settings_open, ..first });
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

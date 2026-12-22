@@ -132,7 +132,7 @@ impl Hotkey {
         let window = Arc::downgrade(&target);
         GlobalHotKeyEvent::set_event_handler(Some(move |event| {
             if let Some(target) = window.upgrade() {
-                target.handle(event, crate::clipboard_text);
+                target.handle(event, crate::desktop::clipboard_text);
             }
         }));
 

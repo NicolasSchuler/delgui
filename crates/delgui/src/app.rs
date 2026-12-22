@@ -48,6 +48,7 @@ use render_controller::{Cached, RenderController, RenderKey, Update, comparison_
 use render_controller::{Job, describe_render_failure, render_job};
 use result::ResultState;
 
+use crate::desktop;
 use crate::fonts::{self, Face, Family, Probe};
 use crate::hotkey::Hotkey;
 use crate::keys::{self, Action};
@@ -1441,11 +1442,7 @@ impl App {
             Some(p) if action == SaveAction::Save => p,
             _ => {
                 let (name, folder) = self.save_dialog_start(i);
-                let mut dialog = rfd::FileDialog::new().set_file_name(name);
-                if let Some(folder) = folder {
-                    dialog = dialog.set_directory(folder);
-                }
-                let Some(path) = dialog.save_file() else { return false };
+                let Some(path) = desktop::choose_destination(name, folder) else { return false };
                 path
             }
         };
@@ -1661,7 +1658,7 @@ impl App {
         if !self.can_open_in_panel(i) {
             return;
         }
-        if let Some(path) = rfd::FileDialog::new().pick_file() {
+        if let Some(path) = desktop::choose_file() {
             self.request_destructive(DestructiveAction::LoadFiles(vec![(i, path)]));
         }
     }
@@ -1913,7 +1910,7 @@ impl App {
                     let victim = self.shown;
                     self.request_destructive(DestructiveAction::Remove(victim));
                 }
-                Action::PasteIntoNewPanel => self.paste_into_new_panel(crate::clipboard_text()),
+                Action::PasteIntoNewPanel => self.paste_into_new_panel(desktop::clipboard_text()),
                 Action::ShowDiff(i) => {
                     if i < self.panels.len() && i != self.reference {
                         self.show_candidate(i);
