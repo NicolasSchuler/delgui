@@ -19,6 +19,7 @@ pub enum DragAt {
     At(egui::Pos2),
     /// The desktop reported that the pointer is outside the window's content area
     /// (for example over the macOS title bar).
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     Outside,
     /// The desktop does not report pointer positions during a drag (e.g. X11).
     Unknown,
