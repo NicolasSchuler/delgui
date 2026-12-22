@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::delta::{DeltaError, Options, clear_config_overrides, git, map_run_error};
+use crate::delta::{DeltaError, Options, clear_config_overrides, git};
 use crate::process::{PROCESS_LIMITS, ProcessLimits, run_simple_command};
 
 /// delta options as git reported them, from option name to raw value.
@@ -95,7 +95,7 @@ impl DeltaConfig {
     pub fn selectable_features(&self) -> Vec<String> {
         let mut names: Vec<String> = self.features.keys().cloned().collect();
         for a in &self.active {
-            if !names.contains(a) {
+            if !a.starts_with('-') && !names.contains(a) {
                 names.push(a.clone());
             }
         }
@@ -153,10 +153,20 @@ impl DeltaConfig {
     fn features_in_effect<'a>(&'a self, selected: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
         let selected: Vec<_> = selected.into_iter().collect();
         let mut features = Vec::new();
+        let mut negated: Vec<&'a str> = Vec::new();
         for name in selected.into_iter().rev() {
-            self.collect_feature(name, &mut features);
+            if let Some(disabled) = name.strip_prefix('-') {
+                if !disabled.is_empty() && !negated.contains(&disabled) {
+                    negated.push(disabled);
+                }
+                continue;
+            }
+            if negated.contains(&name) {
+                continue;
+            }
+            self.collect_feature(name, &mut features, &negated);
         }
-        self.collect_feature_flags(&self.settings, &mut features);
+        self.collect_feature_flags(&self.settings, &mut features, &negated);
         features
     }
 
@@ -178,34 +188,44 @@ impl DeltaConfig {
         })
     }
 
-    fn collect_feature<'a>(&'a self, name: &'a str, features: &mut Vec<&'a str>) {
-        if features.contains(&name) {
+    fn collect_feature<'a>(&'a self, name: &'a str, features: &mut Vec<&'a str>, negated: &[&'a str]) {
+        if features.contains(&name) || negated.contains(&name) {
             return;
         }
-        Self::collect_builtin(name, features);
+        features.push(name);
+        if name == "side-by-side" {
+            self.collect_feature("line-numbers", features, negated);
+        }
         if let Some(settings) = self.features.get(name) {
             if let Some(children) = settings.get("features") {
+                let mut child_negated = negated.to_vec();
                 for child in children.split_whitespace().rev() {
-                    self.collect_feature(child, features);
+                    if let Some(disabled) = child.strip_prefix('-') {
+                        if !disabled.is_empty() && !child_negated.contains(&disabled) {
+                            child_negated.push(disabled);
+                        }
+                        continue;
+                    }
+                    self.collect_feature(child, features, &child_negated);
                 }
             }
-            self.collect_feature_flags(settings, features);
+            self.collect_feature_flags(settings, features, negated);
         }
     }
 
-    fn collect_feature_flags(&self, settings: &Settings, features: &mut Vec<&str>) {
+    fn collect_feature_flags<'a>(&'a self, settings: &Settings, features: &mut Vec<&'a str>, negated: &[&'a str]) {
         for &name in BUILTIN_FEATURES {
             if settings.get(name).and_then(|value| parse_bool(value)) == Some(true) {
-                Self::collect_builtin(name, features);
-            }
-        }
-    }
-
-    fn collect_builtin<'a>(name: &'a str, features: &mut Vec<&'a str>) {
-        if !features.contains(&name) {
-            features.push(name);
-            if name == "side-by-side" {
-                Self::collect_builtin("line-numbers", features);
+                // Do not activate a builtin feature if a higher-priority
+                // feature already collected explicitly set it to false.
+                let overridden_off = features
+                    .iter()
+                    .find_map(|higher| self.features.get(*higher).and_then(|s| s.get(name)))
+                    .and_then(|value| parse_bool(value))
+                    == Some(false);
+                if !overridden_off {
+                    self.collect_feature(name, features, negated);
+                }
             }
         }
     }
@@ -230,7 +250,7 @@ pub(crate) fn parse_bool(value: &str) -> Option<bool> {
 /// start or exceeds [`PROCESS_LIMITS`].
 pub fn discover(cwd: Option<&Path>) -> Result<DeltaConfig, DeltaError> {
     let mut cmd = Command::new(git());
-    cmd.args(["config", "--show-origin", "--get-regexp", r"^delta\."]);
+    cmd.args(["config", "-z", "--show-origin", "--get-regexp", r"^delta\."]);
     clear_config_overrides(&mut cmd);
     // Git follows these to other files and delta does not (research.md §4). A
     // preset found that way could be ticked and would do nothing.
@@ -242,27 +262,41 @@ pub fn discover(cwd: Option<&Path>) -> Result<DeltaConfig, DeltaError> {
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    let mut cfg = read_config(cmd, PROCESS_LIMITS)?;
-    cfg.bat_theme = std::env::var("BAT_THEME").ok();
+    let mut cfg = read_config(cmd, PROCESS_LIMITS, cwd)?;
+    cfg.bat_theme = std::env::var("BAT_THEME").ok().filter(|theme| !theme.is_empty());
 
     // DELTA_FEATURES is read after delta.features and can add to it. A leading
-    // '+' means "append to what gitconfig said"; without it, it replaces.
+    // '+' means "append to what gitconfig said"; without it, it replaces
+    // (including when empty, which clears delta.features). A leading `-name`
+    // disables an earlier `name`.
     if let Ok(env) = std::env::var("DELTA_FEATURES") {
         let env = env.trim();
         match env.strip_prefix('+') {
-            Some(rest) => cfg.active.extend(rest.split_whitespace().map(String::from)),
-            None if !env.is_empty() => {
-                cfg.active = env.split_whitespace().map(String::from).collect();
+            Some(rest) => apply_feature_tokens(&mut cfg.active, rest),
+            None => {
+                cfg.active.clear();
+                apply_feature_tokens(&mut cfg.active, env);
             }
-            None => {}
         }
     }
     Ok(cfg)
 }
 
-fn read_config(cmd: Command, limits: ProcessLimits) -> Result<DeltaConfig, DeltaError> {
+fn apply_feature_tokens(active: &mut Vec<String>, tokens: &str) {
+    for token in tokens.split_whitespace() {
+        if let Some(disabled) = token.strip_prefix('-') {
+            if !disabled.is_empty() {
+                active.retain(|name| name != disabled);
+            }
+        } else {
+            active.push(token.to_string());
+        }
+    }
+}
+
+fn read_config(cmd: Command, limits: ProcessLimits, working_dir: Option<&Path>) -> Result<DeltaConfig, DeltaError> {
     let out = run_simple_command(cmd, "git config", limits)
-        .map_err(|e| map_run_error(e, DeltaError::GitNotFound))?;
+        .map_err(|e| crate::delta::map_run_error_at(e, DeltaError::GitNotFound, working_dir))?;
     // --get-regexp exits 1 with no output when the user has no [delta] entries.
     if out.status.code() == Some(1) && out.stdout.is_empty() && out.stderr.is_empty() {
         return Ok(DeltaConfig::default());
@@ -274,54 +308,76 @@ fn read_config(cmd: Command, limits: ProcessLimits) -> Result<DeltaConfig, Delta
             message: "Could not read the Git configuration. Check it with `git config --list`.".into(),
         });
     }
-    Ok(parse_git_output(&String::from_utf8_lossy(&out.stdout)))
+    Ok(parse_git_z_output(&out.stdout))
 }
 
+fn parse_git_z_output(bytes: &[u8]) -> DeltaConfig {
+    let mut cfg = DeltaConfig::default();
+    let mut parts = bytes.split(|&b| b == 0);
+    while let (Some(origin), Some(entry)) = (parts.next(), parts.next()) {
+        if origin.is_empty() && entry.is_empty() {
+            continue;
+        }
+        let origin = String::from_utf8_lossy(origin);
+        let entry = String::from_utf8_lossy(entry);
+        let (key, value) = match entry.split_once('\n') {
+            Some((k, v)) => (k, v),
+            // Under `-z`, a valueless boolean has no newline between key and NUL.
+            None => (entry.as_ref(), "true"),
+        };
+        record_entry(&mut cfg, Some(origin.as_ref()), key, value);
+    }
+    cfg
+}
+
+#[cfg(test)]
 fn parse_git_output(text: &str) -> DeltaConfig {
     let mut cfg = DeltaConfig::default();
     for line in text.lines() {
-        // `file:/path/to/config\tdelta.key value`
         let (origin, entry) = match line.split_once('\t') {
             Some((o, e)) => (Some(o), e),
             None => (None, line),
         };
-        if let Some(path) = origin.and_then(|o| o.strip_prefix("file:")) {
-            let path = PathBuf::from(path);
-            if !cfg.sources.contains(&path) {
-                cfg.sources.push(path);
-            }
-        }
         let (key, value) = match entry.split_once(' ') {
-            // Kept to the last blank: Git has dropped what the file did not
-            // quote, and a number format is as wide as its quoted ones make it.
             Some((k, v)) => (k, v),
-            // Git distinguishes a valueless boolean (true) from an explicitly
-            // empty value (false), which has a trailing space in this output.
             None => (entry, "true"),
         };
-        let Some(rest) = key.strip_prefix("delta.") else {
-            continue;
-        };
-
-        // `delta.side-by-side` is a setting; `delta.mypreset.line-numbers` is an
-        // entry inside the named feature `mypreset`. The last dot separates them:
-        // a name such as `my.preset` can hold dots, an option cannot.
-        match rest.rsplit_once('.') {
-            Some((feature, option)) => {
-                cfg.features
-                    .entry(feature.to_string())
-                    .or_default()
-                    .insert(option.to_string(), value.to_string());
-            }
-            None if rest == "features" => {
-                cfg.active = value.split_whitespace().map(String::from).collect();
-            }
-            None => {
-                cfg.settings.insert(rest.to_string(), value.to_string());
-            }
-        }
+        record_entry(&mut cfg, origin, key, value);
     }
     cfg
+}
+
+fn record_entry(cfg: &mut DeltaConfig, origin: Option<&str>, key: &str, value: &str) {
+    if let Some(path) = origin.and_then(|o| o.strip_prefix("file:")) {
+        let path = PathBuf::from(path);
+        if !cfg.sources.contains(&path) {
+            cfg.sources.push(path);
+        }
+    }
+    let Some(rest) = key.strip_prefix("delta.") else {
+        return;
+    };
+
+    // `delta.side-by-side` is a setting; `delta.mypreset.line-numbers` is an
+    // entry inside the named feature `mypreset`. The last dot separates them:
+    // a name such as `my.preset` or `OneHalf Dark` can hold dots or spaces, an
+    // option cannot.
+    match rest.rsplit_once('.') {
+        Some((feature, option)) if !feature.is_empty() && !option.is_empty() => {
+            cfg.features
+                .entry(feature.to_string())
+                .or_default()
+                .insert(option.to_string(), value.to_string());
+        }
+        Some(_) => {}
+        None if rest == "features" => {
+            cfg.active.clear();
+            apply_feature_tokens(&mut cfg.active, value);
+        }
+        None => {
+            cfg.settings.insert(rest.to_string(), value.to_string());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -335,7 +391,7 @@ mod tests {
         let run = |script: &str, limits| {
             let mut command = Command::new("sh");
             command.args(["-c", script]);
-            read_config(command, limits)
+            read_config(command, limits, None)
         };
         assert!(run("exit 1", PROCESS_LIMITS).unwrap().is_empty());
         for script in ["echo private >&2; exit 1", "echo 'delta.key private'; exit 3"] {
@@ -498,5 +554,32 @@ mod tests {
             cfg.selectable_features(),
             vec!["decorations", "line-numbers"]
         );
+    }
+
+    #[test]
+    fn z_output_keeps_spaces_in_feature_names_multiline_values_and_nested_builtins() {
+        let raw = b"file:/Users/jos\xc3\xa9/.gitconfig\0delta.OneHalf Dark.tabs\n3\0\
+            file:/Users/jos\xc3\xa9/.gitconfig\0delta.line-numbers.features\nsub\0\
+            file:/Users/jos\xc3\xa9/.gitconfig\0delta.sub.tabs\n2\0\
+            file:/Users/jos\xc3\xa9/.gitconfig\0delta.line-numbers\n\0\
+            file:/Users/jos\xc3\xa9/.gitconfig\0delta.fmt.line-numbers-left-format\na\nb\0\
+            file:/Users/jos\xc3\xa9/.gitconfig\0delta.side-by-side\0\
+            file:/Users/jos\xc3\xa9/.gitconfig\0delta..tabs\n9\0";
+        let cfg = super::parse_git_z_output(raw);
+        assert_eq!(cfg.features["OneHalf Dark"]["tabs"], "3");
+        assert_eq!(cfg.features["fmt"]["line-numbers-left-format"], "a\nb");
+        assert_eq!(cfg.settings["side-by-side"], "true");
+        assert!(!cfg.features.contains_key(""));
+        assert_eq!(cfg.sources[0].to_string_lossy(), "/Users/josé/.gitconfig");
+        // Builtin feature sections recurse into their own `features = sub` children.
+        let opts = Options { line_numbers: true, ..Options::default() };
+        assert_eq!(cfg.inherited_by(&opts).get("tabs").map(String::as_str), Some("2"));
+        // Overridden `side-by-side = false` in a later feature does not leak `line-numbers`.
+        let overridden = parse_git_output("delta.a.side-by-side true\ndelta.b.side-by-side false\n");
+        let modes = overridden.inherited_view_modes(["a", "b"]);
+        assert!(!modes.side_by_side && !modes.line_numbers);
+        // Negated feature cancels an earlier one.
+        let negated = inherited("", &["side-by-side", "-side-by-side"]);
+        assert!(!negated.side_by_side && !negated.line_numbers);
     }
 }

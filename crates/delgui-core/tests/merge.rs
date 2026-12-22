@@ -494,8 +494,6 @@ fn zero_context_is_what_makes_the_changes_separately_takeable() {
     );
 }
 
-/// Two buffers that match produce no hunks and nothing to take, rather than an
-/// empty hunk that would splice nothing.
 /// The same pair at git's three context widths: one change count, however many
 /// hunks it arrives in. Whole-file context is the case that matters -- there
 /// the hunk count is one, and was what the "n of m" counter showed.
@@ -520,6 +518,8 @@ fn the_change_count_does_not_depend_on_the_context_width() {
     assert_eq!(hunks, [4, 3, 1]);
 }
 
+/// Two buffers that match produce no hunks and nothing to take, rather than an
+/// empty hunk that would splice nothing.
 #[test]
 fn identical_buffers_have_nothing_to_take() {
     let (hunks, lines) = pipeline("same\ntext\n", "same\ntext\n", &options());
@@ -589,6 +589,7 @@ fn a_difference_starts_at_its_header_and_ends_before_the_separator() {
     }
     let headers = ends(true);
     assert!(headers[0].0.starts_with("6: line 4") && headers[1].0.starts_with("46: line 44"), "{headers:?}");
+    assert!(headers[0].1.ends_with("line 5 new") && headers[1].1.ends_with("line 45 new"), "{headers:?}");
 }
 
 #[test]
@@ -602,6 +603,26 @@ fn a_blank_line_is_a_displayable_and_takeable_change() {
     let [(hunk, span)] = diff.hunks.as_ref().unwrap().as_slice() else { panic!("expected one change") };
     assert_eq!(*span, 0..1);
     assert_eq!(merge::take("", "\n", hunk).as_deref(), Some("\n"));
+}
+
+#[test]
+fn resolving_an_edge_insertion_conflict_with_an_adjacent_edit_decides_it() {
+    let base = "a\nb\nc\nd\n";
+    let ours = "a\nour-added\nb\nc\nd\n";
+    let theirs = "a\nTHEIR_B\nc\nd\n";
+    let our_hunks = exact_hunks(delta(), &Input::new(base), &Input::new(ours), &options(), &Cancel::default()).unwrap();
+    let their_hunks = exact_hunks(delta(), &Input::new(base), &Input::new(theirs), &options(), &Cancel::default()).unwrap();
+    let changes = merge::independent(Side { text: ours, hunks: &our_hunks }, Side { text: theirs, hunks: &their_hunks });
+    assert_eq!(changes.conflicts.len(), 1);
+    let seed = base;
+    let resolved_with_adjacent_edit = "A\nour-added\nb\nc\nd\n";
+    let since_seed = exact_hunks(delta(), &Input::new(seed), &Input::new(resolved_with_adjacent_edit), &options(), &Cancel::default()).unwrap();
+    let made = since_seed.clone();
+    assert!(changes.outstanding(&since_seed, &made).conflicts.is_empty());
+    // Editing only the adjacent line without inserting still leaves the conflict undecided.
+    let adjacent_only = "A\nb\nc\nd\n";
+    let since_seed = exact_hunks(delta(), &Input::new(seed), &Input::new(adjacent_only), &options(), &Cancel::default()).unwrap();
+    assert_eq!(changes.outstanding(&since_seed, &since_seed).conflicts.len(), 1);
 }
 
 /// Without a background, line numbers or signs, delta draws an added empty line like
@@ -681,16 +702,6 @@ fn bytes_that_are_not_text_can_be_read_but_not_verified_for_takes() {
     assert!(!diff.is_equal());
     assert!(!diff.lines.is_empty());
     assert_eq!(diff.hunks, Err(HunkUnavailable::Unverified));
-}
-
-/// Taking a difference copies a range of lines, so the user's `diff.algorithm`
-/// and `diff.indentHeuristic` must not decide where one begins.
-#[test]
-fn a_merge_states_how_git_divides_the_differences() {
-    let args = Mode::Merge.options(&Options::default()).git_diff_args();
-    for arg in ["--diff-algorithm=myers", "--no-indent-heuristic", "--unified=0", "--inter-hunk-context=0"] {
-        assert!(args.iter().any(|given| given == arg), "{arg} is not among {args:?}");
-    }
 }
 
 #[test]

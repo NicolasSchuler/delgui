@@ -344,6 +344,16 @@ fn whitespace_can_be_ignored_because_the_diff_step_is_ours() {
             "{mode:?}: an ignored-away difference became an error",
         );
     }
+    let left = Input::new("a\n");
+    let right = Input::new("a\n\n");
+    let blank_opts = Options {
+        ignore: IgnoreRules { blank_lines: true, ..IgnoreRules::default() },
+        ..exact.clone()
+    };
+    assert!(
+        d.diff(&left, &right, &blank_opts).expect("blank_lines diff").is_empty(),
+        "--ignore-blank-lines must treat blank-line-only diffs as equal rather than an error",
+    );
 }
 
 /// `-I` is the rule-based half of the same idea, and the one tools like Beyond
@@ -986,18 +996,15 @@ fn git_configuration_can_be_retried_after_a_read_failure() {
         ("recovered", "[delta]\nfeatures = review\n"),
     ] {
         std::fs::write(&path, text).unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "git_configuration_can_be_retried_after_a_read_failure"])
-            .current_dir(&dir)
-            .env(CHILD, case)
-            .env("HOME", &dir)
-            .env("XDG_CONFIG_HOME", &dir)
-            .env_remove("DELTA_FEATURES")
-            // Git writes its trace where it complains, but a trace is no complaint.
-            .env("GIT_TRACE", "1")
-            .status()
-            .unwrap();
-        assert!(status.success(), "{case}");
+        run_alone("git_configuration_can_be_retried_after_a_read_failure", CHILD, |cmd| {
+            cmd.current_dir(&dir)
+                .env(CHILD, case)
+                .env("HOME", &dir)
+                .env("XDG_CONFIG_HOME", &dir)
+                .env_remove("DELTA_FEATURES")
+                // Git writes its trace where it complains, including `/dev/stderr`.
+                .env("GIT_TRACE", "/dev/stderr");
+        });
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1184,17 +1191,13 @@ fn hostile_external_diff_environment_is_ignored() {
         "#!/bin/sh\nprintf invoked > \"$DELGUI_EXTERNAL_DIFF_SENTINEL\"\nprintf 'not a unified diff\\n'\n",
     );
 
-    let status = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "hostile_external_diff_environment_is_ignored"])
-        .env(CHILD, "1")
-        .env(SENTINEL, &sentinel)
-        .env("GIT_EXTERNAL_DIFF", &helper)
-        .env("GIT_CONFIG_COUNT", "1")
-        .env("GIT_CONFIG_KEY_0", "diff.external")
-        .env("GIT_CONFIG_VALUE_0", &helper)
-        .status()
-        .expect("spawn isolated test process");
-    assert!(status.success(), "isolated helper-injection check failed");
+    run_alone("hostile_external_diff_environment_is_ignored", CHILD, |cmd| {
+        cmd.env(SENTINEL, &sentinel)
+            .env("GIT_EXTERNAL_DIFF", &helper)
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "diff.external")
+            .env("GIT_CONFIG_VALUE_0", &helper);
+    });
     assert!(!sentinel.exists(), "external helper left its sentinel");
     std::fs::remove_dir_all(dir).ok();
 }
@@ -1222,16 +1225,12 @@ fn tight_context_keeps_changes_separate_under_inherited_git_settings() {
     std::fs::create_dir_all(&dir).unwrap();
     let config = dir.join(".gitconfig");
     std::fs::write(&config, "[diff]\ninterHunkContext = 5\n").unwrap();
-    let status = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "tight_context_keeps_changes_separate_under_inherited_git_settings"])
-        .current_dir(&dir)
-        .env(CHILD, "1")
-        .env("GIT_CONFIG_GLOBAL", config)
-        .env("GIT_DIFF_OPTS", "-u8")
-        .status()
-        .unwrap();
+    run_alone("tight_context_keeps_changes_separate_under_inherited_git_settings", CHILD, |cmd| {
+        cmd.current_dir(&dir)
+            .env("GIT_CONFIG_GLOBAL", config)
+            .env("GIT_DIFF_OPTS", "-u8");
+    });
     std::fs::remove_dir_all(dir).unwrap();
-    assert!(status.success());
 }
 
 /// Resolve the environment at discovery. Unticking the feature afterwards must
@@ -1241,10 +1240,10 @@ fn feature_environment_is_applied_once() {
     const CHILD: &str = "DELGUI_TEST_FEATURE_ENVIRONMENT";
     if std::env::var_os(CHILD).is_some() {
         let config = delgui_core::config::discover(None).unwrap();
-        if std::env::var("DELTA_FEATURES").unwrap().starts_with('+') {
-            assert_eq!(config.active, ["line-numbers", "side-by-side"]);
-        } else {
-            assert_eq!(config.active, ["side-by-side"]);
+        match std::env::var("DELTA_FEATURES").unwrap().as_str() {
+            "" | "+-line-numbers" => assert!(config.active.is_empty(), "{:?}", config.active),
+            "+side-by-side" => assert_eq!(config.active, ["line-numbers", "side-by-side"]),
+            _ => assert_eq!(config.active, ["side-by-side"]),
         }
         let (left, right) = buffers();
         let opts = Options { line_numbers: false, ..Options::default() };
@@ -1268,21 +1267,17 @@ fn feature_environment_is_applied_once() {
     let dir = unique_test_dir("feature-environment");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(".gitconfig"), "[delta]\nfeatures = line-numbers\n").unwrap();
-    for features in ["side-by-side", "+side-by-side"] {
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "feature_environment_is_applied_once"])
-            .current_dir(&dir)
-            .env(CHILD, "1")
-            .env("HOME", &dir)
-            .env("XDG_CONFIG_HOME", &dir)
-            .env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", "delta.features")
-            .env("GIT_CONFIG_VALUE_0", "hidden")
-            .env("DELTA_FEATURES", features)
-            .env_remove("BAT_THEME")
-            .status()
-            .unwrap();
-        assert!(status.success(), "DELTA_FEATURES={features}");
+    for features in ["side-by-side", "+side-by-side", "", "+-line-numbers"] {
+        run_alone("feature_environment_is_applied_once", CHILD, |cmd| {
+            cmd.current_dir(&dir)
+                .env("HOME", &dir)
+                .env("XDG_CONFIG_HOME", &dir)
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "delta.features")
+                .env("GIT_CONFIG_VALUE_0", "hidden")
+                .env("DELTA_FEATURES", features)
+                .env_remove("BAT_THEME");
+        });
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1334,18 +1329,15 @@ fn the_tab_width_is_the_one_delta_draws_with() {
         ("[delta \"narrow\"]\ntabs = 2\n[delta \"wide\"]\ntabs = 6\n", "narrow wide", 6),
     ] {
         std::fs::write(dir.join(".gitconfig"), text).unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "the_tab_width_is_the_one_delta_draws_with"])
-            .current_dir(&dir)
-            .env(CHILD, format!("{features}:{expected}"))
-            .env("HOME", &dir)
-            .env("XDG_CONFIG_HOME", &dir)
-            .env_remove("GIT_CONFIG_GLOBAL")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env_remove("DELTA_FEATURES")
-            .status()
-            .unwrap();
-        assert!(status.success(), "{text:?} with {features:?}");
+        run_alone("the_tab_width_is_the_one_delta_draws_with", CHILD, |cmd| {
+            cmd.current_dir(&dir)
+                .env(CHILD, format!("{features}:{expected}"))
+                .env("HOME", &dir)
+                .env("XDG_CONFIG_HOME", &dir)
+                .env_remove("GIT_CONFIG_GLOBAL")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("DELTA_FEATURES");
+        });
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1632,12 +1624,17 @@ fn run_descriptor_check_in_subprocess(test: &str) -> bool {
     {
         return false;
     }
-    let status = Command::new(std::env::current_exe().unwrap())
+    let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--test-threads=1"])
         .env(CHILD, test)
-        .status()
+        .output()
         .expect("spawn isolated descriptor check");
-    assert!(status.success(), "isolated descriptor check {test} failed");
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && report.contains(" 1 passed"),
+        "isolated descriptor check {test} failed\n{report}{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
     true
 }
 

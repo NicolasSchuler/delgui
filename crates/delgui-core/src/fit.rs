@@ -144,7 +144,11 @@ struct Compared {
 impl Compared {
     /// The characters that are left once the line is cut after `length` columns.
     fn within(self, length: usize) -> usize {
-        if self.length <= length { self.characters } else { self.characters * length / self.length }
+        if self.length <= length {
+            self.characters
+        } else {
+            (self.characters as u128 * length as u128 / self.length as u128) as usize
+        }
     }
 }
 
@@ -167,7 +171,13 @@ pub(crate) fn fit(patch: &[u8], room: &Room) -> Fit {
     } else {
         least_rows
     };
-    let needed = long.iter().map(|line| line.length).max().unwrap_or(0).min(MAX_LINE_LENGTH as usize);
+    let needed = long
+        .iter()
+        .filter(|line| line.changed)
+        .map(|line| line.length)
+        .max()
+        .unwrap_or(0)
+        .min(MAX_LINE_LENGTH as usize);
     let length = if wrapping {
         // delta raises this one to what wrapping needs, whoever set it, but
         // works that out for a terminal of 80 columns. A wider window would
@@ -206,7 +216,10 @@ fn long_lines(patch: &[u8], room: &Room, length: usize) -> (Vec<Long>, Vec<[Comp
         // Inside a hunk only its header begins with `@`, and what stands above
         // the first one is file names.
         if line.starts_with(b"@@ -") {
+            pairs.extend(both(run));
+            run = Default::default();
             columns = parse_header(&String::from_utf8_lossy(line)).map(|hunk| room.columns(&hunk));
+            continue;
         }
         let Some(columns) = columns else { continue };
         let sides: &[usize] = match line.first() {
@@ -221,20 +234,25 @@ fn long_lines(patch: &[u8], room: &Room, length: usize) -> (Vec<Long>, Vec<[Comp
             run = Default::default();
         }
         // No character takes more columns than bytes, except a tab.
-        let spaces = memchr::memchr_iter(b'\t', line).count() * (room.tab - 1);
+        let spaces = memchr::memchr_iter(b'\t', line).count().saturating_mul(room.tab.saturating_sub(1));
         let narrowest = sides.iter().map(|side| columns[*side]).min().unwrap_or(usize::MAX);
-        let compared = if line.len() + spaces <= length.min(narrowest) {
-            Compared { characters: line.len() + spaces, length: line.len() }
+        let compared = if line.len().saturating_add(spaces) <= length.min(narrowest) {
+            let chars = if line.is_ascii() {
+                line.len()
+            } else {
+                String::from_utf8_lossy(line).chars().count()
+            };
+            Compared { characters: chars.saturating_add(spaces), length: line.len() }
         } else {
             let text = String::from_utf8_lossy(&line[1..]);
             let text = drawn(text.strip_suffix('\r').unwrap_or(&text));
-            let read = 1 + text.width();
+            let read = 1usize.saturating_add(text.width());
             long.push(Long {
                 changed,
                 rows: sides.iter().map(|side| rows(&text, columns[*side], room.tab)).max().unwrap_or(1),
                 length: read,
             });
-            Compared { characters: 1 + text.chars().count() + spaces, length: read }
+            Compared { characters: 1usize.saturating_add(text.chars().count()).saturating_add(spaces), length: read }
         };
         if changed && compared.characters > run[sides[0]].characters {
             run[sides[0]] = compared;
@@ -255,47 +273,113 @@ impl Room<'_> {
     pub(crate) fn texts(&self, hunk: &Hunk) -> Option<[Range<usize>; 2]> {
         let [left, right] = self.halves?;
         // Both number columns are as wide as the line number after the hunk.
-        let after = [&hunk.old, &hunk.new].map(|side| side.end + usize::from(!side.is_empty()));
+        let after = [&hunk.old, &hunk.new].map(|side| side.end.saturating_add(usize::from(!side.is_empty())));
         let digits = after[0].max(after[1]).max(1).ilog10() as usize + 1;
-        let [before_left, before_right] = self.numbers.map(|format| format_width(format, digits) + usize::from(self.signs));
+        let [before_left, before_right] = self.numbers.map(|format| format_width(format, digits).saturating_add(usize::from(self.signs)));
         Some([before_left.min(left)..left, left + before_right.min(right)..left + right])
     }
 }
 
 /// Columns a line-number format such as `│{nm:^4}│` takes up.
 fn format_width(format: &str, digits: usize) -> usize {
-    let mut columns = 0;
+    let mut columns = 0usize;
     let mut rest = format;
     while let Some((before, (field, after))) =
         rest.split_once('{').and_then(|(before, field)| Some((before, field.split_once('}')?)))
     {
-        // `nm` or `np`, then perhaps a fill, an alignment and the least width.
-        let least = field.rsplit([':', '<', '^', '>']).next().and_then(|width| width.parse().ok());
-        columns += before.chars().count() + least.unwrap_or(0).max(digits);
+        columns = columns.saturating_add(before.width());
+        let name = field.split(':').next().unwrap_or("");
+        if matches!(name, "nm" | "np") {
+            // `nm` or `np`, then perhaps a fill, an alignment, least width and `.precision`.
+            let least = field
+                .split_once(':')
+                .and_then(|(_, spec)| spec.split('.').next())
+                .and_then(|spec| spec.rsplit(['<', '^', '>']).next())
+                .and_then(|width| width.parse::<usize>().ok());
+            columns = columns.saturating_add(least.unwrap_or(0).max(digits));
+        } else {
+            columns = columns.saturating_add(2).saturating_add(field.width());
+        }
         rest = after;
     }
-    columns + rest.chars().count()
+    columns.saturating_add(rest.width())
 }
 
 /// Rows `text` fills. Every row but the last ends in a wrap mark, and a wide
 /// character that would not fit in front of it moves to the next row.
 fn rows(text: &str, columns: usize, tab: usize) -> usize {
-    // Tabs become spaces before delta wraps, and those can be split.
-    let (mut rest, mut widths) = (0, Vec::with_capacity(text.len()));
+    let tab = tab.max(1);
+    let mut rest = 0usize;
     for character in characters(text) {
-        let (count, each) = if character == "\t" { (tab, 1) } else { (1, character.width()) };
-        widths.extend(iter::repeat_n(each, count));
-        rest += count * each;
+        rest = rest.saturating_add(if character == "\t" { tab } else { character.width() });
     }
-    let mut widths = widths.into_iter().peekable();
-    let mut rows = 1;
-    while rest > columns {
-        let mut used = 0;
-        while let Some(width) = widths.next_if(|width| used + width < columns) {
-            used += width;
+    if rest <= columns {
+        return 1;
+    }
+    let room = columns.saturating_sub(1).max(1);
+    let mut rows = 1usize;
+    let mut used = 0usize;
+    for character in characters(text) {
+        if rest <= columns {
+            break;
         }
-        rest -= used;
-        rows += 1;
+        if character == "\t" {
+            // Tabs become spaces before delta wraps, and those can be split.
+            let mut spaces = tab;
+            if used > 0 && used < room {
+                let take = (room - used).min(spaces);
+                used += take;
+                spaces -= take;
+            }
+            if spaces > 0 {
+                if used > 0 {
+                    rest = rest.saturating_sub(used);
+                    rows = rows.saturating_add(1);
+                    used = 0;
+                }
+                if rest > columns {
+                    let full = ((rest - columns - 1) / room).min(spaces / room);
+                    if full > 0 {
+                        rest = rest.saturating_sub(full * room);
+                        rows = rows.saturating_add(full);
+                        spaces -= full * room;
+                    }
+                    while spaces > 0 && rest > columns {
+                        let take = room.min(spaces);
+                        if used > 0 && used + take >= columns {
+                            rest = rest.saturating_sub(used);
+                            rows = rows.saturating_add(1);
+                            used = 0;
+                        } else if used == 0 && take >= columns {
+                            rest = rest.saturating_sub(take);
+                            rows = rows.saturating_add(1);
+                            spaces -= take;
+                        } else {
+                            used += take;
+                            spaces -= take;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let width = character.width();
+        if used > 0 && used.saturating_add(width) >= columns {
+            rest = rest.saturating_sub(used);
+            rows = rows.saturating_add(1);
+            used = 0;
+            if rest <= columns {
+                break;
+            }
+        }
+        if used == 0 && width >= columns {
+            // A character at least as wide as the whole column still consumes a row
+            // instead of stalling the loop.
+            rest = rest.saturating_sub(width);
+            rows = rows.saturating_add(1);
+            continue;
+        }
+        used += width;
     }
     rows
 }
@@ -309,25 +393,40 @@ fn drawn(text: &str) -> Cow<'_, str> {
     Cow::Owned(rows.into_iter().flat_map(|row| row.spans).map(|span| span.text).collect())
 }
 
+fn is_regional_indicator(c: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
+}
+
 /// `text` one character after the other as a reader sees them. What makes the one
 /// before it no wider belongs to that, such as an accent, and so does the sign
 /// without a width that turns `⚠` into an emoji of two columns.
 fn characters(text: &str) -> impl Iterator<Item = &str> {
     let mut rest = text;
     iter::from_fn(move || {
-        let mut end = rest.chars().next()?.len_utf8();
-        // The last part with a width of its own is all that the next one can join,
-        // and a line can consist of thousands of parts that do.
-        let mut last = 0;
-        for next in rest[end..].chars().take_while(|next| !next.is_ascii()) {
-            let longer = end + next.len_utf8();
-            if next.width() != Some(0) {
-                if rest[last..longer].width() > rest[last..end].width() {
-                    break;
+        let first = rest.chars().next()?;
+        let mut end = first.len_utf8();
+        if first != '\t' {
+            // The last part with a width of its own is all that the next one can join,
+            // and a line can consist of thousands of parts that do.
+            let mut last = 0;
+            let mut flag_waiting = is_regional_indicator(first);
+            for next in rest[end..].chars().take_while(|next| !next.is_ascii()) {
+                let longer = end + next.len_utf8();
+                if flag_waiting && is_regional_indicator(next) {
+                    flag_waiting = false;
+                    last = end;
+                    end = longer;
+                    continue;
                 }
-                last = end;
+                if next.width() != Some(0) {
+                    if rest[last..longer].width() > rest[last..end].width() {
+                        break;
+                    }
+                    flag_waiting = false;
+                    last = end;
+                }
+                end = longer;
             }
-            end = longer;
         }
         let (character, after) = rest.split_at(end);
         rest = after;
@@ -437,6 +536,28 @@ mod tests {
     fn unchanged_lines_are_not_what_the_rows_or_the_count_are_for() {
         let patch = format!("@@ -1,2 +1,2 @@\n {}\n-a\n+b\n", "x".repeat(4_000));
         assert_eq!(fit(patch.as_bytes(), &HALVES).limits.wrap_lines, MIN_WRAP_LINES);
+        assert_eq!(fit(patch.as_bytes(), &HALVES).limits.length, None);
+        assert_eq!(fit(patch.as_bytes(), &ONE_COLUMN).limits.length, None);
         assert_eq!(fit(patch.as_bytes(), &HALVES).cut, 0);
+    }
+
+    #[test]
+    fn wide_khmer_glyphs_flags_hunk_headers_and_extreme_formats_are_handled() {
+        // U+17D8 has width 3; a 3-column half must terminate and never hang.
+        assert_eq!(rows("\u{17D8}x", 3, 8), 2);
+        assert_eq!(rows("\u{17D8}\u{17D8}", 3, 8), 2);
+        assert!(rows("\t", 4, usize::MAX) > 1);
+        // Regional-indicator flags stay one grapheme and tabs stay separate from marks.
+        let split = |text: &str| characters(text).map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(split("🇩🇪"), ["🇩🇪"]);
+        assert_eq!(split("\t\u{0301}"), ["\t", "\u{0301}"]);
+        // Long hunk headers must not consume the line-length budget.
+        let header_only = format!("@@ -1 +1 @@ {}\n-a\n+b\n", "x".repeat(5_000));
+        assert_eq!(fit(header_only.as_bytes(), &ONE_COLUMN), Fit::default());
+        // Wide/literal format strings and huge widths do not miscount or overflow.
+        assert_eq!(format_width("🔥{nm:^4}│", 1), 7);
+        assert_eq!(format_width("{foo}{nm:^4}│", 1), 10);
+        assert_eq!(format_width("│{nm:^4.4}│", 1), 6);
+        assert!(format_width("{nm:^18446744073709551615}│", 1) >= 1);
     }
 }

@@ -280,8 +280,8 @@ impl Perform for Sink {
         }
     }
 
-    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: u8) {
-        if !intermediates.is_empty() {
+    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: u8) {
+        if ignore || !intermediates.is_empty() {
             self.unknown.push(format!("CSI ? {}", action as char));
             return;
         }
@@ -293,6 +293,11 @@ impl Perform for Sink {
             b'K' => {
                 // Erase-in-line. delta only ever emits EL(0) ("to end of line"),
                 // which means: paint the current background out to the edge.
+                let mode = params.iter().next().and_then(|group| group.first().copied()).unwrap_or(0);
+                if mode != 0 || params.len() > 1 {
+                    self.unknown.push(format!("CSI {params:?} K"));
+                    return;
+                }
                 self.flush_span();
                 self.current.fill_to_eol = self.style.bg;
             }
@@ -301,13 +306,26 @@ impl Perform for Sink {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
-        // OSC 8 ; params ; URI  -- an empty URI closes the hyperlink.
+        // OSC 8 ; params ; URI  -- an empty URI closes the hyperlink. URIs can
+        // contain `;`, which anstyle-parse splits into further `params` slices.
         if params.first().map(|p| p == b"8").unwrap_or(false) {
             self.flush_span();
-            self.link = match params.get(2) {
-                Some(uri) if !uri.is_empty() => Some(String::from_utf8_lossy(uri).into_owned()),
-                _ => None,
-            };
+            let rest = params.get(2..).unwrap_or_default();
+            if rest.iter().any(|part| !part.is_empty()) {
+                let mut uri = String::new();
+                for (index, part) in rest.iter().enumerate() {
+                    if index > 0 {
+                        uri.push(';');
+                    }
+                    uri.push_str(&String::from_utf8_lossy(part));
+                }
+                self.link = Some(uri);
+            } else {
+                self.link = None;
+            }
+        } else {
+            let kind = params.first().map(|p| String::from_utf8_lossy(p)).unwrap_or_default();
+            self.unknown.push(format!("OSC {kind}"));
         }
     }
 
@@ -381,14 +399,6 @@ mod tests {
         assert_eq!(spans[2].link, None);
     }
 
-    /// A changed empty line has a background and no text.
-    #[test]
-    fn a_last_row_that_is_only_background_is_kept_without_a_newline() {
-        let lines = parse(b"\x1b[41m\x1b[0K");
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].fill_to_eol, Some(Color::Indexed(1)));
-    }
-
     #[test]
     fn malformed_colours_do_not_wrap_or_leak_attributes() {
         for malformed in [
@@ -413,5 +423,15 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].fill_to_eol, Some(Color::Indexed(1)));
         assert!(parse(b"\x1b[41m").is_empty(), "a colour alone draws nothing");
+    }
+
+    #[test]
+    fn hyperlink_uri_with_semicolons_is_preserved_and_other_osc_and_el_are_reported() {
+        let (lines, unknown) = parse_reporting_unknown(b"\x1b]8;;file:///tmp/a;b;c.rs\x1b\\link\x1b]8;;\x1b\\");
+        assert!(unknown.is_empty());
+        assert_eq!(lines[0].spans[0].link.as_deref(), Some("file:///tmp/a;b;c.rs"));
+
+        let (_, unknown) = parse_reporting_unknown(b"\x1b]0;title\x07\x1b[2K");
+        assert_eq!(unknown.len(), 2, "{unknown:?}");
     }
 }

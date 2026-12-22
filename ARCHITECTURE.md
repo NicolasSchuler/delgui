@@ -16,7 +16,7 @@ crates/delgui-core  (no GUI, serde or CLI crate)
   Subprocess & OS adapters:
     process      (private) bounded child runner, /dev/fd pipes, Cancel, timeouts
     programs     (private) finds delta and git on PATH, then in INSTALL_FOLDERS
-    delta        Git/delta discovery, Options, fingerprint, diff/render [-> fit, merge, process, programs]
+    delta        Git/delta discovery, Options, fingerprint, diff/render [-> ansi, fit, merge, process, programs]
     config       local Git/delta config and ordered presets [-> delta, process]
     watch        parent-directory FileWatcher with rename rebinding (notify)
   Core facade:
@@ -93,7 +93,7 @@ crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
 
 - `delgui` depends on `delgui-core`, never the other way round. The only crates that `delgui-core` depends on are `anstyle-parse`, `libc`, `memchr`, `notify` and `unicode-width`.
 - An arrow in the map names every other module that a module uses. `main` and `app` have none: they put the rest together. What `app` itself declares is there for every `app/*` module, and other modules take only constants from it.
-- Pure modules in `delgui-core` (`ansi`, `merge`, `markers`, `language`, `fit`) never use `process`, `programs`, `delta`, `config`, `watch`, `libc`, `notify`, `std::env`, `std::fs`, `std::io`, `std::net`, `std::os`, `std::process` or `std::thread`.
+- Pure modules in `delgui-core` (`ansi`, `merge`, `markers`, `language`, `fit`) never use `process`, `programs`, `delta`, `config`, `watch`, `comparison`, `libc`, `notify`, `std::env`, `std::fs`, `std::io`, `std::net`, `std::os`, `std::process` or `std::thread`.
 - Leaf UI modules (`theme`, `ui`, `render`, `grid`, `keys`, `fonts`, `cli`) never use `app`.
 - Application state other than `app` itself draws nothing. It never uses `theme`, `render` or `ui`, except for `ui::Tone`, which says how much a message matters.
 - Widgets and painting are for `app`, the application views, `theme`, `ui`, `render`, `grid` and `fonts`. All that other modules use of `egui` is `Context`, `Event`, `Id`, `InputState`, `Key`, `Modifiers`, `Pos2`, `pos2`, `RawInput`, `ThemePreference`, `ViewportBuilder`, `ViewportCommand`, `ViewportEvent` and `ViewportId`.

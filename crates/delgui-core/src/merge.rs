@@ -70,6 +70,11 @@ pub fn runs(unified_diff: &[u8]) -> Vec<Hunk> {
     let mut at: Option<(usize, usize, String)> = None;
     let mut in_run = false;
     for line in unified_diff.split(|byte| *byte == b'\n') {
+        if line.starts_with(b"diff --git ") {
+            at = None;
+            in_run = false;
+            continue;
+        }
         let sign = line.first();
         // Inside a hunk a header is the only line that can begin with `@`.
         if sign == Some(&b'@') {
@@ -87,14 +92,14 @@ pub fn runs(unified_diff: &[u8]) -> Vec<Hunk> {
                 }
                 if let Some(run) = runs.last_mut() {
                     let (line, range) = if *sign == b'-' { (old, &mut run.old) } else { (new, &mut run.new) };
-                    *line += 1;
+                    *line = line.saturating_add(1);
                     range.end = *line;
                 }
             }
             // `\ No newline at end of file` annotates the line above it, so a
             // removed line and its replacement on either side are one change.
             Some(b'\\') => {}
-            _ => (*old, *new, in_run) = (*old + 1, *new + 1, false),
+            _ => (*old, *new, in_run) = (old.saturating_add(1), new.saturating_add(1), false),
         }
     }
     runs
@@ -125,7 +130,7 @@ pub fn hunks_containing(unified_diff: &[u8], text: &str) -> Vec<usize> {
     let finder = memchr::memmem::Finder::new(text);
     let mut headers = 0usize;
     for line in unified_diff.split(|byte| *byte == b'\n') {
-        if line.starts_with(b"@@ -") {
+        if line.starts_with(b"@@ -") && parse_header(&String::from_utf8_lossy(line)).is_some() {
             headers += 1;
             continue;
         }
@@ -320,7 +325,7 @@ pub fn as_exact<'a>(hunks: impl IntoIterator<Item = &'a Hunk>, old: &str, new: &
             _ => 0,
         };
         for range in [&mut last.old, &mut last.new] {
-            *range = range.start + steps..range.end + steps;
+            *range = range.start.saturating_add(steps)..range.end.saturating_add(steps);
         }
     }
     hunks
@@ -357,8 +362,9 @@ pub struct Changes {
 /// sides is none.
 ///
 /// The ancestor with [`Changes::ours`] and [`Changes::theirs`] taken, by
-/// [`take_all`], is the *seed* of a merge. It is what `git merge-file` writes,
-/// with the ancestor's lines in the place of every block of conflict markers.
+/// [`take_all`], is the *seed* of a merge. It is what `git merge-file --diff3`
+/// writes, with the ancestor's lines in the place of every block of conflict
+/// markers.
 pub fn independent(ours: Side<'_>, theirs: Side<'_>) -> Changes {
     let (our_lines, their_lines) = (lines(ours.text), lines(theirs.text));
     let (mut a, mut b) = (ours.hunks.iter().peekable(), theirs.hunks.iter().peekable());
@@ -368,7 +374,12 @@ pub fn independent(ours: Side<'_>, theirs: Side<'_>) -> Changes {
             changes.ours.extend(a.next().cloned());
         } else if y.old.end < x.old.start {
             changes.theirs.extend(b.next().cloned());
-        } else if x.old == y.old && our_lines.get(x.new.clone()) == their_lines.get(y.new.clone()) {
+        } else if x.old == y.old
+            && our_lines
+                .get(x.new.clone())
+                .zip(their_lines.get(y.new.clone()))
+                .is_some_and(|(ours, theirs)| ours == theirs)
+        {
             changes.ours.extend(a.next().cloned());
             b.next();
         } else {
@@ -444,7 +455,11 @@ impl Changes {
         };
         let undecided = |range: &Range<usize>| {
             let lines = seeded(range.start, range.len());
-            let inserted = |at: usize| since_seed.iter().any(|hunk| hunk.old == (at..at));
+            // A pure insertion at `at` may be merged into an adjacent edit hunk
+            // (e.g. editing the line above while taking an edge insertion);
+            // `place(&(at..at), since_seed)` detects both standalone and merged
+            // net insertions without treating a 1-to-1 adjacent edit as one.
+            let inserted = |at: usize| place(&(at..at), since_seed).is_none();
             let taken = [(range.start, lines.start), (range.end, lines.end)]
                 .into_iter()
                 .any(|(line, at)| self.insertions.contains(&line) && inserted(at));
@@ -538,11 +553,43 @@ pub fn replaced<'a>(hunk: &Hunk, own: &[Hunk], made: &'a [Hunk]) -> Vec<&'a Hunk
 /// Each version comes with its exact hunks against the original text and its lines
 /// in the hunk.
 fn concerned<'a>((changes, here): (&'a [Hunk], &Range<usize>), (others, there): (&[Hunk], &Range<usize>)) -> Vec<&'a Hunk> {
+    let has_surviving_line_in_there = |old: &Range<usize>| -> bool {
+        if old.is_empty() || there.is_empty() {
+            return false;
+        }
+        // Walk unchanged segments of `old` between `others` hunks instead of
+        // probing every line in `old` individually.
+        let mut idx = others.partition_point(|hunk| hunk.old.end <= old.start);
+        let (mut added, mut removed) = (0usize, 0usize);
+        for hunk in &others[..idx] {
+            added += hunk.new.len();
+            removed += hunk.old.len();
+        }
+        let mut cursor = old.start;
+        while cursor < old.end {
+            let next_start = others.get(idx).map_or(old.end, |hunk| hunk.old.start.min(old.end));
+            if cursor < next_start {
+                let mapped_start = cursor + added - removed;
+                let mapped_end = next_start + added - removed;
+                if mapped_start.max(there.start) < mapped_end.min(there.end) {
+                    return true;
+                }
+            }
+            let Some(hunk) = others.get(idx) else { break };
+            if hunk.old.start >= old.end {
+                break;
+            }
+            cursor = cursor.max(hunk.old.end);
+            added += hunk.new.len();
+            removed += hunk.old.len();
+            idx += 1;
+        }
+        false
+    };
     let counts = |change: &&Hunk| {
         let shares_a_line = change.new.start.max(here.start) < change.new.end.min(here.end);
-        let still_there = |line| place(&(line..line + 1), others).is_some_and(|at| there.contains(&at.start));
         let deleted = || change.old.len() > change.new.len() && touches(&change.new, here) && there.len() > here.len();
-        shares_a_line || change.old.clone().any(still_there) || deleted()
+        shares_a_line || has_surviving_line_in_there(&change.old) || deleted()
     };
     // A deletion beside the hunk can be one with a change of the line above it.
     let first = changes.partition_point(|change| change.new.end < here.start);

@@ -148,7 +148,7 @@ impl std::fmt::Display for DeltaError {
         match self {
             Self::NotFound => write!(
                 f,
-                "`delta` was not found on PATH or where Homebrew, MacPorts and Cargo install it.\n\
+                "`delta` was not found on PATH or where Homebrew, MacPorts, Cargo and ~/.local/bin install it.\n\
                  delgui renders diffs with the real delta binary and does not\n\
                  substitute its own renderer.\n\n  brew install git-delta\n  cargo install git-delta"
             ),
@@ -162,7 +162,7 @@ impl std::fmt::Display for DeltaError {
             },
             Self::GitNotFound => write!(
                 f,
-                "`git` was not found on PATH or where Homebrew and MacPorts install it.\n\
+                "`git` was not found on PATH or where Homebrew, MacPorts, Cargo and ~/.local/bin install it.\n\
                  delgui runs `git diff --no-index` before every delta render,\n\
                  so it needs Git too."
             ),
@@ -187,7 +187,14 @@ impl std::fmt::Display for DeltaError {
     }
 }
 
-impl std::error::Error for DeltaError {}
+impl std::error::Error for DeltaError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 fn too_old(
     f: &mut std::fmt::Formatter<'_>, name: &str, found: &str, path: &Path, (major, minor): (u32, u32),
@@ -294,7 +301,7 @@ impl Delta {
     /// As [`Delta::syntax_themes`], and [`DeltaError::NotFound`] if there is
     /// no program at `path`.
     pub fn syntax_themes_at(path: &Path) -> Result<Vec<(String, bool)>, DeltaError> {
-        let output = probe_delta(path, &["--no-gitconfig", "--list-syntax-themes"])?;
+        let output = probe_delta(path, &["--paging=never", "--no-gitconfig", "--list-syntax-themes"])?;
         let listing = String::from_utf8_lossy(&output);
         let themes = listing
             .lines()
@@ -318,7 +325,7 @@ impl Delta {
     /// Returns [`DeltaError`] if the command fails, exceeds [`PROCESS_LIMITS`]
     /// or prints an unrecognized listing.
     pub fn languages(&self) -> Result<Vec<String>, DeltaError> {
-        let output = probe_delta(&self.path, &["--no-gitconfig", "--list-languages"])?;
+        let output = probe_delta(&self.path, &["--paging=never", "--no-gitconfig", "--list-languages"])?;
         let listing = strip_sgr(&String::from_utf8_lossy(&output));
         let extensions = parse_languages(&listing);
         if extensions.is_empty() && !listing.trim().is_empty() {
@@ -394,10 +401,12 @@ impl Delta {
     ) -> Result<Vec<u8>, DeltaError> {
         let out = run_git_diff(git(), left, right, opts, cancel)?;
         // Exit 1 plus a patch is "the files differ", which is the whole point.
-        // Any higher status, or exit 1 without a patch, is a refusal. The
-        // latter is how Git reports an input it cannot get at.
+        // Exit 1 with empty stdout and empty stderr also happens with
+        // `--ignore-blank-lines` when only blank lines differ. Any higher
+        // status, or exit 1 with stderr and no patch, is a refusal.
         let is_difference = out.status.code() == Some(1) && !out.stdout.is_empty();
-        if !out.status.success() && !is_difference {
+        let ignored_difference = out.status.code() == Some(1) && out.stdout.is_empty() && out.stderr.is_empty();
+        if !out.status.success() && !is_difference && !ignored_difference {
             return Err(DeltaError::GitRefused {
                 code: out.status.code(),
                 message: first_complaint(&out.stderr),
@@ -482,7 +491,7 @@ impl Delta {
         // is handed, and it is what grows with how much of the pair differs.
         let limits = PROCESS_LIMITS.for_input(patch.len() as u64);
         let out = run_with_stdin(cmd, patch, "delta", limits, cancel)
-            .map_err(|e| map_run_error(e, DeltaError::NotFound))?;
+            .map_err(|e| map_run_error_at(e, DeltaError::NotFound, opts.working_dir.as_deref()))?;
         if !out.status.success() {
             return Err(DeltaError::Refused {
                 code: out.status.code(),
@@ -541,10 +550,10 @@ pub(crate) fn git() -> &'static Path {
 fn locate_git(folders: &Folders, apples: Option<&Path>) -> PathBuf {
     let git = folders.find("git");
     if Some(git.as_path()) == apples
+        && let Some(other) = folders.find_other("git", &git)
         && git_version(&git).is_none_or(|(major, minor, _)| (major, minor) < MINIMUM_GIT_VERSION)
-        && let Some(installed) = folders.installed("git")
     {
-        return installed;
+        return other;
     }
     git
 }
@@ -553,6 +562,9 @@ fn git_version(git: &Path) -> Option<(u32, u32, u32)> {
     let mut cmd = Command::new(git);
     cmd.arg("--version");
     let out = run_simple_command(cmd, "git", PROCESS_LIMITS).ok()?;
+    if !out.status.success() {
+        return None;
+    }
     parse_version(&String::from_utf8_lossy(&out.stdout))
 }
 
@@ -643,7 +655,12 @@ fn check_git(git: &Path) -> Result<(), DeltaError> {
 
 fn probe_delta(path: &Path, args: &[&str]) -> Result<Vec<u8>, DeltaError> {
     let mut cmd = Command::new(path);
-    cmd.args(args).env_remove("DELTA_FEATURES");
+    cmd.args(args)
+        .env_remove("DELTA_FEATURES")
+        .env_remove("DELTA_NAVIGATE")
+        .env_remove("DELTA_EXPERIMENTAL_MAX_LINE_DISTANCE_FOR_NAIVELY_PAIRED_LINES")
+        .env_remove("BAT_THEME");
+    clear_config_overrides(&mut cmd);
     let out = run_simple_command(cmd, "delta", PROCESS_LIMITS)
         .map_err(|e| map_run_error(e, DeltaError::NotFound))?;
     if !out.status.success() {
@@ -663,15 +680,17 @@ fn invalid_listing(flag: &str) -> DeltaError {
 }
 
 /// Discovery must see the same Git configuration as the diff and render steps,
-/// and all three read a child's complaints from its stderr. Git traces go there
-/// too, unless the variable names a file.
+/// and all three read a child's complaints from its stderr. Remove all
+/// `GIT_TRACE*` variables as well so `/dev/stderr`, `/dev/stdout` or fd paths
+/// cannot pollute stdout/stderr.
 pub(crate) fn clear_config_overrides(cmd: &mut Command) {
     cmd.env_remove("GIT_CONFIG_PARAMETERS");
     cmd.env_remove("GIT_CONFIG_COUNT");
-    for (key, value) in std::env::vars_os() {
+    for (key, _) in std::env::vars_os() {
         let name = key.to_string_lossy();
-        if name.starts_with("GIT_CONFIG_KEY_") || name.starts_with("GIT_CONFIG_VALUE_")
-            || name.starts_with("GIT_TRACE") && !Path::new(&value).is_absolute()
+        if name.starts_with("GIT_CONFIG_KEY_")
+            || name.starts_with("GIT_CONFIG_VALUE_")
+            || name.starts_with("GIT_TRACE")
         {
             cmd.env_remove(key);
         }
@@ -679,8 +698,21 @@ pub(crate) fn clear_config_overrides(cmd: &mut Command) {
 }
 
 pub(crate) fn map_run_error(error: RunError, not_found: DeltaError) -> DeltaError {
+    map_run_error_at(error, not_found, None)
+}
+
+pub(crate) fn map_run_error_at(error: RunError, not_found: DeltaError, working_dir: Option<&Path>) -> DeltaError {
     match error {
-        RunError::Io(error) if error.kind() == std::io::ErrorKind::NotFound => not_found,
+        RunError::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(dir) = working_dir && !dir.exists() {
+                DeltaError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("working directory does not exist: {}", dir.display()),
+                ))
+            } else {
+                not_found
+            }
+        }
         RunError::Io(error) => DeltaError::Io(error),
         RunError::TimedOut { program, after } => DeltaError::TimedOut { program, after },
         RunError::OutputTooLarge {
@@ -698,14 +730,15 @@ pub(crate) fn map_run_error(error: RunError, not_found: DeltaError) -> DeltaErro
 
 /// The useful part of delta's stderr: clap prints a one-line error followed by
 /// a usage block naming every flag it knows, which is not something to put in
-/// front of a user.
+/// front of a user. Skip leading `[bat warning]:` lines when a real error or
+/// panic follows them.
 fn first_complaint(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     let plain = strip_sgr(&text);
-    plain
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
+    let lines = || plain.lines().map(str::trim).filter(|l| !l.is_empty());
+    lines()
+        .find(|l| !l.starts_with("[bat warning]:"))
+        .or_else(|| lines().next())
         .unwrap_or("The command printed no diagnostic.")
         .to_string()
 }
@@ -713,17 +746,31 @@ fn first_complaint(stderr: &[u8]) -> String {
 /// Extensions from `delta --list-languages`, with colours already stripped.
 /// A long list of extensions continues on rows with a blank name column.
 fn parse_languages(listing: &str) -> Vec<String> {
-    // Infer the column from a padded name. A name that fills the column
+    use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
+
+    // Infer the display column from a padded name. A name that fills the column
     // (such as HTTP Request and Response) may have only one space after it.
     let Some(column) = listing.lines().find_map(|line| {
         let (name, rest) = line.split_once("  ")?;
-        (!name.is_empty() && !rest.trim().is_empty())
-            .then(|| line.len() - rest.trim_start().len())
+        if name.is_empty() || rest.trim().is_empty() {
+            return None;
+        }
+        let prefix = &line[..line.len() - rest.trim_start().len()];
+        Some(prefix.width())
     }) else {
         return Vec::new();
     };
     let mut extensions = listing.lines()
-        .filter_map(|line| line.get(column..))
+        .filter_map(|line| {
+            let mut width = 0usize;
+            for (idx, c) in line.char_indices() {
+                if width >= column {
+                    return Some(&line[idx..]);
+                }
+                width += c.width().unwrap_or(0);
+            }
+            None
+        })
         .flat_map(|row| row.split(','))
         .map(str::trim)
         .filter(|extension| !extension.is_empty())
@@ -752,39 +799,31 @@ fn complaints(stderr: &[u8]) -> Vec<String> {
 /// delta colours its own error messages, and they are quoted back into a GUI
 /// that has no terminal to interpret them.
 fn strip_sgr(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c != '\u{1b}' {
-            out.push(c);
-            continue;
-        }
-        for c in chars.by_ref() {
-            if c.is_ascii_alphabetic() {
-                break;
-            }
-        }
+    if !text.contains('\u{1b}') {
+        return text.to_owned();
     }
-    out
+    crate::ansi::parse(text.as_bytes())
+        .into_iter()
+        .map(|row| row.plain_text())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
-    let token = text.split_whitespace().find(|t| {
-        t.split('.').count() >= 2 && t.chars().next().is_some_and(|c| c.is_ascii_digit())
-    })?;
-    let mut parts = token.split('.');
-    Some((
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-        parts
+    text.split_whitespace().find_map(|token| {
+        if !token.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let mut parts = token.split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        let patch = parts
             .next()
-            .and_then(|p| {
-                p.trim_end_matches(|c: char| !c.is_ascii_digit())
-                    .parse()
-                    .ok()
-            })
-            .unwrap_or(0),
-    ))
+            .and_then(|p| p.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|digits| digits.parse().ok())
+            .unwrap_or(0);
+        Some((major, minor, patch))
+    })
 }
 
 /// Which of delta's two colour schemes to render in.
@@ -1199,17 +1238,25 @@ impl Options {
             // "dev/fd/63 ⟶ b.rs" line would be noise.
             "--file-style=omit".into(),
         ];
+        let has_extra = |flag: &str| {
+            let prefix = format!("{flag}=");
+            extra_args.iter().any(|arg| arg == flag || arg.starts_with(&prefix))
+        };
         if *side_by_side {
             a.push("--side-by-side".into());
         }
         if *line_numbers {
             a.push("--line-numbers".into());
             for (option, style) in LINE_NUMBER_STYLES {
-                if self.configured(option).is_none() {
-                    a.push(format!("--{option}={style}"));
+                let flag = format!("--{option}");
+                if self.configured(option).is_none() && !has_extra(&flag) {
+                    a.push(format!("{flag}={style}"));
                 }
             }
-            if !side_by_side && self.configured("line-numbers-left-format").is_none() {
+            if !side_by_side
+                && self.configured("line-numbers-left-format").is_none()
+                && !has_extra("--line-numbers-left-format")
+            {
                 a.push(format!("--line-numbers-left-format={UNIFIED_LEFT_FORMAT}"));
             }
         } else if *side_by_side {
@@ -1219,20 +1266,26 @@ impl Options {
             // the only lever that works, and it takes the column separators
             // with it. Without this the checkbox is dead in the app's default
             // mode, which is exactly how it was found.
-            a.push("--line-numbers-left-format=".into());
-            a.push("--line-numbers-right-format=".into());
-        } else if self.configured("keep-plus-minus-markers").is_none() {
+            if !has_extra("--line-numbers-left-format") {
+                a.push("--line-numbers-left-format=".into());
+            }
+            if !has_extra("--line-numbers-right-format") {
+                a.push("--line-numbers-right-format=".into());
+            }
+        } else if self.configured("keep-plus-minus-markers").is_none()
+            && !has_extra("--keep-plus-minus-markers")
+        {
             // One column and no numbers: without the signs only the background
             // says which lines went and which came.
             a.push("--keep-plus-minus-markers".into());
         }
         a.push(format!("--wrap-max-lines={}", if *wrap { limits.wrap_lines } else { 0 }));
-        if let Some(length) = limits.length {
+        if let Some(length) = limits.length && !has_extra("--max-line-length") {
             a.push(format!("--max-line-length={length}"));
         }
         // One `--hunk-header-style` or none: delta exits 2 on a repeated flag,
-        // and the app emits `=omit` by default, so an out-of-band `=raw` on top
-        // of it would kill the whole diff rather than just the take controls.
+        // and the app emits `=line-number` for hidden marked headers and `=omit`
+        // only when headers are off and unmarked.
         if *marked_hunks && !hunk_headers {
             // A row to find, and as little of one as possible, because it is about to be
             // dropped. It has to be stated, because a `[delta]` section can set the style
@@ -1241,6 +1294,15 @@ impl Options {
             a.push("--hunk-header-decoration-style=none".into());
         } else if !marked_hunks && !hunk_headers {
             a.push("--hunk-header-style=omit".into());
+        } else if *marked_hunks
+            && !has_extra("--hunk-header-style")
+            && self.configured("hunk-header-style").is_some_and(|style| {
+                style.split_whitespace().any(|word| matches!(word, "omit" | "raw"))
+            })
+        {
+            // `omit` suppresses every marked row and `raw` ignores `--hunk-label`;
+            // override them so navigation can still locate each hunk.
+            a.push("--hunk-header-style=line-number syntax".into());
         }
         if *marked_hunks {
             // `raw` (git's own `@@ …` line) would carry the ranges too, but
@@ -1292,7 +1354,14 @@ impl Options {
     /// [`to_args`]: Options::to_args
     pub fn fingerprint(&self) -> Vec<String> {
         let mut a = self.to_args();
+        a.push("--git-diff".into());
         a.extend(self.git_diff_args());
+        if self.inherit_gitconfig {
+            a.push("--inherited".into());
+            for (key, value) in &self.inherited {
+                a.push(format!("{key}={value}"));
+            }
+        }
         // Path's Debug escapes non-UTF-8 bytes that display() would collapse.
         a.push(format!("cwd={:?}", self.working_dir));
         a
@@ -1318,9 +1387,11 @@ impl Options {
         cmd.env_remove("GIT_EXTERNAL_DIFF");
         // Git consults GIT_DIFF_OPTS even with an explicit --unified argument.
         cmd.env_remove("GIT_DIFF_OPTS");
-        // Discovery has already incorporated these presets. delta reads this
-        // variable *after* --features, which would undo a toolbar selection.
+        // Discovery has already incorporated these presets. delta reads these
+        // variables even with `--no-gitconfig` or after `--features`.
         cmd.env_remove("DELTA_FEATURES");
+        cmd.env_remove("DELTA_NAVIGATE");
+        cmd.env_remove("DELTA_EXPERIMENTAL_MAX_LINE_DISTANCE_FOR_NAIVELY_PAIRED_LINES");
         clear_config_overrides(cmd);
         if !self.inherit_gitconfig {
             // delta ignores `GIT_CONFIG_GLOBAL` (research.md §4) but the `git

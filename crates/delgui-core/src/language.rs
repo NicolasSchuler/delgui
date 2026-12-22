@@ -45,7 +45,8 @@ pub fn detect(text: &str) -> Option<&'static str> {
     // Unambiguous openings first: these are structural, not statistical. Rust
     // files may begin with an attribute, `#![allow(…)]`, which is no shebang.
     if let Some(rest) = trimmed.strip_prefix("#!").filter(|rest| !rest.starts_with('[')) {
-        let line = rest.lines().next().unwrap_or_default();
+        let line = rest.lines().next().unwrap_or_default().trim();
+        let interpreter = shebang_interpreter(line);
         for (needle, lang) in [
             ("python", "py"),
             ("node", "js"),
@@ -55,25 +56,24 @@ pub fn detect(text: &str) -> Option<&'static str> {
             ("zsh", "sh"),
             ("sh", "sh"),
         ] {
-            if line.contains(needle) {
+            if interpreter.starts_with(needle) {
                 return Some(lang);
             }
         }
         return Some("sh");
     }
-    if trimmed.starts_with("<?xml") || trimmed.starts_with("<!DOCTYPE html") {
-        return Some(if trimmed.starts_with("<?xml") {
-            "xml"
-        } else {
-            "html"
-        });
+    if trimmed.starts_with("<?xml") {
+        return Some("xml");
+    }
+    if trimmed.get(..14).is_some_and(|head| head.eq_ignore_ascii_case("<!doctype html")) {
+        return Some("html");
     }
     if looks_like_json(trimmed, text) {
         return Some("json");
     }
     if sample
         .lines()
-        .any(|l| l.starts_with("@@ ") || l.starts_with("diff --git "))
+        .any(|l| l.starts_with("@@ -") || l.starts_with("diff --git "))
     {
         return Some("diff");
     }
@@ -94,8 +94,37 @@ pub fn detect(text: &str) -> Option<&'static str> {
     let [(lang, best), rest @ ..] = scores.as_slice() else { return None };
     let clear = *best >= THRESHOLD && rest.first().is_none_or(|(_, second)| second < best);
     // YAML and SQL are mostly words, and their needles are not English ones.
-    let is_code = || matches!(*lang, "yaml" | "sql") || has_code_punctuation(&sample);
+    // Plain Ruby (`module`/`def` ... `end`) can also have no punctuation.
+    let is_code = || {
+        matches!(*lang, "yaml" | "sql")
+            || (*lang == "rb" && has_ruby_structure(&sample))
+            || has_code_punctuation(&sample)
+    };
     (clear && is_code()).then_some(*lang)
+}
+
+fn shebang_interpreter(line: &str) -> &str {
+    let mut parts = line.split_whitespace();
+    let Some(first) = parts.next() else { return "" };
+    let program = first.rsplit('/').next().unwrap_or(first);
+    if program == "env" {
+        for arg in parts {
+            if arg == "-S" || arg.starts_with('-') || arg.contains('=') {
+                continue;
+            }
+            return arg.rsplit('/').next().unwrap_or(arg);
+        }
+    }
+    program
+}
+
+fn has_ruby_structure(sample: &str) -> bool {
+    let starts_block = sample.lines().any(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with("def ") || trimmed.starts_with("module ") || trimmed.starts_with("class ")
+    });
+    let ends_block = sample.lines().any(|line| line.trim() == "end");
+    starts_block && ends_block
 }
 
 /// Copy a representative prefix without splitting a UTF-8 code point.
@@ -131,16 +160,17 @@ fn sample(text: &str) -> String {
 /// Prose still scores with needles that are words of their own: "new", "public"
 /// and "class" are three for Java. [`has_code_punctuation`] is what rejects it.
 fn contains_token(haystack: &str, needle: &str) -> bool {
-    let boundary = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric() && c != '_');
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let boundary = |c: Option<char>| c.is_none_or(|c| !is_word(c));
+    let check_start = needle.chars().next().is_some_and(is_word);
+    let check_end = needle.chars().next_back().is_some_and(is_word);
     let mut from = 0;
     while let Some(idx) = haystack[from..].find(needle) {
         let start = from + idx;
         let end = start + needle.len();
         let before = haystack[..start].chars().next_back();
         let after = haystack[end..].chars().next();
-        // Punctuation-only needles ("=>", "::") carry their own boundaries.
-        let needs_boundary = needle.chars().next().is_some_and(char::is_alphanumeric);
-        if !needs_boundary || (boundary(before) && boundary(after)) {
+        if (!check_start || boundary(before)) && (!check_end || boundary(after)) {
             return true;
         }
         from = end;
@@ -165,7 +195,21 @@ fn has_code_punctuation(sample: &str) -> bool {
 /// `whole` is the text that `sample` begins: the bracket that closes a document
 /// is at the end of it, however long it is.
 fn looks_like_json(sample: &str, whole: &str) -> bool {
-    sample.starts_with(['{', '[']) && whole.trim_end().ends_with(['}', ']']) && sample.contains("\":")
+    let end = whole.trim_end();
+    let paired = (sample.starts_with('{') && end.ends_with('}'))
+        || (sample.starts_with('[') && end.ends_with(']'));
+    if !paired || !sample.contains("\":") {
+        return false;
+    }
+    // Check the first non-whitespace token inside the outer container so
+    // prose (`[Note: "hi": bye]`) and JS/Rust blocks (`{ const x = {"a": 1}; }`)
+    // are not mistaken for JSON.
+    let inner = sample[1..].trim_start();
+    if sample.starts_with('{') {
+        inner.starts_with('"') || inner.starts_with('}')
+    } else {
+        inner.starts_with(['{', '[', '"', ']'])
+    }
 }
 
 /// Tokens that are common in the language. Kept small on purpose, because many
@@ -307,5 +351,18 @@ mod tests {
         text.push_str(&"x".repeat(MAX_SAMPLE_BYTES * 2));
 
         assert_eq!(detect(&text), Some("rs"));
+    }
+
+    #[test]
+    fn edge_cases_in_tokens_shebangs_json_html_and_ruby() {
+        assert_eq!(detect("[Note: he said \"hello\": then left]"), None);
+        assert_eq!(detect("@@ note: revisit later\n"), None);
+        assert_eq!(detect("<!doctype html><html><body>hi</body></html>"), Some("html"));
+        assert_eq!(detect("#!/Users/pythonista/bin/ruby\nputs 1\n"), Some("rb"));
+        assert_eq!(detect("module Greeter\n  def greet\n    puts name\n  end\nend\n"), Some("rb"));
+        assert!(super::contains_token("Vec<u8>", "Vec<"));
+        assert!(super::contains_token("print(x)", "print("));
+        assert!(!super::contains_token("&string", "&str"));
+        assert!(!super::contains_token("my__init__x", "__init__"));
     }
 }

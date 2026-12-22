@@ -136,9 +136,9 @@ fn key_for(path: &Path) -> Option<TargetKey> {
 /// well, so replacing the link itself still requests a reload.
 fn event_keys_for(path: &Path, source_key: &TargetKey) -> Vec<TargetKey> {
     let mut keys = vec![source_key.clone()];
-    let is_link = std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink());
-    if !is_link
-        && let Some(stored_key) = path.canonicalize().ok().and_then(|stored| key_for(&stored))
+    let meta = std::fs::symlink_metadata(path).ok();
+    let is_link = meta.as_ref().is_some_and(|metadata| metadata.file_type().is_symlink());
+    if let Some(stored_key) = stored_entry_key(path, source_key, meta.as_ref(), is_link)
         && stored_key != *source_key
     {
         // On a disk that ignores case, or how an accent is written, the name in the
@@ -171,6 +171,50 @@ fn event_keys_for(path: &Path, source_key: &TargetKey) -> Vec<TargetKey> {
         }
     }
     keys
+}
+
+/// Find the entry's stored directory spelling on case-insensitive or
+/// normalization-insensitive volumes, for both regular files and symlinks (and
+/// Linux casefold/vfat mounts where `canonicalize` keeps the typed spelling).
+fn stored_entry_key(
+    path: &Path,
+    source_key: &TargetKey,
+    meta: Option<&std::fs::Metadata>,
+    is_link: bool,
+) -> Option<TargetKey> {
+    if !is_link
+        && let Some(stored_key) = path.canonicalize().ok().and_then(|stored| key_for(&stored))
+        && stored_key != *source_key
+    {
+        return Some(stored_key);
+    }
+    // Check directory entries when `canonicalize` either cannot be used
+    // (symlinks) or preserved the typed spelling (Linux vfat/casefold).
+    #[cfg(unix)]
+    if let Some(meta) = meta {
+        use std::os::unix::fs::MetadataExt as _;
+        let (dev, ino) = (meta.dev(), meta.ino());
+        let dir = &source_key.0;
+        let Ok(entries) = std::fs::read_dir(dir) else { return None };
+        let mut exact_present = false;
+        let mut same_inode = None;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name == source_key.1 {
+                exact_present = true;
+                break;
+            }
+            if entry.path().symlink_metadata().is_ok_and(|m| m.dev() == dev && m.ino() == ino)
+                && same_inode.is_none()
+            {
+                same_inode = Some((dir.clone(), name));
+            }
+        }
+        if !exact_present {
+            return same_inode;
+        }
+    }
+    None
 }
 
 /// Keep each file symlink in the chain so retargeting an intermediate link
@@ -409,8 +453,10 @@ impl FileWatcher {
     }
 
     fn register_dirs(&mut self, dirs: &[PathBuf]) -> notify::Result<()> {
+        let mut bound_new = false;
         for (index, dir) in dirs.iter().enumerate() {
             let watch = self.dirs.entry(dir.clone()).or_default();
+            let was_unbound = watch.identity.is_none();
             if let Err(error) = watch.bind(&mut self.inner, dir) {
                 if watch.users == 0 {
                     self.dirs.remove(dir);
@@ -418,20 +464,39 @@ impl FileWatcher {
                 self.release_dirs(&dirs[..index]);
                 return Err(error);
             }
+            bound_new |= was_unbound;
             watch.users += 1;
+        }
+        // notify 8's FSEvents backend restarts its whole stream from "now"
+        // whenever a watch is added or removed, so a concurrent save on an
+        // already-watched file could fall in that gap.
+        if cfg!(target_os = "macos") && bound_new {
+            self.mark_existing_targets_changed();
         }
         Ok(())
     }
 
     fn release_dirs(&mut self, dirs: &[PathBuf]) {
+        let mut unbound_any = false;
         for dir in dirs {
             if let Some(watch) = self.dirs.get_mut(dir) {
                 watch.users -= 1;
                 if watch.users == 0 {
+                    unbound_any |= watch.identity.is_some();
                     watch.unbind(&mut self.inner, dir, &self.pending);
                     self.dirs.remove(dir);
                 }
             }
+        }
+        if cfg!(target_os = "macos") && unbound_any {
+            self.mark_existing_targets_changed();
+        }
+    }
+
+    fn mark_existing_targets_changed(&self) {
+        let keys: Vec<TargetKey> = self.targets.keys().cloned().collect();
+        if !keys.is_empty() {
+            lock(&self.pending).mark_changed(&keys);
         }
     }
 
@@ -440,7 +505,17 @@ impl FileWatcher {
             return Ok(());
         };
         let old_event_keys = target.event_keys.clone();
-        let event_keys = event_keys_for(&target.path, key);
+        let mut event_keys = event_keys_for(&target.path, key);
+        // While a file is briefly absent (e.g. deleted and recreated by a build),
+        // retain previously discovered spellings from the same folder so events
+        // naming the stored case still match when it comes back.
+        if std::fs::symlink_metadata(&target.path).is_err() {
+            for old_key in &old_event_keys {
+                if old_key.0 == key.0 && !event_keys.contains(old_key) {
+                    event_keys.push(old_key.clone());
+                }
+            }
+        }
         if event_keys == old_event_keys {
             return Ok(());
         }
@@ -494,12 +569,30 @@ impl FileWatcher {
     /// except when the OS had already dropped it because the directory was
     /// deleted, which is the state being asked for anyway.
     pub fn unwatch(&mut self, path: &Path) {
-        let original = self.targets.iter()
-            .find_map(|(key, target)| (target.path == path).then(|| key.clone()));
-        let Some(key) = original.or_else(|| key_for(path)) else {
+        let Some(key) = self.find_target_key(path) else {
             return;
         };
         self.remove_target(&key);
+    }
+
+    fn find_target_key(&self, path: &Path) -> Option<TargetKey> {
+        if let Some(key) = self.targets.iter().find_map(|(key, target)| (target.path == path).then(|| key.clone())) {
+            return Some(key);
+        }
+        let lookup = key_for(path)?;
+        if self.targets.contains_key(&lookup) {
+            return Some(lookup);
+        }
+        // Match another case/normalization spelling of the same watched entry.
+        let event_targets = lock(&self.event_targets);
+        for candidate in event_keys_for(path, &lookup) {
+            if let Some(watched) = event_targets.get(&candidate)
+                && let Some(key) = watched.iter().find(|key| key.0 == lookup.0 && self.targets.contains_key(*key))
+            {
+                return Some(key.clone());
+            }
+        }
+        None
     }
 
     fn remove_target(&mut self, key: &TargetKey) {
@@ -532,6 +625,32 @@ impl FileWatcher {
                 let targets = lock(&self.event_targets);
                 lock(&self.pending).lost_directory(dir, &targets);
             }
+        }
+        // A symlinked parent directory (e.g. `current -> releases/1` switched
+        // to `releases/2`) changes where a watched path resolves even though
+        // `releases/1` still exists with the same identity.
+        let mut retargeted = Vec::new();
+        let mut stale_chains = Vec::new();
+        for (key, target) in &self.targets {
+            if key_for(&target.path).as_ref() != Some(key) {
+                retargeted.push((key.clone(), target.path.clone()));
+            } else if std::fs::symlink_metadata(&target.path).is_ok_and(|m| m.file_type().is_symlink())
+                && event_keys_for(&target.path, key) != target.event_keys
+            {
+                stale_chains.push(key.clone());
+            }
+        }
+        for (old_key, path) in retargeted {
+            if self.watch(&path).is_ok()
+                && let Some(new_key) = key_for(&path)
+            {
+                lock(&self.pending).mark_changed(&[new_key]);
+            } else {
+                lock(&self.pending).mark_changed(&[old_key]);
+            }
+        }
+        if !stale_chains.is_empty() {
+            lock(&self.pending).mark_changed(&stale_chains);
         }
     }
 
@@ -593,14 +712,19 @@ impl FileWatcher {
     /// in which events would silently stop arriving. Calling [`Self::watch`]
     /// again for such a path is how it is retried.
     pub fn is_watching(&self, path: &Path) -> bool {
-        key_for(path)
-            .filter(|key| !self.failed_targets.contains(key))
-            .and_then(|key| self.targets.get(&key))
-            .is_some_and(|target| {
-                target.event_keys.iter().all(|(dir, _)| {
+        let Some(key) = self.find_target_key(path) else {
+            return false;
+        };
+        if self.failed_targets.contains(&key) {
+            return false;
+        }
+        self.targets.get(&key).is_some_and(|target| {
+            // Confirm a symlinked parent hasn't moved away from the watched dir.
+            key_for(path).as_ref().is_none_or(|current| current.0 == key.0)
+                && target.event_keys.iter().all(|(dir, _)| {
                     self.dirs.get(dir).is_some_and(|watch| watch.identity.is_some())
                 })
-            })
+        })
     }
 
     /// Everything currently registered, as the caller originally named it.

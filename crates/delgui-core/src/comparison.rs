@@ -178,12 +178,19 @@ pub fn compare(
 fn draw(delta: &Delta, patch: &[u8], opts: &Options, cancel: &Cancel) -> Result<Rendering, DeltaError> {
     let panicked = match delta.render_patch_reporting(patch, opts, cancel) {
         Err(error @ DeltaError::Refused { code: Some(PANICKED), .. }) => error,
+        Err(DeltaError::Refused { code: None, message }) if message.contains("panicked at") => {
+            DeltaError::Refused { code: None, message }
+        }
         done => return done,
     };
+    if opts.syntax_theme.as_deref().is_some_and(|theme| theme.eq_ignore_ascii_case("none")) {
+        return Err(panicked);
+    }
     let plain = Options { syntax_theme: Some("none".into()), ..opts.clone() };
     match delta.render_patch_reporting(patch, &plain, cancel) {
         Ok(mut rendering) => {
             rendering.warnings.insert(0, WITHOUT_SYNTAX.into());
+            rendering.warnings.truncate(crate::delta::MAX_WARNINGS);
             Ok(rendering)
         }
         Err(DeltaError::Cancelled) => Err(DeltaError::Cancelled),
@@ -210,7 +217,14 @@ impl std::fmt::Display for HunksError {
     }
 }
 
-impl std::error::Error for HunksError {}
+impl std::error::Error for HunksError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Git(error) => Some(error),
+            Self::Unverified => None,
+        }
+    }
+}
 
 impl From<DeltaError> for HunksError {
     fn from(error: DeltaError) -> Self {
