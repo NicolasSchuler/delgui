@@ -13,9 +13,8 @@ use egui::{
     epaint, Color32, Context, Event, EventFilter, FontId, Galley, Id, Key, Modifiers,
     Rect, Response, Sense, Stroke, Ui, UiBuilder, Vec2, WidgetInfo, WidgetType,
 };
-use unicode_width::UnicodeWidthStr;
 
-use crate::grid::{self, Cells, Edge, Mark, MarkKind};
+use crate::grid::{self, Cells, Mark, MarkKind};
 use crate::theme::Tokens;
 
 /// Resolve delta's colours against a palette.
@@ -834,7 +833,7 @@ impl PreparedLayout {
             for (n, line) in rows.iter().enumerate() {
                 let row = row_text(line, &mut scratch);
                 for columns in &halves {
-                    let Some(text) = broken_off(row, columns) else { continue };
+                    let Some(text) = broken_off(line, row, columns) else { continue };
                     let further = query.char_indices().skip(1).find_map(|(at, _)| {
                         let (start, rest) = query.split_at(at);
                         if text.ends_with(start) { goes_on(&rows[n + 1..], columns, rest) } else { None }
@@ -861,11 +860,10 @@ impl PreparedLayout {
 
     /// The columns of a row that the `n`th match of `query` in it takes.
     pub fn columns_of_match(&self, row: usize, query: &str, n: usize) -> Option<Range<usize>> {
+        let line = self.rows().get(row)?;
         let mut scratch = String::new();
-        let text = row_text(self.rows().get(row)?, &mut scratch);
-        let (at, found) = text.match_indices(query).nth(n)?;
-        let start = text[..at].width();
-        Some(start..start + found.width())
+        let (at, found) = row_text(line, &mut scratch).match_indices(query).nth(n)?;
+        Some(grid::columns_before(texts(line), at)..grid::columns_before(texts(line), at + found.len()))
     }
 
     /// How tall the whole diff is drawn, control rows included.
@@ -1156,35 +1154,41 @@ fn join_rows(rows: &[Line]) -> String {
     out
 }
 
-/// What a row has in these columns.
-fn in_columns<'a>(row: &'a str, columns: &Range<usize>) -> &'a str {
-    &row[grid::byte_at(row, columns.start)..grid::byte_at(row, columns.end)]
+/// The texts of a row's spans. delta has measured each of them by itself.
+fn texts(line: &Line) -> impl Iterator<Item = &str> {
+    line.spans.iter().map(|span| span.text.as_str())
+}
+
+/// What a row has in these columns, and whether it fills them.
+fn in_columns<'a>(line: &Line, row: &'a str, columns: &Range<usize>) -> (&'a str, bool) {
+    let [(start, first), (end, last)] = [columns.start, columns.end].map(|column| grid::character_at(row, texts(line), column));
+    (&row[start..end], (first..last) == *columns)
 }
 
 /// The text that a row has in these columns, without the mark at its end, if delta broke the
 /// line there.
-fn broken_off<'a>(row: &'a str, columns: &Range<usize>) -> Option<&'a str> {
-    let text = in_columns(row, columns);
+fn broken_off<'a>(line: &Line, row: &'a str, columns: &Range<usize>) -> Option<&'a str> {
+    let (text, is_full) = in_columns(line, row, columns);
     // A wide character that had no room left a space behind the mark.
     let marked = text.strip_suffix(' ').unwrap_or(text);
     // An arrow ends a line that is cut off. Nothing of it follows.
     let mark = marked.chars().next_back().filter(|mark| !mark.is_alphanumeric() && !matches!(mark, ' ' | '→'))?;
-    (text.width() == columns.len()).then(|| &marked[..marked.len() - mark.len_utf8()])
+    is_full.then(|| &marked[..marked.len() - mark.len_utf8()])
 }
 
 /// How many of the rows `below` a match takes that goes on with `rest` in these columns.
 fn goes_on(below: &[Line], columns: &Range<usize>, rest: &str) -> Option<usize> {
-    let (row, below) = below.split_first()?;
+    let (line, below) = below.split_first()?;
     let mut scratch = String::new();
-    let row = row_text(row, &mut scratch);
-    let text = in_columns(row, columns);
+    let row = row_text(line, &mut scratch);
+    let (text, _) = in_columns(line, row, columns);
     // delta sets a short end of a line to the right, behind spaces and a mark.
     let end = text.strip_prefix(' ')
         .and_then(|end| end.trim_start_matches(' ').strip_prefix(|mark: char| !mark.is_alphanumeric()));
     if text.starts_with(rest) || end.is_some_and(|end| end.starts_with(rest)) {
         return Some(1);
     }
-    goes_on(below, columns, rest.strip_prefix(broken_off(row, columns)?)?).map(|further| further + 1)
+    goes_on(below, columns, rest.strip_prefix(broken_off(line, row, columns)?)?).map(|further| further + 1)
 }
 
 /// The line each match starts on, counting from the start of `text`: what
@@ -1329,12 +1333,14 @@ fn shape_chunk(
         ..Default::default()
     };
     let mut marks: Vec<Mark> = Vec::new();
+    let mut cuts = Vec::with_capacity(rows.len());
 
     for (row, line) in rows.iter().enumerate() {
         if row > 0 {
             job.append("\n", 0.0, plain.clone());
         }
-        let mut from = Edge::default();
+        let mut spans = Vec::with_capacity(line.spans.len());
+        let mut from = 0;
         let mut mark = |kind, from, to, color| {
             let mark = Mark { row, kind, from, to, color };
             match marks.last_mut() {
@@ -1348,20 +1354,18 @@ fn shape_chunk(
         // a file link can name the /dev/fd pipe used to feed Git a snapshot.
         for span in &line.spans {
             let mut format = format_for(&span.style, font.clone(), palette, line_height);
-            let to = Edge {
-                chars: from.chars + span.text.chars().count(),
-                columns: from.columns + span.text.width(),
-            };
+            let to = from + span.text.chars().count();
             // epaint would start and end these at the characters' pictures.
             mark(MarkKind::Background, from, Some(to), std::mem::take(&mut format.background));
             mark(MarkKind::Underline, from, Some(to), std::mem::take(&mut format.underline).color);
             mark(MarkKind::Strikethrough, from, Some(to), std::mem::take(&mut format.strikethrough).color);
-            grid::append(&mut job, &span.text, &format);
+            spans.push((span.text.as_str(), format));
             from = to;
         }
         if let Some(bg) = line.fill_to_eol {
             mark(MarkKind::Background, from, None, palette.resolve(bg));
         }
+        cuts.push(grid::append(&mut job, &spans, line_height));
     }
 
     let pixels_per_point = ctx.pixels_per_point();
@@ -1371,15 +1375,11 @@ fn shape_chunk(
         // so that every one of them had to be copied before it is changed.
         let mut galley = epaint::text::layout(fonts.fonts, pixels_per_point, Arc::new(job));
         let mut marks = marks.as_slice();
-        let mut scratch = String::new();
-        for (index, (placed, line)) in galley.rows.iter_mut().zip(rows).enumerate() {
+        for (index, (placed, cut)) in galley.rows.iter_mut().zip(&cuts).enumerate() {
             let row = Arc::make_mut(&mut placed.row);
-            let text = row_text(line, &mut scratch);
-            if !grid::is_plain(text) {
-                cells.place(row, text);
-            }
+            let places = cut.as_ref().map(|cut| cells.place(row, &galley.job, cut)).unwrap_or_default();
             let own = marks.iter().take_while(|mark| mark.row == index).count();
-            cells.paint(row, &marks[..own]);
+            cells.paint(row, &marks[..own], &places);
             marks = &marks[own..];
         }
         grid::remeasure(&mut galley);

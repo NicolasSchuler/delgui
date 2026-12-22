@@ -146,6 +146,28 @@ fn a_diff_is_searched_in_the_columns_it_was_drawn_with() {
     assert_eq!(search(&app), places);
 }
 
+/// delta marks only what makes the heart an emoji, and measures each part by itself. That moves
+/// the right half, where it has broken the line.
+#[test]
+fn a_broken_line_is_found_beside_a_character_that_is_marked_in_part() {
+    let text = |letters: &[char]| letters.iter().collect::<String>();
+    let (same, more) = (text(&letters(1, 0, 30)), letters(1, 300, 30));
+    let layout = Layout { line_numbers: true, formats: OWN, width: 716.0 };
+    let app = app_with_lines(&format!("❤\u{fe0f} {same}"), &format!("❤ {same} {}", text(&more)), layout);
+    let (prepared, diff, options) = (app.prepared.as_ref().unwrap(), app.shown_diff().unwrap(), app.effective_options());
+    assert!(diff.lines.iter().flat_map(|line| &line.spans).any(|span| span.text.starts_with('\u{fe0f}')), "it is marked in part");
+    let drawn = rows(diff);
+    let row_of = |letter: char| drawn.iter().position(|row| row.contains(letter)).unwrap();
+    let mut broken = 0;
+    for two in more.windows(2) {
+        let places = Matches::of(&text(two), prepared, diff, &options).places;
+        let shown = row_of(two[0])..row_of(two[1]) + 1;
+        broken += usize::from(shown.len() == 2);
+        assert_eq!(places, [diff_view::Match { rows: shown, cut_off: false }], "{two:?} in {drawn:#?}");
+    }
+    assert!(broken > 0, "the line is broken between two of these letters: {drawn:#?}");
+}
+
 /// No letter is twice in these lines, so the rows show where every one of them is drawn, and with
 /// it where a match has to begin and to end.
 fn finds_every_piece(layouts: &[Layout; 2]) {

@@ -767,11 +767,17 @@ for a character shows in where it puts the `│` after it:
 | Latin, Greek, Cyrillic, Hebrew and Thai letters, half-width `ｱ`, `→ ① ★ ± ❤` | 1 |
 | Chinese, Japanese and Korean characters, full-width signs, most emoji | 2 |
 | accents, vowel signs, joiners, U+200B, U+FEFF | 0 |
-| a sequence: `👍🏽`, `👨‍👩‍👧`, `🇩🇪`, `1️⃣`, `❤️` | 2 in all |
+| a sequence: `👍🏽`, `👨‍👩‍👧`, `🏃‍♀️`, `🇩🇪`, `1️⃣`, `❤️` | 2 in all |
 
 These are the numbers of the `unicode-width` crate, which the app uses as well. The oldest delta that
 is supported was not tried: 0.18.2 is built with an older version of that crate, which should count
 the parts of a sequence one by one.
+
+**delta measures each span by itself.** A highlight that covers a part of a sequence makes the line
+wider or narrower than its text is. Where `👩‍💻` has become `👨‍💻`, only the first of its two emoji is
+marked, and each counts for itself: 4 columns. Where `✔️` has become `✖️`, the mark ends before the
+invisible character that makes it an emoji: 1 column. So a column can only be found with the spans,
+not in the text of a row alone.
 
 **Hardly any font keeps to that.** The bundled `😀` is 2.11 columns wide, `★` is 1.66, and a character
 that no font has is a box of its own width. Of the CJK fonts in §14 only the one made for terminals is
@@ -782,13 +788,25 @@ moves each piece of it to its columns: the glyph, its picture and its box, which
 drag and *Copy* go by. The piece is one character with its accents, a whole emoji sequence, or a word
 of a script whose letters are joined or stacked. So ligatures, accents and Arabic stay as the shaper
 made them, which a layout with one piece of text per cell would lose. What is too wide for its
-columns is drawn smaller. A row of plain ASCII is on its columns already and is not looked at.
+columns is drawn smaller.
 
-Two habits of epaint matter for that. It finds a character by the number of its glyph, and keeps that
-true for a ligature by adding empty glyphs. But it makes *more* glyphs than characters for a
-right-to-left word, and for a letter that a font only has in parts (62 of them in Hack, `ạ` for one),
-so the surplus is taken out again. And it shapes a section of text in one direction, which turned a
-number next to a Hebrew word round with it. So each such word is a section of its own.
+A row of plain ASCII is on its columns already and is not looked at, up to 1,000 characters. epaint
+adds up their widths and rounds each sum, and over a long stretch always to the same side: at 11 pt
+and 1× the end of 30,000 characters stood 43 px too far right, more than six columns. In longer rows
+every 20 characters are moved to their columns.
+
+**epaint finds a character by the number of its glyph.** For a ligature it adds empty glyphs, which
+keeps that true, but there are more of them than characters in a word that runs from right to left,
+and in a letter that a font only has in parts: 62 of them in Hack, `ạ` for one, and `ำ` in many Thai
+fonts. A font without a space gives a joiner none at all. One glyph too many or too few, and all
+characters behind it are found in the wrong place. So `Cells::place` leaves exactly one for each. For
+that it has to know which section of the text a glyph belongs to, and epaint does not say. But it does
+keep the line height, so each section of such a row gets one that differs in the last bits.
+
+**The first letter of a section decides its direction.** A number next to a Hebrew word was turned
+round with it, so each such word is a section of its own. So is every sign of these scripts that stands
+outside of a word, a vowel point or the invisible Arabic letter mark, and every Arabic digit: numbers
+run from left to right in Arabic as well.
 
 **Lines and colours belong to the cell as well.** At 12.5 pt Hack draws `│` 14.6 pt tall in a row of
 17, so every rule had a gap in each row. The 80 box-drawing characters that consist of plain lines are
@@ -805,6 +823,13 @@ line that egui had not seen before. Release build, fastest of 60 passes, a load 
 | ASCII, one panel | 2.3 ms | 1.8 ms |
 | ASCII, side by side | 2.6 ms | 2.2 ms |
 | Japanese and an emoji in one half | 2.7 ms | 2.5 ms |
+
+Two things are not in that table: that each span is measured by itself, and that each character has
+exactly one glyph. They take 3 % more instructions in rows like the lower two, 4 % in rows of CJK
+characters and none in rows of ASCII. A row of 6,000 plain characters, which has to be moved to its
+columns too, takes 12 % more. That is the fewest of 6 rounds, with both versions in one test binary at
+opt-level 3: the computer was too busy to go by the time. Counted in cycles, which vary more, rows of
+6,000 CJK characters took 15 to 22 % more.
 
 A chunk no longer goes through egui's galley cache, which would keep a second copy of rows that are
 changed after shaping. The chunk is its own cache (§21).

@@ -135,6 +135,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   leaves code almost invisible when it comes from your gitconfig or `BAT_THEME`.
 - Chinese, Japanese and Korean text, emoji and accents no longer push the rest of a line out of
   its columns. A tab is as wide in the panels as in the diff.
+- A Hebrew or Arabic word is no longer drawn backwards in a line of other text, and neither is what
+  follows one at the beginning of a line.
 - Find finds text that goes on in the next row, and text with a tab. In one column it also scrolls
   to the side, to a match far along a long line. When the text is in the part of a line that is
   cut off, Find says so and goes to that difference.

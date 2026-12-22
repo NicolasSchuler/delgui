@@ -135,3 +135,95 @@ fn a_drag_over_wide_characters_copies_the_ones_it_passes() {
         .collect();
     assert_eq!(coloured.iter().map(|x| x.round() - before).collect::<Vec<_>>(), [2.0, 9.0, 2.0, 9.0], "{coloured:?}");
 }
+
+/// Changes inside of what a reader sees as one character, or as one word. delta
+/// marks only the part that differs, and measures it by itself.
+const CUT: [(&str, &str); 16] = [
+    ("a 👩\u{200d}💻 at work", "a 👨\u{200d}💻 at work"),
+    ("she 🏃\u{200d}♀\u{fe0f} runs", "she 🏃\u{200d}♂\u{fe0f} runs"),
+    ("thumbs 👍🏽 up", "thumbs 👍🏿 up"),
+    ("peace ✌🏻 out", "peace ✌🏿 out"),
+    ("state ✔\u{fe0f} done", "state ✖\u{fe0f} done"),
+    ("step 1\u{fe0f}\u{20e3} of", "step 2\u{fe0f}\u{20e3} of"),
+    ("love ❤ it", "love ❤\u{fe0f} it"),
+    ("flag 🇩🇪 here", "flag 🇩🇰 here"),
+    ("cafe\u{301} open", "cafe\u{300} open"),
+    ("wood \u{E44}\u{E21}\u{E49} here", "wood \u{E44}\u{E21}\u{E48} here"),
+    ("no \u{644}\u{627} yes", "no \u{644}\u{64A} yes"),
+    ("year \u{662}\u{660}\u{662}\u{664} ends", "year \u{662}\u{660}\u{662}\u{665} ends"),
+    ("said \u{5E9}\u{5B8}\u{5DC}\u{5D5}\u{5B9}\u{5DD} ok", "said \u{5E9}\u{5B7}\u{5DC}\u{5D5}\u{5B9}\u{5DF} ok"),
+    // Signs that stand alone.
+    ("read \u{631}\u{64A}\u{628} \u{6DB} \u{641}\u{64A}\u{647} on", "read \u{631}\u{64A}\u{628} \u{6DA} \u{641}\u{64A}\u{647} on"),
+    ("price \u{61C}-\u{665}\u{660} \u{631}\u{64A}\u{627}\u{644} each", "price \u{61C}-\u{666}\u{660} \u{631}\u{64A}\u{627}\u{644} each"),
+    ("\u{FEFF}\u{5E9}\u{5DC}\u{5D5}\u{5DD} hello", "\u{FEFF}\u{5E9}\u{5DC}\u{5D5}\u{5DF} hello"),
+];
+
+/// `│` stands at the same places on every row, whatever delta has marked before it, and
+/// also where it has broken a line. Only a character that is marked in part must not be
+/// in such a line, because delta 0.25 fails on that.
+#[test]
+fn a_change_inside_a_character_leaves_the_other_half_in_its_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = |side: fn(&(&'static str, &'static str)) -> &'static str, number: usize| {
+        let short = CUT.iter().map(|pair| format!("{}\n", side(pair)));
+        let long = CUT.iter().map(|(old, _)| format!("{old} {old}, and so on until {old} and {number}\n"));
+        short.chain(["the same\n".to_owned()]).chain(long).collect::<String>()
+    };
+    let files = [file(dir.path(), "a.txt", &text(|pair| pair.0, 1)), file(dir.path(), "b.txt", &text(|pair| pair.1, 2))];
+    for (marked, width) in [(r"\w+", 1240.0), (".", 1240.0), (r"\w+", 740.0), (".", 748.0), (".", 756.0)] {
+        let settings = Settings { side_by_side: true, ..plain() };
+        let mut window = open_sized(Vec2::new(width, 1600.0), settings, Launch { files: files.to_vec(), ..Launch::default() });
+        let app = window.state_mut();
+        app.preferences.gitconfig.settings.insert("word-diff-regex".into(), marked.into());
+        app.preferences.settings.inherit_gitconfig = true;
+        settle(&mut window);
+        let (_, diff) = drawn(&window, "thumbs").into_iter().find(|(_, galley)| galley.text().contains('│')).expect("the diff");
+        let texts: Vec<&str> = diff.text().split('\n').collect();
+        let broken = texts.iter().any(|text| text.contains('↵'));
+        assert_eq!(broken, width < 1000.0, "{}", diff.text());
+        let rules = |row: &egui::epaint::text::Row| -> Vec<f32> {
+            row.glyphs.iter().filter(|glyph| glyph.chr == '│').map(|glyph| glyph.pos.x).collect()
+        };
+        let first = rules(&diff.rows[0]);
+        assert_eq!(first.len(), 4, "{}", diff.text());
+        for (row, text) in diff.rows.iter().zip(texts) {
+            assert_eq!(row.glyphs.len(), text.chars().count(), "{text:?}");
+            assert_eq!(rules(row), first, "{text:?} in a window of {width}, marked by {marked}");
+        }
+    }
+}
+
+/// The part that delta has marked has a colour of its own, and that lies over the
+/// character it is a part of.
+#[test]
+fn a_change_inside_a_character_is_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = |side: fn(&(&'static str, &'static str)) -> &'static str| CUT.iter().map(|pair| format!("{}\n", side(pair))).collect::<String>();
+    let files = [file(dir.path(), "a.txt", &text(|pair| pair.0)), file(dir.path(), "b.txt", &text(|pair| pair.1))];
+    for side_by_side in [false, true] {
+        let settings = Settings { side_by_side, ..plain() };
+        let mut window = open(settings, Launch { files: files.to_vec(), ..Launch::default() });
+        let app = window.state_mut();
+        app.preferences.gitconfig.settings.insert("word-diff-regex".into(), ".".into());
+        app.preferences.settings.inherit_gitconfig = true;
+        settle(&mut window);
+        let column = column(&window);
+        let diffs = drawn(&window, "thumbs");
+        for (old, new) in CUT {
+            let row = diffs.iter().filter(|(_, galley)| galley.text().contains("cafe") && galley.text().contains(new) && galley.text().contains(old))
+                .flat_map(|(_, galley)| galley.rows.iter().zip(galley.text().split('\n')))
+                .find_map(|(row, text)| Some((row, text[..text.find(new)?].chars().count())));
+            let Some((row, before)) = row else { panic!("{new:?} is not in the diff") };
+            let behind = |index: usize| {
+                let x = row.glyphs[before + index].pos.x + column / 2.0;
+                let mesh = &row.visuals.mesh;
+                mesh.indices[..row.visuals.glyph_index_start].chunks(6).rev().map(|quad| [quad[0], quad[1], quad[2]].map(|index| mesh.vertices[index as usize]))
+                    .find(|quad| quad.iter().any(|vertex| vertex.pos.x <= x) && quad.iter().any(|vertex| vertex.pos.x > x))
+                    .map(|quad| quad[0].color)
+            };
+            let line = behind(0);
+            assert!(line.is_some(), "{new:?} is not on the colour of a new line");
+            assert!((0..new.chars().count()).any(|index| behind(index) != line), "nothing shows what has changed in {new:?}");
+        }
+    }
+}

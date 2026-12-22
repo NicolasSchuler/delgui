@@ -156,11 +156,17 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
 - **The app keeps delta's columns, not the font.** delta pads the left half of a side-by-side diff
   by the columns it counts, two for `中` and none for an accent, and hardly any font draws them that
   wide. So `grid::Cells` moves the characters of a shaped row to their columns, and draws colours,
-  underlines and box-drawing lines from column to column. Selecting, copying and pointing go by the
-  boxes of the glyphs, and epaint finds a character by the number of its glyph, so whatever moves a
-  character has to keep both right. A row of plain ASCII is on its columns already and is left
-  alone, which is what keeps shaping cheap. The panels are drawn by egui, with one thing in common:
-  a tab is as wide as `Options::tab_width` says. `research.md` §23 has the measurements.
+  underlines and box-drawing lines from column to column. delta measures every span by itself, and a
+  highlight can end inside an emoji, so whoever looks for a column needs the spans as well as the
+  text. A row of plain ASCII is on its columns already, up to a length where epaint's rounding shows,
+  and is left alone, which is what keeps shaping cheap. The panels are drawn by egui, with one thing
+  in common: a tab is as wide as `Options::tab_width` says. `research.md` §23 has the measurements.
+- **A row has one glyph for each of its characters, from left to right.** Selecting, copying and
+  pointing go by the boxes of the glyphs, and epaint finds a character by the number of its glyph. A
+  font can make more of them or none, and in a word that runs from right to left they stand in the
+  opposite order. So what `grid::append` hands to the shaper is cut in such a way that
+  `Cells::place` can tell which glyphs are whose, and it makes up what is missing. A stray vowel
+  sign, a joiner or a byte order mark is a character like any other there.
 - **The core owns the diff step for every render.** delta's two-file mode shells out to
   `git diff --no-index` itself, so `Delta::diff` runs that step and `Delta::render_patch` pipes the
   same bytes back in to be drawn. The two are byte-identical — `research.md` §7 and §15 measured
