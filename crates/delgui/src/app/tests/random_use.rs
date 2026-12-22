@@ -14,10 +14,10 @@ use super::window::{Window, drop_at, file, open_sized, plain};
 use super::*;
 use crate::desktop::answers;
 
-struct Random(u64);
+pub(super) struct Random(u64);
 
 impl Random {
-    fn new(seed: u64) -> Self {
+    pub(super) fn new(seed: u64) -> Self {
         Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
     }
 
@@ -28,7 +28,7 @@ impl Random {
         self.0
     }
 
-    fn below(&mut self, end: usize) -> usize {
+    pub(super) fn below(&mut self, end: usize) -> usize {
         (self.next() % end as u64) as usize
     }
 
@@ -42,15 +42,21 @@ const TEXTS: [&str; 7] = [
     "", "\n", "no newline at the end", "one\r\ntwo\r\n", "ä€😀 wide\n\ttab\n\u{202e}bidi\n",
 ];
 
-#[test]
-fn random_use_never_breaks_the_window() {
+/// The seeds and the number of steps to run with.
+pub(super) fn runs() -> (Range<u64>, usize) {
     let read = |name: &str| std::env::var(name).ok();
     let steps = read("DELGUI_RANDOM_STEPS").map_or(80, |steps| steps.parse().expect("a number of steps"));
-    let (first, last) = read("DELGUI_RANDOM_SEEDS").map_or((1, 4), |seeds| {
+    let seeds = read("DELGUI_RANDOM_SEEDS").map_or(1..4, |seeds| {
         let (first, last) = seeds.split_once("..").expect("seeds as FIRST..LAST");
-        (first.parse().unwrap(), last.parse().unwrap())
+        first.parse().unwrap()..last.parse().unwrap()
     });
-    for seed in first..last {
+    (seeds, steps)
+}
+
+#[test]
+fn random_use_never_breaks_the_window() {
+    let (seeds, steps) = runs();
+    for seed in seeds {
         use_at_random(seed, steps);
     }
 }
@@ -142,7 +148,7 @@ fn use_at_random(seed: u64, steps: usize) {
     }
 }
 
-fn press_any_control(window: &mut Window, random: &mut Random) -> String {
+pub(super) fn press_any_control(window: &mut Window, random: &mut Random) -> String {
     use egui::accesskit::Role;
     let controls: Vec<(String, egui::Pos2)> = window.get_all_by(|_| true).filter_map(|node| {
         let control = node.accesskit_node();

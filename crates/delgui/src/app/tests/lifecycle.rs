@@ -180,19 +180,21 @@ fn a_hidden_close_of_a_git_merge_asks_and_reports_the_current_resolution() {
     }
 }
 
-/// "Save unchanged result?" takes the quit prompt's place, and cancelled a
-/// close for itself only in a frame where it was drawn.
+/// The question before a save takes the quit prompt's place, and cancels a close
+/// for itself only in a frame where it is drawn.
 #[test]
-fn a_hidden_close_during_seed_confirmation_is_held() {
+fn a_hidden_close_during_the_question_before_a_save_is_held() {
     use egui::ViewportCommand::{CancelClose, Focus, Minimized, Visible};
     for window in HIDDEN_WINDOWS {
         let mut app = test_app();
-        app.dialog = Some(Dialog::SaveUnchanged { path: temp_path("seed-confirmation-hidden-close"), action: SaveAction::Save, then: Then::Stay });
+        app.dialog = Some(Dialog::SaveUnfinished {
+            path: temp_path("save-question-hidden-close"), action: SaveAction::Save, then: Then::Stay, unfinished: Unfinished::Empty,
+        });
         let commands = logic_only_close(&mut app, &egui::Context::default(), window);
         for command in [CancelClose, Visible(true), Minimized(false), Focus] {
             assert!(commands.contains(&command), "{window:?}: no {command:?} in {commands:?}");
         }
-        assert!(!app.closing && asks_about_unchanged(&app), "{window:?}");
+        assert!(!app.closing && asks_about_unfinished(&app), "{window:?}");
     }
 }
 
@@ -210,7 +212,7 @@ fn answering_a_held_hidden_close_closes_the_window() {
     // `Memory` resets instead of rebuilding `Fonts` six times.
     ctx.run_ui(screen_input(screen), |_| {}).textures_delta.clear();
     for window in HIDDEN_WINDOWS {
-        for answer in ["Discard and quit", "Save and quit", "Save to Git target and quit"] {
+        for answer in ["Discard and quit", "Save and quit", "Save and return to Git"] {
             ctx.memory_mut(|m| *m = Default::default());
             crate::theme::install(&ctx, 20.0, 24.0);
             let dir = temp_path("hidden-close-answered");
@@ -275,7 +277,7 @@ fn answering_a_held_hidden_close_closes_the_window() {
 
             match answer {
                 "Save and quit" => assert_eq!(std::fs::read_to_string(&saved).unwrap(), "edited after saving\n"),
-                "Save to Git target and quit" => {
+                "Save and return to Git" => {
                     assert_eq!(std::fs::read_to_string(&merged).unwrap(), "merged\n");
                     assert!(resolved.unwrap().load(Ordering::Relaxed), "{window:?}: Git is told it is resolved");
                 }

@@ -171,16 +171,15 @@ fn save_then_continue_waits_with_the_reason_until_the_save_works() {
 #[test]
 fn a_save_for_git_that_is_refused_in_the_prompt_says_why_and_offers_what_is_left() {
     let dir = tempfile::tempdir().unwrap();
-    let paths = [("base", BASE), ("ours", BASE), ("theirs", THEIRS), ("merged", BASE)]
+    let paths = [("base", BASE), ("ours", "one\n2\nthree\nfour\nfive\nsix\n"), ("theirs", THEIRS), ("merged", BASE)]
         .map(|(name, contents)| file(dir.path(), name, contents));
     let merged = paths[3].clone();
     let (mut window, resolved) = mergetool(paths);
-    click(&mut window, "C · ");
-    click(&mut window, "Use C's version at line 6");
+    click(&mut window, "Use B's version at line 2");
     let details = "Unsaved work details";
     request_close(&mut window);
     std::fs::write(&merged, "from another program\n").unwrap();
-    assert!(!closes(&mut window, "Save to Git target and quit"));
+    assert!(!closes(&mut window, "Save and return to Git ⌘S"));
     assert!(question_says(&window, details, "changed outside delgui"));
     assert!(!resolved.load(Ordering::Relaxed));
 
@@ -455,11 +454,10 @@ fn preferences_that_cannot_be_saved_are_reported_once_until_they_can() {
 #[test]
 fn close_window_beside_a_message_returns_to_git() {
     let dir = tempfile::tempdir().unwrap();
-    let paths = [("base", BASE), ("ours", BASE), ("theirs", THEIRS), ("merged", BASE)]
+    let paths = [("base", BASE), ("ours", "one\n2\nthree\nfour\nfive\nsix\n"), ("theirs", THEIRS), ("merged", BASE)]
         .map(|(name, contents)| file(dir.path(), name, contents));
     let (mut window, resolved) = mergetool(paths.clone());
-    click(&mut window, "C · ");
-    click(&mut window, "Use C's version at line 6");
+    click(&mut window, "Use B's version at line 2");
     press(&mut window, Modifiers::COMMAND, Key::S);
     assert!(says(&window, "Close this window to return to Git."));
     assert!(closes(&mut window, "Close window"));

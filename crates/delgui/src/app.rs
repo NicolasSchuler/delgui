@@ -4,6 +4,7 @@ mod diff_view;
 mod dialogs;
 mod document;
 mod editor;
+mod effects;
 mod files;
 mod follow;
 mod font_list;
@@ -15,6 +16,7 @@ mod reader_tree;
 mod render_controller;
 mod result;
 mod settings_view;
+mod versions;
 
 #[cfg(test)]
 use std::fs::File;
@@ -30,7 +32,7 @@ use std::time::{Duration, Instant};
 use delgui_core::ansi;
 use delgui_core::config::DeltaConfig;
 use delgui_core::delta::{Appearance, DEFAULT_TAB_WIDTH, Delta, DeltaError, Options};
-use delgui_core::merge::Hunk;
+use delgui_core::merge::{Effect, Hunk};
 #[cfg(test)]
 use delgui_core::{Input, Line, delta::Cancel, merge};
 use egui::{Align, Color32, Frame, Key, Layout, Margin, RichText, Stroke, TextStyle, Vec2};
@@ -38,6 +40,7 @@ use egui::{Align, Color32, Frame, Key, Layout, Margin, RichText, Stroke, TextSty
 use dialogs::Dialog;
 pub(crate) use document::Tag;
 use document::{DocumentId, Panel, Reload, TextStamp};
+use effects::{Original, Taking};
 use files::{
     ReadFailure, SavedFileStamp, atomic_write, matches_snapshot, paths_refer_to_same_file,
     read_panel_text, same_entry, save_destination, saved_file_stamp,
@@ -46,14 +49,15 @@ use follow::Following;
 use font_list::FontList;
 use merge_session::{MergeSession, SaveAction, SaveOutcome};
 use messages::{About, Message, Messages, Remedy};
-use navigation::Navigation;
+use navigation::{Navigation, Place, Wanted};
 use preferences::{Languages, Preferences, render_context};
 pub(crate) use preferences::{Catalogs, render_options};
-use render_controller::{Cached, RenderController, RenderKey, SourcePair, comparison_mode};
+use render_controller::{Cached, OriginalId, Purpose, RenderController, RenderKey, SourcePair, comparison_mode};
 #[cfg(test)]
 use render_controller::{describe_render_failure, render_job};
-use result::{NotTaken, ResultState};
+use result::{Beginning, NotTaken, ResultState, Start};
 use settings_view::DrawerFocus;
+use versions::{Branch, Lacks, Versions};
 
 use crate::desktop;
 use crate::fonts::{self, Family, FontSet, Probe};
@@ -410,21 +414,39 @@ struct BandActions {
     seed: Option<Seed>,
     stop: bool,
     remove: bool,
+    return_to_git: bool,
 }
 
 struct ResultIdentityView {
     name: Option<String>,
     state: String,
     state_is_success: bool,
+    /// The state of a merge in whole sentences.
+    explanation: Option<String>,
+    /// What Git merged by itself.
+    merged: Option<String>,
     /// What the path is, and the path.
     destination: Option<(&'static str, String)>,
     detail: Option<String>,
     flash: Option<String>,
 }
 
+/// Whether the diff is to have the keyboard, which it can only take once it is drawn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FocusDiff {
+    No,
+    Requested,
+    /// The control that had the keyboard has given it up. Whatever gets it now was
+    /// chosen by the user, and keeps it.
+    Waiting,
+}
+
+/// What a result starts with.
 enum Seed {
     Empty,
     Panel(usize),
+    /// What Git merges by itself.
+    Merge,
 }
 
 enum DestructiveAction {
@@ -432,7 +454,7 @@ enum DestructiveAction {
     Reload(usize),
     Clear(usize),
     Remove(usize),
-    Reseed(Option<usize>),
+    Reseed(Seed),
 }
 
 /// Report a stashed failure if macOS exits without returning from
@@ -552,6 +574,7 @@ pub struct App {
     exit_on_drop: ExitOnDrop,
     reader_tree: reader_tree::ReaderTree,
     focus_panel: Option<usize>,
+    focus_diff: FocusDiff,
     /// One-shot requests that keep a keyboard-selected source card and
     /// candidate tab visible inside their independent horizontal scroll areas.
     reveal_panel: Option<usize>,
@@ -701,7 +724,14 @@ impl App {
                         from Git, run git difftool without --dir-diff.";
             messages.report(About::Open(panels[0].id()), Tone::Error, text, None);
         }
-        let mergetool = mergetool.map(MergeSession::open);
+        let mergetool = mergetool.map(|tool| {
+            let versions = if mergetool_load_failed {
+                Err(messages::MERGE_UNAVAILABLE.into())
+            } else {
+                Versions::compare(&delta, &panels, &render_options(&settings, true))
+            };
+            MergeSession::open(tool, versions)
+        });
         let installed = (settings.font_set(DEFAULT_TAB_WIDTH), settings.ui_pt, settings.mono_pt);
         if paste_skipped {
             let text = "The clipboard held no text, so --paste was skipped.";
@@ -776,6 +806,7 @@ impl App {
             exit_on_drop: ExitOnDrop::default(),
             reader_tree: reader_tree::ReaderTree::default(),
             focus_panel,
+            focus_diff: FocusDiff::No,
             reveal_panel: None,
             reveal_pair: None,
             modal_focus: None,
@@ -791,13 +822,11 @@ impl App {
             mergetool,
             mergetool_load_failed,
         };
-        if !app.mergetool_load_failed && (combine || app.mergetool.is_some()) {
-            // Seeded from the first panel, which is the one `--combine a.rs b.rs`
-            // names first and the likeliest starting point -- and, under
-            // `--mergetool`, git's common ancestor. Starting from the ancestor
-            // is what makes each side's changes a difference to take; starting
-            // from git's own half-merged file would mean diffing against its
-            // conflict markers.
+        if app.mergetool.is_some() {
+            app.start_merge();
+        } else if combine {
+            // The first panel is the one `--combine a.rs b.rs` names first, and
+            // the likeliest starting point.
             app.start_result(Some(0));
         }
         app
@@ -921,8 +950,44 @@ impl App {
             shown: self.shown,
             baseline: self.panels[self.reference].version(),
             candidate: self.panels[self.shown].version(),
+            original: self.original_id(),
             context: self.effective_context(),
             args: self.effective_options().fingerprint(),
+        }
+    }
+
+    /// What Git handed over for a merge, unless it could not be compared.
+    fn versions(&self) -> Option<&Arc<Versions>> {
+        self.mergetool.as_ref()?.versions.as_ref().ok()
+    }
+
+    /// The text that tells what a take does, if there is one: Git's ancestor in
+    /// a merge, and otherwise the version of a panel the result was started
+    /// from, for as long as a panel still holds it.
+    fn original_id(&self) -> Option<OriginalId> {
+        if !self.merging() {
+            None
+        } else if self.versions().is_some() {
+            Some(OriginalId::Ancestor)
+        } else {
+            let (id, revision) = self.panels[self.original_panel()?].version();
+            Some(OriginalId::Panel(id, revision))
+        }
+    }
+
+    /// The panel that the result was started from, unless it has changed since.
+    fn original_panel(&self) -> Option<usize> {
+        let Start::Panel(id, revision) = self.result.start else { return None };
+        self.panels.iter().position(|panel| panel.version() == (id, revision))
+    }
+
+    fn original(&self) -> Option<Original> {
+        match self.original_id()? {
+            OriginalId::Ancestor => self.versions().cloned().map(Original::Ancestor),
+            OriginalId::Panel(id, revision) => {
+                let panel = self.panels.iter().find(|panel| panel.version() == (id, revision))?;
+                Some(Original::Panel(panel.text.clone()))
+            }
         }
     }
 
@@ -997,7 +1062,8 @@ impl App {
                 return;
             }
         }
-        self.renders.start(ctx, key, &self.panels, self.delta.clone(), self.effective_options(), self.merging());
+        let purpose = if self.merging() { Purpose::Taking(self.original()) } else { Purpose::Reading };
+        self.renders.start(ctx, key, &self.panels, self.delta.clone(), self.effective_options(), purpose);
     }
 
     /// Render now, whatever the cache thinks.
@@ -1039,6 +1105,10 @@ impl App {
         }
         if self.is_fresh() {
             self.messages.settle(&About::Take);
+            let lacks = self.shown_diff().and_then(|cached| cached.effects.as_ref()?.lacks);
+            if self.merging() && let Some(session) = &mut self.mergetool {
+                session.lacks = lacks;
+            }
         }
     }
 
@@ -1263,11 +1333,65 @@ impl App {
         self.normalize();
     }
 
+    /// Mark the lines that a difference leads from and to, and have both editors go
+    /// there. The diff of a result has nothing around its differences.
+    fn mark_places(&mut self, in_result: Range<usize>, in_version: Range<usize>) {
+        if self.merging() {
+            let (reference, shown) = self.pair();
+            let place = |i: usize, lines| Place { version: self.panels[i].version(), lines, found: None, reveal: true };
+            self.navigation.places = vec![place(reference, in_result), place(shown, in_version)];
+        }
+    }
+
+    /// Make this the current difference and show it, in the diff and in both texts.
+    fn go_to_difference(&mut self, n: usize) {
+        let Some((hunk, _)) = self.shown_diff().and_then(|cached| cached.hunks.get(n)) else { return };
+        let Hunk { old, new, .. } = hunk.clone();
+        self.navigation.hunk_cursor = n;
+        self.navigation.reveal_hunk = true;
+        // The lines of an outdated comparison may be other ones by now.
+        if self.is_fresh() {
+            self.mark_places(old, new);
+        }
+    }
+
+    /// The first difference from `n` on, and then from the top, that brings in a change
+    /// of the version on screen. Where nobody knows what a take does, that is `n`.
+    fn next_change(&self, n: usize) -> Option<usize> {
+        let cached = self.shown_diff()?;
+        let Some(effects) = &cached.effects else { return Some(n) };
+        let count = effects.takes.len();
+        (0..count).map(|i| (n + i) % count).find(|&i| effects.takes[i].effect != Effect::RestoresOriginal)
+    }
+
     fn show_candidate(&mut self, i: usize) {
+        // What the two sides of a merge made of the same lines is read one after the other.
+        let here = self.shown_diff().filter(|_| i != self.shown && self.mergetool.is_some() && self.is_fresh())
+            .and_then(|cached| Some(cached.hunks.get(self.navigation.hunk_cursor)?.0.old.clone()));
         self.shown = i;
         self.sync_navigation();
+        if let Some(lines) = here {
+            self.navigation.wanted = Some(Wanted { lines, or_near: false });
+        }
         self.reveal_panel = (!self.panels[i].result).then_some(i);
         self.reveal_pair = Some(i);
+    }
+
+    /// The panel with a side of Git's merge, wherever it stands by now.
+    fn side_panel(&self, branch: Branch) -> Option<usize> {
+        let source = self.versions()?.source(branch);
+        self.panels.iter().position(|panel| panel.id().source() == source)
+    }
+
+    /// Go to a place in the result of a merge, with a side that differs there:
+    /// the one whose change it is, or either of them in a conflict.
+    fn show_place(&mut self, at: Range<usize>, change: Option<Branch>) {
+        let sides = [Branch::Ours, Branch::Theirs].into_iter().filter(|branch| change.is_none_or(|own| own == *branch));
+        let sides: Vec<usize> = sides.filter_map(|branch| self.side_panel(branch)).collect();
+        if let Some(&side) = sides.first() && !sides.contains(&self.shown) {
+            self.show_candidate(side);
+        }
+        self.navigation.wanted = Some(Wanted { lines: at, or_near: true });
     }
 
     /// Compare the same two panels the other way round.
@@ -1362,6 +1486,36 @@ impl App {
     /// to one that actually differs -- decided by comparing the text, since
     /// nothing has been rendered against it yet.
     fn start_result(&mut self, seed: Option<usize>) {
+        let beginning = seed.map_or_else(Beginning::default, |i| {
+            let panel = &self.panels[i];
+            let (id, revision) = panel.version();
+            Beginning {
+                text: panel.text.clone(), language: panel.language.clone(),
+                start: Start::Panel(id, revision), made_here: panel.made_here(),
+            }
+        });
+        self.start_result_with(beginning);
+    }
+
+    /// Start with what Git merges by itself, which leaves the conflicts to decide.
+    ///
+    /// Without the versions nothing is merged on a guess: the result starts as the
+    /// ancestor, and every change of either side is there to take.
+    fn start_merge(&mut self) {
+        let Some(versions) = self.versions().cloned() else { return self.start_result(Some(0)) };
+        self.start_result_with(Beginning { text: versions.seed().to_owned(), start: Start::Merge, ..Beginning::default() });
+        // Between what Git started with and the same text nothing has changed yet.
+        let left = versions.changes().outstanding(&[], &[]);
+        // The first difference would rather be a change that Git merged from the other side.
+        if let Some(conflict) = left.conflicts.first() {
+            self.show_place(conflict.clone(), None);
+        }
+        if let Some(session) = &mut self.mergetool {
+            session.lacks = Some(left.into());
+        }
+    }
+
+    fn start_result_with(&mut self, beginning: Beginning) {
         if self.mergetool_load_failed {
             return;
         }
@@ -1377,22 +1531,28 @@ impl App {
                 return;
             }
         };
-        let (text, language, made_here) = match seed.map(|i| &self.panels[i]) {
-            Some(panel) => (panel.text.clone(), panel.language.clone(), panel.made_here()),
-            None => (String::new(), None, false),
-        };
-        self.result.start(&mut self.panels[slot], text, language, made_here);
+        self.result.start(&mut self.panels[slot], beginning);
+        if let Some(session) = &mut self.mergetool {
+            session.lacks = None;
+        }
         self.touch_panel(slot);
         self.make_result_baseline(slot);
+        // Git's ancestor comes last. It differs wherever Git merged something,
+        // and has nothing to take.
+        let is_ancestor = |i: usize| self.versions().is_some_and(|versions| versions.is_ancestor(&self.panels[i]));
         if let Some(i) = (0..self.panels.len())
-            .find(|&i| i != slot && self.panels[i].text != self.panels[slot].text)
+            .filter(|&i| i != slot && self.panels[i].text != self.panels[slot].text)
+            .min_by_key(|&i| is_ancestor(i))
         {
             self.shown = i;
         }
         self.sync_navigation();
         self.focused = slot;
         if created {
-            self.focus_panel = Some(slot);
+            // Not in the result: there is much to read in it before anything is typed, and
+            // a stray key would be in it, and take the history of takes with it.
+            self.focus_panel = None;
+            self.focus_diff = FocusDiff::Requested;
         }
         self.renders.requested = true;
     }
@@ -1452,9 +1612,34 @@ impl App {
         if let Some(&(top, height)) = self.hunk_boxes.get(index) {
             self.navigation.took(top, height);
         }
+        self.navigation.hunk_cursor = index;
+        self.navigation.moving_on = true;
         self.write_result(reference, text, ctx);
+        self.mark_places(hunk.old.start..hunk.old.start + hunk.new.len(), hunk.new);
         self.renders.requested = true;
         self.schedule(ctx);
+    }
+
+    /// Take, in one step, every change of the version on screen that replaces nothing
+    /// in the result and decides no conflict.
+    fn take_undisputed(&mut self, ctx: &egui::Context) {
+        if !self.merging() || !self.is_fresh() {
+            self.refuse_take(NotTaken::Outdated);
+            return;
+        }
+        let (reference, shown) = self.pair();
+        let Some(effects) = self.renders.cache.get(&shown).and_then(|cached| cached.effects.as_ref()) else { return };
+        match self.result.take_all(&self.panels[reference], &self.panels[shown], &effects.undisputed) {
+            Ok(text) => {
+                // What is left begins at the top.
+                self.navigation.hunk_cursor = 0;
+                self.navigation.pending_offset = Some(0.0);
+                self.write_result(reference, text, ctx);
+                self.renders.requested = true;
+                self.schedule(ctx);
+            }
+            Err(reason) => self.refuse_take(reason),
+        }
     }
 
     fn refuse_take(&mut self, reason: NotTaken) {
@@ -1546,10 +1731,6 @@ impl App {
             .or_else(|| self.panels[i].saved_to.clone())
     }
 
-    fn seed_save_needs_confirmation(&self, i: usize) -> bool {
-        self.mergetool.is_some() && self.result.needs_confirmation(&self.panels[i])
-    }
-
     /// Choose a destination, then guard it before writing the result.
     ///
     /// A refusal is among the messages when this returns. A question that waits
@@ -1589,10 +1770,12 @@ impl App {
         path: PathBuf,
         action: SaveAction,
     ) -> SaveOutcome {
-        if self.seed_save_needs_confirmation(i)
-            && self.mergetool.as_ref().is_some_and(|tool| same_entry(&path, &tool.merged))
+        // Compared once more here: the save writes what the panel holds now, and
+        // that can be newer than the comparison on screen.
+        if let Some(session) = self.mergetool.as_ref().filter(|session| same_entry(&path, &session.merged))
+            && let Some(unfinished) = session.unfinished(&self.delta, &self.panels[i].text, &self.effective_options())
         {
-            self.confirm_unchanged_save(path, action);
+            self.ask_about_unfinished(path, action, unfinished);
             return SaveOutcome::NeedsConfirmation;
         }
         self.write_result_to(i, path, action)
@@ -1651,8 +1834,7 @@ impl App {
                         Instant::now(),
                     ));
                 } else {
-                    // The band says where, for as long as the result is there.
-                    self.flash = Some(("Saved".into(), Instant::now()));
+                    // The state in the result's header says that it is saved, and where.
                     let snapshot = self.panels[i].record_save(path);
                     if let Some(session) = &mut self.mergetool {
                         session.record_save(snapshot);
@@ -2033,6 +2215,7 @@ impl App {
     fn move_change(&mut self, direction: isize) {
         let count = self.shown_diff().map_or(0, |diff| diff.hunks.len());
         self.navigation.move_change(count, direction);
+        self.go_to_difference(self.navigation.hunk_cursor);
     }
 
     /// Why a shortcut would do nothing now, as the window says it. `None` if it does
@@ -2070,7 +2253,7 @@ impl App {
                 "Differences are taken into a result. Choose Combine… to start one.".into()
             }
             Action::TakeCurrentDifference if self.is_fresh() => match self.shown_diff() {
-                Some(diff) if diff.hunks.is_empty() && diff.problem.is_none() => {
+                Some(diff) if diff.problem.is_none() && (diff.hunks.is_empty() || self.next_change(0).is_none()) => {
                     format!("There is nothing left to take from panel {}", title(shown))
                 }
                 _ => return None,
@@ -2164,7 +2347,14 @@ impl App {
                 Action::TakeCurrentDifference => {
                     let hunk_count = self.shown_diff().map_or(0, |cached| cached.hunks.len());
                     if hunk_count > 0 {
-                        self.take_hunk(self.navigation.hunk_cursor.min(hunk_count - 1), ctx);
+                        let current = self.navigation.hunk_cursor.min(hunk_count - 1);
+                        // A shortcut pressed again and again must not take out of the result
+                        // what others put there. That has a button.
+                        match self.next_change(current) {
+                            Some(n) if n == current => self.take_hunk(n, ctx),
+                            Some(n) => self.go_to_difference(n),
+                            None => {}
+                        }
                     }
                 }
                 Action::UndoTake => {
@@ -2227,13 +2417,59 @@ impl App {
         } else if panel.saved_to.is_some() && !panel.dirty {
             let text = format!("Git’s target {target} changed on disk. Check the file before saving again.");
             (Tone::Warning, text, None)
-        } else if panel.saved_to.is_none() && self.result.untouched() {
-            let text = format!("Resolving {target} for Git. Take differences or edit the result, then save before closing.");
-            (Tone::Info, text, None)
-        } else {
+        } else if panel.saved_to.is_some() {
             (Tone::Info, format!("Unsaved changes for {target}. Save the result before returning to Git."), None)
+        } else {
+            match &tool.versions {
+                Ok(_) => (Tone::Info, self.merge_progress(), None),
+                Err(reason) => (Tone::Warning, format!(
+                    "Git could not merge the two sides, so the result starts as the original text. \
+                     Take every change you want to keep. {reason}"
+                ), None),
+            }
         };
         Some(Message { about: About::Merge, tone, text, remedy })
+    }
+
+    /// What Git merged by itself, what is left to decide, and what is gone again.
+    fn merge_progress(&self) -> String {
+        let count = |n: usize, one: &str, many: &str| match n {
+            0 => None,
+            1 => Some(format!("1 {one}.")),
+            n => Some(format!("{n} {many}.")),
+        };
+        let mut said: Vec<String> = self.merged_by_git().map(|merged| merged + ".").into_iter().collect();
+        match self.lacks() {
+            None => said.push("The result is not saved.".into()),
+            Some(Lacks { conflicts: 0, changes: 0 }) => said.push("No conflict is left. Save the result to finish.".into()),
+            Some(Lacks { conflicts, changes }) => {
+                said.extend(count(conflicts, "conflict is left", "conflicts are left"));
+                said.extend(count(changes, "change is missing", "changes are missing"));
+            }
+        }
+        said.join(" ")
+    }
+
+    /// How much of the merge was done before the window opened, if the result
+    /// started with it.
+    fn merged_by_git(&self) -> Option<String> {
+        let versions = self.versions().filter(|_| self.result.start == Start::Merge)?;
+        match versions.merged() {
+            0 => None,
+            1 => Some("Git merged 1 change by itself".to_owned()),
+            merged => Some(format!("Git merged {merged} changes by itself")),
+        }
+    }
+
+    /// What the result still lacks of a merge.
+    ///
+    /// The last answer stays until the comparison after a take has the next one,
+    /// but not if nobody knows when that will be.
+    fn lacks(&self) -> Option<Lacks> {
+        let session = self.mergetool.as_ref().filter(|_| self.merging())?;
+        let coming = (self.renders.in_flight().is_some() || self.auto_renders())
+            && self.renders.failure(&self.current_key()).is_none();
+        session.lacks.filter(|_| coming || self.is_fresh())
     }
 
     fn result_last_save_is_current(&self, i: usize) -> bool {
@@ -2785,18 +3021,17 @@ impl Least {
 /// a text editor with a diff underneath, and the diff is the thing being read.
 ///
 /// While there is a result the texts come second. The diff shows both sides already, and
-/// the result has to go somewhere. In a short window only their headers stay, unless
-/// `open` asks for the editors.
+/// the result has to go somewhere. Two lines of each are enough to see which one is
+/// marked, and only a tall window has room for more of what is around it. In a short one
+/// only the headers stay, unless `open` asks for the editors.
 ///
 /// Nothing here jumps. Every point a window gains is shared out, so a taller one never
 /// shows less of the diff.
 fn source_panel_sizes(available: f32, building: bool, open: bool, least: Least) -> PanelSize {
     let beyond_short = (available - 640.0).max(0.0);
-    let two_lines = least.editors + least.line;
-    let start = if open {
-        two_lines
-    } else if building {
-        (least.headers + beyond_short).min(two_lines)
+    let start = if building {
+        let wanted = least.editors + least.line + (available - 900.0).max(0.0) * 0.15;
+        if open { wanted } else { wanted.min(least.headers + beyond_short) }
     } else {
         let half_gap = f32::from(HALF_GAP);
         (130.0 - half_gap + beyond_short).min((available * 0.3).clamp(260.0, 420.0) - half_gap).max(least.editors)
@@ -3109,7 +3344,7 @@ impl eframe::App for App {
         self.destructive_modal(ctx);
         self.reset_settings_modal(ctx);
         self.help_modal(ctx);
-        self.seed_save_modal(ctx);
+        self.unfinished_save_modal(ctx);
         self.accept_drops(ctx);
         self.sync_watches(ctx);
         self.draw_drop_hint(ctx, ui);

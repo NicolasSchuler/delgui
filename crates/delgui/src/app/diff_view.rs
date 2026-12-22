@@ -32,6 +32,24 @@ pub(super) fn least_height(ui: &egui::Ui, row: f32) -> f32 {
         + estimated_hunk_control_height(ui) + row + ui.spacing().scroll.allocated_width()
 }
 
+/// What was clicked in the row over a difference.
+#[derive(Clone, Copy)]
+pub(super) enum HunkClick {
+    Take,
+    Location,
+}
+
+/// What a take button says.
+struct Offer {
+    label: String,
+    /// All it does is to remove something from the result.
+    restores: bool,
+    /// What else is lost, beside the button.
+    note: Option<String>,
+    /// The whole of it, for the tooltip and for a screen reader.
+    details: String,
+}
+
 impl App {
     /// Make sure `prepared` describes the comparison on screen, and refresh
     /// where every hunk is drawn.
@@ -139,8 +157,8 @@ impl App {
         messages.retain(|message| match message.about {
             // Without rows there is nothing to put it above: the card says it.
             About::Comparison => self.shown_diff().is_some_and(|cached| !cached.is_blank()),
-            // The result band says where the result goes and that it is not saved.
-            // Only what comes after a save is news here.
+            // The result band says where the result goes and what is left to do. Only what
+            // comes after a save is news here.
             About::Merge => message.tone != Tone::Info || message.remedy.is_some(),
             _ => true,
         });
@@ -195,6 +213,24 @@ impl App {
         self.sync_navigation();
         self.prepare_shown_diff(ctx, &font, &palette, line_height, control_height);
         let fresh = self.is_fresh();
+        if fresh && let Some(Wanted { lines, or_near }) = self.navigation.wanted.take() {
+            let away = |hunk: &Hunk| {
+                lines.start.saturating_sub(hunk.old.end).max(hunk.old.start.saturating_sub(lines.end))
+            };
+            let hunks = self.shown_diff().map_or(&[][..], |cached| &cached.hunks).iter().map(|(hunk, _)| away(hunk));
+            if let Some((nearest, away)) = hunks.enumerate().min_by_key(|(_, away)| *away) && (or_near || away == 0) {
+                self.go_to_difference(nearest);
+            }
+        }
+        if fresh && std::mem::take(&mut self.navigation.moving_on) {
+            // Both texts stay at what was just taken.
+            let current = self.navigation.hunk_cursor;
+            if let Some(next) = self.next_change(current).filter(|next| *next != current) {
+                self.navigation.hunk_cursor = next;
+                self.navigation.reveal_hunk = true;
+            }
+        }
+        let claim_keyboard = self.claims_keyboard(ctx);
         let copied_status = match self.diff_flash {
             Some(at) if at.elapsed() < FLASH => true,
             Some(_) => {
@@ -207,7 +243,7 @@ impl App {
         let mut one_column = false;
         let mut move_find = std::mem::take(&mut self.navigation.pending_find_move);
         let mut find_row = None;
-        let mut take = None;
+        let mut click = None;
         let mut drawn_control_height = None;
         // Whether the diff owns the keyboard, learned inside the scroll area --
         // which is the only place that knows -- and painted after it.
@@ -384,7 +420,9 @@ impl App {
             if self.show_find {
                 let scope = prepared.render_key.context;
                 let can_expand = !self.merging() && self.preferences.settings.context != Context::Whole;
+                let building = self.merging().then_some(self.reference);
                 let mut search_whole = false;
+                let mut search_result = false;
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Find in diff");
                     let find_id = egui::Id::new("find-in-diff");
@@ -468,6 +506,13 @@ impl App {
                     {
                         search_whole = ui::ghost(ui, "Search whole file").clicked();
                     }
+                    // The diff of a result has changed lines only, and the rest is in the result.
+                    if let Some(result) = building && !self.find_query.is_empty() && find_lines.is_empty()
+                        && self.panels[result].text.contains(&self.find_query)
+                    {
+                        search_result = ui::ghost(ui, "Find in the result")
+                            .on_hover_text("Go to the next place in the result that has this text.").clicked();
+                    }
                     if ui::icon(ui, "×", "Close find", None)
                         .on_hover_text("Close find")
                         .clicked()
@@ -475,6 +520,9 @@ impl App {
                         close_find = true;
                     }
                 });
+                if search_result {
+                    self.find_in_result(ctx);
+                }
                 if search_whole {
                     self.preferences.settings.context = Context::Whole;
                     self.touch();
@@ -548,16 +596,21 @@ impl App {
                             ui.push_id((c.key.baseline, c.key.candidate), |ui| {
                                 // Establish the accessible parent before the chunks and
                                 // visible Take buttons. Page keys target this scroll area.
-                                focused = render::diff_region(ui).has_focus();
+                                let region = render::diff_region(ui);
+                                if claim_keyboard {
+                                    region.request_focus();
+                                }
+                                focused = region.has_focus();
                                 // A plain diff has no control rows, so this is
                                 // never called for one.
                                 prepared.layout.show_viewport(ui, viewport, glyph, |ui, n| {
                                     let Some((hunk, _)) = c.hunks.get(n) else {
                                         return;
                                     };
-                                    let (control, clicked) = self.hunk_control(ui, &t, hunk, !stale);
-                                    if clicked {
-                                        take = Some(n);
+                                    let taking = c.effects.as_ref().and_then(|effects| effects.takes.get(n));
+                                    let (control, clicked) = self.hunk_control(ui, &t, hunk, taking, !stale);
+                                    if let Some(clicked) = clicked {
+                                        click = Some((n, clicked));
                                     }
                                     drawn_control_height = Some(control.height());
                                 });
@@ -630,9 +683,31 @@ impl App {
                 ctx.request_repaint();
             }
         }
-        if let Some(n) = take {
-            self.take_hunk(n, ctx);
+        match click {
+            Some((n, HunkClick::Take)) => self.take_hunk(n, ctx),
+            Some((n, HunkClick::Location)) => {
+                self.go_to_difference(n);
+                // It is where the pointer is already.
+                self.navigation.reveal_hunk = false;
+            }
+            None => {}
         }
+    }
+
+    /// Whether the diff takes the keyboard in this frame, after a result was started.
+    fn claims_keyboard(&mut self, ctx: &egui::Context) -> bool {
+        let drawn = self.shown_diff().is_some_and(|cached| !cached.is_blank());
+        match (self.focus_diff, ctx.memory(|memory| memory.focused())) {
+            (FocusDiff::No, _) => return false,
+            (FocusDiff::Requested, Some(left)) => ctx.memory_mut(|memory| memory.surrender_focus(left)),
+            (FocusDiff::Waiting, Some(_)) => {
+                self.focus_diff = FocusDiff::No;
+                return false;
+            }
+            (FocusDiff::Requested | FocusDiff::Waiting, None) => {}
+        }
+        self.focus_diff = if drawn || self.is_fresh() { FocusDiff::No } else { FocusDiff::Waiting };
+        drawn
     }
 
     /// The row that replaces delta's hunk header: where this difference is, and
@@ -647,37 +722,51 @@ impl App {
         ui: &mut egui::Ui,
         t: &Tokens,
         hunk: &Hunk,
+        taking: Option<&Taking>,
         live: bool,
-    ) -> (egui::Rect, bool) {
-        let mut clicked = false;
+    ) -> (egui::Rect, Option<HunkClick>) {
+        let mut clicked = None;
+        let offer = self.offer(taking);
         let rule_width = ui.available_width();
         let rect = Frame::new()
             .inner_margin(Margin::symmetric(0, 4))
             .show(ui, |ui| {
                 ui.set_min_width(rule_width);
                 ui.horizontal(|ui| {
-                    let button = egui::Button::new(ui::small(format!(
-                        "Use {}'s version",
-                        title(self.shown)
-                    )))
-                    .corner_radius(radius::CHIP)
-                    .min_size(Vec2::new(0.0, 22.0));
-                    let response = ui::ringed(ui, radius::CHIP, |ui| render::take_button(ui, button, live))
-                        .on_hover_text(format!(
-                            "Replace these lines of {} with {}'s.  {}",
-                            self.panel_label(self.reference),
-                            self.panel_label(self.shown),
-                            keys::take_label(),
-                        ))
+                    let label = ui::small(&offer.label);
+                    let button = egui::Button::new(if offer.restores { label.color(t.text_secondary) } else { label })
+                        .corner_radius(radius::CHIP)
+                        .min_size(Vec2::new(0.0, 22.0));
+                    let add = |ui: &mut egui::Ui| render::take_button(ui, button, live);
+                    let response = if offer.restores {
+                        // Nothing is gained by it, so it does not look like the next thing to do.
+                        let response = ui::quiet(ui, false, add);
+                        ui::focus_ring(ui, &response, radius::CHIP);
+                        response
+                    } else {
+                        ui::ringed(ui, radius::CHIP, add)
+                    };
+                    let response = response
+                        .on_hover_text(format!("{}  {}", offer.details, keys::take_label()))
                         .on_disabled_hover_text(
                             "Re-reading the panels — this list is a moment out of date.",
                         );
                     ui.ctx().accesskit_node_builder(response.id, |node| {
-                        node.set_label(format!("Use {}'s version at {} — {}", title(self.shown), location(hunk), self.panel_label(self.shown)));
+                        node.set_label(format!("{} at {} — {}", offer.label, location(hunk), self.panel_label(self.shown)));
+                        node.set_description(offer.details.as_str());
                     });
-                    clicked = response.clicked();
-                    render::hunk_location(ui, ui::small(location(hunk)).color(t.text_muted))
-                        .on_hover_text(header_text(hunk));
+                    if response.clicked() {
+                        clicked = Some(HunkClick::Take);
+                    }
+                    if let Some(note) = &offer.note {
+                        // Not selectable, or it would be copied with the lines around it.
+                        ui.add(egui::Label::new(ui::small(note).color(t.warning)).selectable(false));
+                    }
+                    let place = render::hunk_location(ui, ui::small(location(hunk)).color(t.text_muted))
+                        .on_hover_text(format!("Click to go there in both texts.  {}", header_text(hunk)));
+                    if place.clicked() {
+                        clicked = Some(HunkClick::Location);
+                    }
                 });
             })
             .response
@@ -688,6 +777,55 @@ impl App {
             Stroke::new(1.0, t.border_subtle),
         );
         (rect, clicked)
+    }
+
+    /// What a take button says. Without knowing what a take does, only whose lines
+    /// it brings.
+    fn offer(&self, taking: Option<&Taking>) -> Offer {
+        let (shown, result) = (title(self.shown), self.panel_label(self.reference));
+        let version = format!("Use {shown}'s version");
+        let replace = format!("Replace these lines of {result} with {}'s.", self.panel_label(self.shown));
+        let Some(taking) = taking else {
+            return Offer { label: version, restores: false, note: None, details: replace };
+        };
+        let side = |branch: Branch| self.side_panel(branch).map(title);
+        let (label, note, mut details) = match taking.effect {
+            Effect::OwnChange => (version, None, replace),
+            Effect::Contested => match taking.replaces.and_then(side) {
+                Some(other) => (
+                    version,
+                    Some(format!("replaces the change from {other}")),
+                    format!("{replace} The change from {other} is there now, and will be gone."),
+                ),
+                None => (
+                    version,
+                    Some("replaces what the result has".to_owned()),
+                    format!("{replace} The result has another change there, which will be gone."),
+                ),
+            },
+            Effect::Mixed => (
+                version,
+                Some("also restores original text".to_owned()),
+                format!("{replace} {shown} changed only a part of them. For the rest it has the original text, so \
+                         what the result has there now will be gone."),
+            ),
+            Effect::RestoresOriginal => (
+                format!("Restore {}", self.original_name()),
+                None,
+                format!("{shown} did not change these lines. Taking them removes the change that the result has there."),
+            ),
+        };
+        let others: Vec<String> = [Branch::Ours, Branch::Theirs].into_iter().filter(|_| taking.disputed)
+            .filter_map(side).filter(|other| *other != shown).map(String::from).collect();
+        if !others.is_empty() {
+            details += &format!(" {} changed these lines too.", others.join(" and "));
+        }
+        Offer { label, restores: taking.effect == Effect::RestoresOriginal, note, details }
+    }
+
+    /// The text that a result is measured against, in the words of a button.
+    pub(super) fn original_name(&self) -> String {
+        self.original_panel().map_or("the original text".to_owned(), |i| format!("{}'s text", title(i)))
     }
 
     pub(super) fn stale_pill(&self, ui: &mut egui::Ui, t: &Tokens) {

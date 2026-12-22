@@ -62,7 +62,7 @@ Open the shortcut list with `⌘/` on macOS, `Ctrl+/` on Linux or the **?** butt
 | --- | --- | --- |
 | **Save the result to a file.** Asks where the first time. In a [Git merge](git.md), writes `MERGED`. | <kbd>`⌘S`</kbd> | <kbd>`Ctrl+S`</kbd> |
 | **Save the result as a new file.** In a Git merge, **Export copy…** to a separate file leaves the conflict unresolved. | <kbd>`⌘⇧S`</kbd> | <kbd>`Ctrl+Shift+S`</kbd> |
-| **Take the current difference into the result.** Uses the selected candidate’s lines. | <kbd>`⌘⇧Enter`</kbd> | <kbd>`Ctrl+Shift+Enter`</kbd> |
+| **Take the current difference into the result.** Uses the selected candidate’s lines and goes on to its next change. Never puts original text back. | <kbd>`⌘⇧Enter`</kbd> | <kbd>`Ctrl+Shift+Enter`</kbd> |
 | **Undo the last take.** Inside an editor this affects typing. | <kbd>`⌘Z`</kbd> | <kbd>`Ctrl+Z`</kbd> |
 | **Redo the last take.** Inside an editor this affects typing. | <kbd>`⌘⇧Z`</kbd> | <kbd>`Ctrl+Shift+Z`</kbd> |
 
@@ -216,9 +216,19 @@ The result sits in its own band, with **Save** (**Save…** before the first sav
 
 - **Save as…**, once the result has a file (**Export copy…** under `--mergetool`)
 - the placement, below
-- the panels to start over from, and **Start empty**
+- the panels to start over from, and **Start empty**. Under `--mergetool`, also **What Git merged by itself**
 - **Stop building**, which puts the take controls away and keeps the text
 - **Remove the result panel**, when there are more than two panels
+
+Under `--mergetool` there is also **Save and return to Git**, in the menu if the window is small.
+
+Above each difference in the diff is a button that copies the candidate’s lines into the result:
+
+| button | what it does |
+| --- | --- |
+| Use B's version | Brings in a change that B made. A note beside it says if another change would go. |
+| Restore A's text | Takes a change out of the result again. B has the same text there as A, the version you started from. In a merge for Git it reads **Restore the original text**. |
+| Take all | Brings in every change from B, except those in an open conflict and those that would replace something in the result. Undo takes them all back at once. |
 
 ### Result placement
 
@@ -268,7 +278,7 @@ git config --global mergetool.delgui.cmd \
 git config --global mergetool.delgui.trustExitCode true
 ```
 
-`--mergetool` takes four literal paths in order. `BASE`, `LOCAL` and `REMOTE` fill A, B and C respectively. `MERGED` is the save destination. The result starts with the common ancestor, which can be empty if both branches added the file. [Review both sides before saving](git.md#resolve-conflicts-with-git-mergetool).
+`--mergetool` takes four literal paths in order. `BASE`, `LOCAL` and `REMOTE` fill A, B and C respectively. `MERGED` is the save destination. The result starts with every change that only one side made, and with the common ancestor where both changed the same lines. `BASE` can be empty if both branches added the file. [Decide the conflicts, then save](git.md#resolve-conflicts-with-git-mergetool).
 
 ### Exit status
 

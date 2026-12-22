@@ -244,9 +244,7 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   The four operands after `--mergetool` are literal even when one is named `--version`.
 - **Git may launch the app to resolve a conflict.** `--mergetool BASE LOCAL REMOTE MERGED` binds
   the three inputs *by position* — an empty ancestor is an ordinary both-sides-added conflict and
-  must not be filled by "first empty panel" — seeds the result from the ancestor, and makes ⌘S
-  write `MERGED`. Seeding from the ancestor is what turns each side into differences to take;
-  seeding from git's own half-merged file would mean diffing against its conflict markers. The exit
+  must not be filled by "first empty panel" — and makes ⌘S write `MERGED`. The exit
   status is the answer git acts on with `trustExitCode`: `publish_resolution` recomputes every
   frame whether `MERGED` currently holds the merge, because a save followed by more typing does
   not, and a successful save publishes immediately because Save and quit can close in that same
@@ -255,7 +253,8 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   1 leaves it conflicted. `End::status` in `main.rs` gives every way a run can end its number, so a
   start that fails leaves the conflict alone too. Git may also restore a backup over the working file.
   `MergeSession` keeps expected bytes when a result restarts. A disk recovery copy and a
-  result export are separate operations. Only replacing Git's destination entry resolves it.
+  result export are separate operations. Only replacing Git's destination entry resolves it. On a
+  disk that ignores case, `Merged.txt` and `merged.txt` are that one entry (`same_entry`).
   Hard links and symlinks to input files remain protected.
 - **Save through a link, except to Git's target.** `atomic_write` replaces the directory entry it is
   given. Given a link, it would put a file in the link's place and leave the file it leads to as it
@@ -263,6 +262,25 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   the temporary file is written next to the real one. Git looks at the entry `MERGED` itself, so a
   link there is still replaced. A copy saved to a link that leads to `MERGED` replaces that link and
   never reaches Git's file.
+- **A merge starts with everything that needs no decision.** The result begins as the ancestor plus
+  every change of one side that the other left alone (`merge::independent`). From the bare ancestor,
+  each of them was one more button to press, and what nobody pressed was missing from the commit
+  without a word. Git's own half-merged file is no start either, because of the conflict markers in
+  it. `Versions::compare` runs both diffs at the same time before the window opens. That took 9 ms for
+  versions of 110 KB and 39 ms for 3.6 MB. If one fails, or the merged text is too large for a panel,
+  the result starts as the ancestor and a warning says so. Until the user saves, `MERGED` is as Git
+  left it and the exit status is 1, even if no conflict is left.
+- **A merge is measured against Git's three texts, not against the panels.** `MergeSession` keeps
+  them, so panel A can be edited, reloaded or removed, and the buttons still know which lines are the
+  ancestor's. A result from **Combine…** is measured against the panel it was started from, as long as
+  that has the same text. After that its buttons only say whose version they take.
+- **A save to `MERGED` looks for gaps first.** `MergeSession::unfinished` compares the text that is
+  about to be written with the ancestor. It runs on the UI thread and takes about as long as the
+  start did, because the comparison on screen can be a keystroke behind. The question names every
+  conflict that nobody decided and every change that is gone again, with their lines, and **Save
+  anyway** counts for that one text. Anything taken or typed in a conflict decides all of it. Where
+  both sides only added something, that takes a new line in the same place. A line that is neither
+  the ancestor's nor a side's is taken for an edit, and nobody is asked about it.
 - **A close request is decided in `App::logic`, not only in `ui`.** For a minimized or covered
   window eframe runs `logic` alone (`update_logic_only`), closes unless that sent `CancelClose`,
   and never replays the request to the next drawn frame — so a guard living only in `ui` lost
@@ -388,6 +406,20 @@ dragged at the bottom is not a width at the side. Each difference gets a control
 delta's hunk header; taking one splices the candidate's lines into the result and schedules a
 render, and the controls are live exactly while `is_fresh()` — there is no second notion of "is
 what I see current".
+
+Two texts also differ where only the result was changed. Taking the candidate's lines there brings
+nothing in and only removes that change, so the button says **Restore the original text**, or
+**Restore A's text**, and neither **Take all** nor the shortcut does it. The render job works out what
+each take does (`merge::effect`) together with the diff. The revision of the original text is part of
+`RenderKey`, so a button never speaks about an older one. **Take all** goes by the candidate's changes
+to the original and not by the differences on screen: where lines repeat, Git may show one change in
+two pieces, and a piece is not something to take unseen. For the same reason the differences go
+through `merge::as_exact` before they are compared with those changes.
+
+The keyboard starts on the diff. In the result, the first stray key would go into the text that Git
+commits. **Next difference**, a take and a click on a place scroll the result and the candidate there
+and tint the lines. They select nothing, because the next key would replace a selection, and an editor
+that has the keyboard stays where it is.
 
 Saving a result refuses a path another panel is bound
 to, reports a failed write the way `Panel::bind` reports a failed read, and does not bind the path

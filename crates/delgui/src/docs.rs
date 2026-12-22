@@ -114,7 +114,7 @@ fn describe_action(action: Action) -> &'static str {
         Action::ToggleHelp => "Includes mouse gestures.",
         Action::SaveResult => "Asks where the first time. In a [Git merge](git.md), writes `MERGED`.",
         Action::SaveResultAs => "In a Git merge, **Export copy…** to a separate file leaves the conflict unresolved.",
-        Action::TakeCurrentDifference => "Uses the selected candidate’s lines.",
+        Action::TakeCurrentDifference => "Uses the selected candidate’s lines and goes on to its next change. Never puts original text back.",
         Action::UndoTake | Action::RedoTake => "Inside an editor this affects typing.",
     }
 }
@@ -713,9 +713,21 @@ pub fn reference() -> String {
          **Copy**. Its ⋯ menu holds:\n\n\
          - **Save as…**, once the result has a file (**Export copy…** under `--mergetool`)\n\
          - the placement, below\n\
-         - the panels to start over from, and **Start empty**\n\
+         - the panels to start over from, and **Start empty**. Under `--mergetool`, also **What Git \
+         merged by itself**\n\
          - **Stop building**, which puts the take controls away and keeps the text\n\
          - **Remove the result panel**, when there are more than two panels\n\n\
+         Under `--mergetool` there is also **Save and return to Git**, in the menu if the window is \
+         small.\n\n\
+         Above each difference in the diff is a button that copies the candidate’s lines into the \
+         result:\n\n\
+         | button | what it does |\n| --- | --- |\n\
+         | Use B's version | Brings in a change that B made. A note beside it says if another change \
+         would go. |\n\
+         | Restore A's text | Takes a change out of the result again. B has the same text there as A, \
+         the version you started from. In a merge for Git it reads **Restore the original text**. |\n\
+         | Take all | Brings in every change from B, except those in an open conflict and those that \
+         would replace something in the result. Undo takes them all back at once. |\n\n\
          ### Result placement\n\n\
          Which edge of the window the result panel takes. It is forced to Bottom in a window \
          narrower than 760 px.\n\n\
@@ -772,8 +784,9 @@ pub fn reference() -> String {
          ```sh\n{}```\n\n\
          `--mergetool` takes four literal paths in order. `BASE`, `LOCAL` and `REMOTE` fill \
          A, B and C respectively. `MERGED` is the save destination. The result starts with \
-         the common ancestor, which can be empty if both branches added the file. \
-         [Review both sides before saving](git.md#resolve-conflicts-with-git-mergetool).\n\n",
+         every change that only one side made, and with the common ancestor where both changed \
+         the same lines. `BASE` can be empty if both branches added the file. \
+         [Decide the conflicts, then save](git.md#resolve-conflicts-with-git-mergetool).\n\n",
         crate::GIT_SETUP
     );
     d.push_str(
@@ -1863,11 +1876,11 @@ mod tests {
 
         click(&mut window, on_the_page("Combine…"));
         click(&mut window, on_the_page("A · Pasted text"));
-        wait_for(&mut window, |text| text == "2 differences from B");
+        wait_for(&mut window, |text| text == "2 changes from B");
         let take = on_the_page("Use B's version");
         assert_eq!(painted(&window).iter().filter(|text| *text == take).count(), 2, "a button for each change");
         click(&mut window, take);
-        wait_for(&mut window, |text| text == "1 difference from B");
+        wait_for(&mut window, |text| text == "1 change from B");
         let result = window.get_by(|node| node.label().is_some_and(|label| label.starts_with("Result editor")));
         let result = result.value().expect("the result editor holds text");
         for line in ["timeout_seconds=45", "retries=2"] {

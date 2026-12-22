@@ -15,7 +15,7 @@ const BASE: &str = "one\ntwo\nthree\nfour\nfive\nsix\n";
 const OURS: &str = "one\ntwo, ours\nthree\nfour\nfive\nsix\n";
 const THEIRS: &str = "one\ntwo, theirs\nthree\nfour\nfive\nsix, theirs\n";
 
-fn git(repo: &Path, args: &[&str]) -> Output {
+pub(super) fn git(repo: &Path, args: &[&str]) -> Output {
     Command::new("git").current_dir(repo).args(args)
         .env("HOME", repo).env("XDG_CONFIG_HOME", repo).env("GIT_CONFIG_NOSYSTEM", "1")
         .env_remove("GIT_CONFIG_COUNT").env_remove("GIT_CONFIG_PARAMETERS").env_remove("GIT_CONFIG_SYSTEM")
@@ -24,28 +24,49 @@ fn git(repo: &Path, args: &[&str]) -> Output {
         .output().unwrap()
 }
 
+/// One file, `notes.txt`, that two branches changed in ways Git cannot merge.
+#[derive(Clone, Copy)]
+pub(super) struct Conflict<'a> {
+    /// The file both branches began with, or `None` if each of them added it.
+    pub(super) base: Option<&'a str>,
+    pub(super) ours: &'a str,
+    pub(super) theirs: &'a str,
+    /// What the repository's configuration says besides the tool to run.
+    pub(super) settings: &'a [(&'a str, &'a str)],
+}
+
+/// Git asks the tool's exit status whether the conflict is resolved, and not the file's date.
+pub(super) const TRUSTED: &[(&str, &str)] = &[("mergetool.delgui.trustExitCode", "true")];
+
 /// A real conflict under a real `git mergetool`. The tool hands the four paths
 /// Git passed it to `resolve`, and exits with the status `resolve` answers.
 fn under_git_mergetool(resolve: impl FnOnce([PathBuf; 4]) -> i32) -> (tempfile::TempDir, Output) {
+    git_mergetool(Conflict { base: Some(BASE), ours: OURS, theirs: THEIRS, settings: TRUSTED }, resolve)
+}
+
+pub(super) fn git_mergetool(
+    conflict: Conflict<'_>, resolve: impl FnOnce([PathBuf; 4]) -> i32,
+) -> (tempfile::TempDir, Output) {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().to_path_buf();
     let run = |args: &[&str]| {
         let output = git(&repo, args);
         assert!(output.status.success(), "git {args:?}: {output:?}");
     };
-    let commit = |contents: &str| {
-        file(&repo, "notes.txt", contents);
-        run(&["commit", "-qam", "x"]);
+    let commit = |contents: Option<&str>| {
+        if let Some(contents) = contents {
+            let notes = file(&repo, "notes.txt", contents);
+            std::fs::set_permissions(notes, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            run(&["add", "notes.txt"]);
+        }
+        run(&["commit", "-q", "--allow-empty", "-m", "x"]);
     };
     run(&["init", "-q", "-b", "main"]);
-    let notes = file(&repo, "notes.txt", BASE);
-    std::fs::set_permissions(notes, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    run(&["add", "notes.txt"]);
-    commit(BASE);
+    commit(conflict.base);
     run(&["checkout", "-qb", "theirs"]);
-    commit(THEIRS);
+    commit(Some(conflict.theirs));
     run(&["checkout", "-q", "main"]);
-    commit(OURS);
+    commit(Some(conflict.ours));
     assert_eq!(git(&repo, &["merge", "-q", "theirs"]).status.code(), Some(1), "the merge must conflict");
 
     let (paths, status) = (repo.join(".git/paths"), repo.join(".git/status"));
@@ -53,8 +74,10 @@ fn under_git_mergetool(resolve: impl FnOnce([PathBuf; 4]) -> i32) -> (tempfile::
         r#"for f in "$BASE" "$LOCAL" "$REMOTE" "$MERGED"; do echo "$PWD/$f"; done >'{0}.part'; mv '{0}.part' '{0}'; until [ -s '{1}' ]; do sleep 0.02; done; exit "$(cat '{1}')""#,
         paths.display(), status.display(),
     );
-    run(&["config", "mergetool.delgui.trustExitCode", "true"]);
     run(&["config", "mergetool.delgui.cmd", &tool]);
+    for (name, value) in conflict.settings {
+        run(&["config", name, value]);
+    }
     let output = std::thread::scope(|scope| {
         let tool = scope.spawn(|| git(&repo, &["mergetool", "--tool=delgui", "--no-prompt"]));
         while !paths.exists() {
@@ -84,7 +107,7 @@ pub(super) fn mergetool([base, local, remote, merged]: [PathBuf; 4]) -> (Window,
     (window, resolved)
 }
 
-fn exit_status(resolved: &AtomicBool) -> i32 {
+pub(super) fn exit_status(resolved: &AtomicBool) -> i32 {
     mergetool_exit_status(Some(resolved.load(Ordering::Relaxed))).unwrap_or(0)
 }
 
@@ -93,8 +116,6 @@ fn git_stages_exactly_what_the_take_buttons_and_save_produced() {
     let (repo, output) = under_git_mergetool(|paths| {
         let (mut window, resolved) = mergetool(paths);
         click(&mut window, "Use B's version at line 2");
-        click(&mut window, "C · ");
-        click(&mut window, "Use C's version at line 6");
         click(&mut window, "Save");
         exit_status(&resolved)
     });
@@ -407,13 +428,12 @@ fn a_failed_reload_marks_the_diff_outdated_whichever_button_asked() {
 #[test]
 fn a_failed_save_stops_the_question_that_waits_for_it() {
     let dir = tempfile::tempdir().unwrap();
-    let paths = ["base", "ours", "theirs", "merged"]
-        .map(|name| file(dir.path(), name, if name == "theirs" { THEIRS } else { BASE }));
+    let paths = [("base", BASE), ("ours", OURS), ("theirs", THEIRS), ("merged", BASE)]
+        .map(|(name, contents)| file(dir.path(), name, contents));
     let merged = paths[3].clone();
     let (mut window, resolved) = mergetool(paths);
     let result = window.state().result_panel().unwrap();
-    click(&mut window, "C · ");
-    click(&mut window, "Use C's version at line 6");
+    click(&mut window, "Use B's version at line 2");
     let mine = text(&window, result).to_owned();
     std::fs::write(&merged, "changed by another program\n").unwrap();
     click(&mut window, "Result options");

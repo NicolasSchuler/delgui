@@ -470,7 +470,8 @@ fn no_text_is_smaller_than_nine_points() {
     }
 }
 
-/// Two texts have differences. A change is something that somebody made.
+/// Two texts have differences. A change is something that somebody made, like what
+/// B did to the text a result was started from.
 #[test]
 fn no_label_calls_a_difference_a_change() {
     let (_dir, files) = pair();
@@ -487,7 +488,8 @@ fn no_label_calls_a_difference_a_change() {
         assert!(says.iter().any(|text| text.contains("difference")));
         for text in says {
             let mut words = text.split(|c: char| !c.is_alphabetic()).map(str::to_lowercase);
-            assert!(!words.any(|word| word == "change" || word == "changes") || text == "Follow changes on disk", "{text:?}");
+            let made = text == "Follow changes on disk" || text.ends_with(" changes from B");
+            assert!(!words.any(|word| word == "change" || word == "changes") || made, "{text:?}");
             assert!(!text.contains("git's"), "{text:?} writes Git's name in another way than the rest");
         }
     }

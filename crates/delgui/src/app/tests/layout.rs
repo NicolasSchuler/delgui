@@ -617,12 +617,13 @@ fn compact_maximum_font_result_keeps_actions_and_one_editor_row_visible() {
 #[test]
 fn a_taller_window_gives_the_editors_more_room() {
     let least = least_heights(13.0, 12.5);
-    let sources = |h: f32| source_panel_sizes(h, false, false, least).start;
+    let sources = |h: f32, building: bool| source_panel_sizes(h, building, false, least).start;
     let result = |h: f32| result_panel_sizes(Vec2::new(1240.0, h), ResultPlacement::Bottom, least).start;
-    assert!(sources(1_300.0) > sources(900.0));
+    assert!(sources(1_300.0, false) > sources(900.0, false));
+    assert!(sources(1_300.0, true) >= sources(900.0, true) + 3.0 * least.line, "lines around the one that is marked");
     assert!(result(1_300.0) > result(900.0));
     // And never so much that the diff becomes the smaller half of the window.
-    assert_eq!(sources(5_000.0), 420.0 - f32::from(HALF_GAP));
+    assert_eq!(sources(5_000.0, false), 420.0 - f32::from(HALF_GAP));
     assert_eq!(result(5_000.0), 520.0);
 }
 
@@ -646,8 +647,14 @@ fn the_smallest_merge_window_shows_a_take_button_with_its_difference_and_a_line_
 fn take_and_save(window: &mut Window) {
     let take = names(window, "Use B's version")[0].clone();
     click(window, &take);
-    press(window, Modifiers::COMMAND, Key::S);
+    save_unfinished(window);
     assert!(says(window, "Dismiss message"));
+}
+
+/// A merge with conflicts left is only saved after a question.
+fn save_unfinished(window: &mut Window) {
+    press(window, Modifiers::COMMAND, Key::S);
+    click(window, "Save anyway");
 }
 
 /// Messages and the row for Find stand above the diff, in the room it was given.
@@ -855,10 +862,10 @@ fn a_merge_message_says_only_what_the_result_does_not() {
     let dir = tempfile::tempdir().unwrap();
     let mut window = open(plain(), merge(dir.path()));
     let message = |window: &Window| says(window, &window.state().merge_status().expect("a merge has a status").text);
-    assert!(says(&window, "Nothing taken yet · not saved") && !message(&window), "at the start");
+    assert!(says(&window, "3 conflicts left · not saved") && !message(&window), "at the start");
     click(&mut window, "Use B's version");
-    assert!(says(&window, "not saved") && !message(&window), "after a take");
-    press(&mut window, Modifiers::COMMAND, Key::S);
+    assert!(says(&window, "2 conflicts left · not saved") && !message(&window), "after a take");
+    save_unfinished(&mut window);
     assert!(says(&window, "Close this window to return to Git") && message(&window), "after a save");
     type_into(&mut window, "Result editor", "typed ");
     settle(&mut window);
@@ -1060,7 +1067,7 @@ fn at_a_side_the_result_shows_its_state_and_all_its_buttons() {
             let window = open_sized(Vec2::new(width, 700.0), Settings { result_placement: placement, ..plain() }, merge(dir.path()));
             let edge = handle(&window, panel).center().x;
             let band = if placement == ResultPlacement::Left { 0.0..=edge } else { edge..=width };
-            let state = texts(&window).into_iter().find(|text| text.says == "Nothing taken yet · not saved").expect("the state of the result");
+            let state = texts(&window).into_iter().find(|text| text.says == "3 conflicts left · not saved").expect("the state of the result");
             assert_eq!(state.seen, state.row, "{placement:?} at {width}: the state is cut off");
             for name in ["Save", "Copy", "Result options"] {
                 let button = places(&window).into_iter().find(|(role, label, _)| *role == Role::Button && label.starts_with(name)).unwrap().2;

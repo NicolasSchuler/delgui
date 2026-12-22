@@ -5,7 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use delgui_core::delta::{Delta, Options};
+use delgui_core::merge::Outstanding;
+
 use super::files::{atomic_write, matches_snapshot, paths_refer_to_same_file, save_destination, target_bytes};
+use super::versions::{Lacks, Versions};
 use super::{MergeTool, Panel};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,6 +31,16 @@ pub(super) enum SaveOutcome {
     Refused(String),
 }
 
+/// Why a result should not go into Git's file without another look. Git commits
+/// what it finds there, and nobody is told about what is missing in it.
+pub(super) enum Unfinished {
+    /// Conflicts that nobody decided, and changes of one side that are gone.
+    Lacks(Outstanding),
+    Empty,
+    /// It could not be compared with Git's versions, for this reason.
+    Unknown(String),
+}
+
 enum Expected {
     Missing,
     Initial(Vec<u8>),
@@ -36,6 +50,12 @@ enum Expected {
 
 pub(super) struct MergeSession {
     pub(super) merged: PathBuf,
+    /// Git's three versions, or why they could not be compared with each other.
+    pub(super) versions: Result<Arc<Versions>, String>,
+    /// What the result lacked when it was last compared.
+    pub(super) lacks: Option<Lacks>,
+    /// The text for which the user chose to save it as it is.
+    accepted: Option<String>,
     resolved: Arc<AtomicBool>,
     expected: Expected,
 }
@@ -46,13 +66,43 @@ fn entry_missing(path: &Path) -> bool {
 }
 
 impl MergeSession {
-    pub(super) fn open(tool: MergeTool) -> Self {
+    pub(super) fn open(tool: MergeTool, versions: Result<Versions, String>) -> Self {
         let expected = match target_bytes(&tool.merged) {
             Ok(bytes) => Expected::Initial(bytes),
             Err(error) if error.kind() == io::ErrorKind::NotFound && entry_missing(&tool.merged) => Expected::Missing,
             Err(error) => Expected::Unreadable(error.to_string()),
         };
-        Self { merged: tool.merged, resolved: tool.resolved, expected }
+        Self {
+            merged: tool.merged,
+            versions: versions.map(Arc::new),
+            lacks: None,
+            accepted: None,
+            resolved: tool.resolved,
+            expected,
+        }
+    }
+
+    /// What to ask about before `text` goes into Git's file, if anything.
+    pub(super) fn unfinished(&self, delta: &Delta, text: &str, preferences: &Options) -> Option<Unfinished> {
+        if self.accepted.as_deref() == Some(text) {
+            return None;
+        }
+        let versions = match &self.versions {
+            Ok(versions) => versions,
+            Err(reason) => return Some(Unfinished::Unknown(reason.clone())),
+        };
+        if text.is_empty() && !(versions.seed().is_empty() && versions.changes().conflicts.is_empty()) {
+            return Some(Unfinished::Empty);
+        }
+        match versions.outstanding(delta, text, preferences) {
+            Ok(lacks) => (lacks != Outstanding::default()).then_some(Unfinished::Lacks(lacks)),
+            Err(error) => Some(Unfinished::Unknown(error.to_string())),
+        }
+    }
+
+    /// Do not ask about this text again.
+    pub(super) fn accept(&mut self, text: &str) {
+        self.accepted = Some(text.to_owned());
     }
 
     pub(super) fn record_save(&mut self, snapshot: Arc<str>) {

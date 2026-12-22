@@ -7,12 +7,14 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use delgui_core::comparison::{self, Mode};
+use delgui_core::comparison::{self, HunksError, Mode};
 use delgui_core::delta::{Cancel, Delta, DeltaError, Input, Options};
 use delgui_core::fit::Fit;
 use delgui_core::{Hunk, Line, ansi};
 
 use super::document::SourceId;
+use super::effects::{Effects, Original};
+use super::versions::both;
 use super::{ABANDON_AFTER, Context, DocumentId, Panel, QUICK_COMPARISON};
 
 /// Identifies a rendered diff cheaply enough to rebuild every frame.
@@ -29,9 +31,19 @@ pub(super) struct RenderKey {
     pub(super) shown: usize,
     pub(super) baseline: (DocumentId, u64),
     pub(super) candidate: (DocumentId, u64),
+    /// What the differences are measured against, while there is something to take.
+    pub(super) original: Option<OriginalId>,
     /// Find searches the last rendered context while a replacement is in flight.
     pub(super) context: Context,
     pub(super) args: Vec<String>,
+}
+
+/// Which [`Original`] a comparison was asked for with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum OriginalId {
+    /// Git's ancestor. The merge keeps it as it was, so it needs no version.
+    Ancestor,
+    Panel(DocumentId, u64),
 }
 
 impl RenderKey {
@@ -70,6 +82,9 @@ pub(super) struct Cached {
     /// `hunks.len()` whenever context joins two of them into one hunk -- and at
     /// whole-file context that is all of them.
     pub(super) changes: usize,
+    /// What taking each difference does. `None` if nothing can be taken, or if
+    /// it is not known what the result was started from.
+    pub(super) effects: Option<Effects>,
     /// How long lines were drawn, and how many changed ones are cut off.
     pub(super) fit: Fit,
     /// The column count delta laid this out against. The window's current width
@@ -119,9 +134,50 @@ pub(super) fn render_job(
         problem,
         warnings: comparison.warnings,
         changes: comparison.changes,
+        effects: None,
         fit: comparison.fit,
         took: started.elapsed(),
     })
+}
+
+/// What a comparison is for.
+pub(super) enum Purpose {
+    Reading,
+    /// Taking differences into the result on the left. What that does is known
+    /// only together with the text the result was started from.
+    Taking(Option<Original>),
+}
+
+/// [`render_job`] for a result and a candidate, and what each take does.
+///
+/// Without an answer to the second the first is not worth showing: a button
+/// that puts the original text back would look like one that takes a change.
+pub(super) fn take_job(
+    delta: &Delta,
+    result: &Input,
+    candidate: &Input,
+    opts: &Options,
+    key: RenderKey,
+    original: &Original,
+    cancel: &Cancel,
+) -> Result<Cached, DeltaError> {
+    fn text(input: &Input) -> &str {
+        std::str::from_utf8(input.as_bytes()).expect("panels hold text")
+    }
+    let started = Instant::now();
+    let (left, right) = (text(result), text(candidate));
+    let (measured, cached) = both(
+        || original.measure(delta, left, right, opts, cancel),
+        || render_job(delta, result, candidate, opts, key, true, cancel),
+    );
+    let mut cached = cached?;
+    cached.effects = match measured {
+        Ok(measured) => Some(original.effects(&measured, left, right, cached.hunks.iter().map(|(hunk, _)| hunk))),
+        Err(HunksError::Git(error)) => return Err(error),
+        Err(HunksError::Unverified) => None,
+    };
+    cached.took = started.elapsed();
+    Ok(cached)
 }
 
 /// Why a comparison failed, as the window says it.
@@ -251,12 +307,16 @@ impl RenderController {
         panels: &[Panel],
         delta: Delta,
         opts: Options,
-        merging: bool,
+        purpose: Purpose,
     ) {
         let left = panels[key.reference].snapshot();
         let right = panels[key.shown].snapshot();
         let asked_for = key.clone();
-        self.run(ctx, key, move |cancel| render_job(&delta, &left, &right, &opts, asked_for, merging, cancel));
+        self.run(ctx, key, move |cancel| match &purpose {
+            Purpose::Taking(Some(original)) => take_job(&delta, &left, &right, &opts, asked_for, original, cancel),
+            Purpose::Taking(None) => render_job(&delta, &left, &right, &opts, asked_for, true, cancel),
+            Purpose::Reading => render_job(&delta, &left, &right, &opts, asked_for, false, cancel),
+        });
     }
 
     /// Give the one slot to `work`, on a thread of its own.

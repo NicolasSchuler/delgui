@@ -499,7 +499,7 @@ pub enum Effect {
 /// [`Effect::Contested`] if it touches one in the same place.
 pub fn effect(hunk: &Hunk, own: &[Hunk], made: &[Hunk]) -> Effect {
     let own = touching(own, &hunk.new, |hunk| &hunk.new);
-    let made = touching(made, &hunk.old, |hunk| &hunk.new);
+    let made = replaced(hunk, made);
     let covered = own.iter().fold(hunk.new.start, |line, change| {
         if change.new.start <= line { line.max(change.new.end) } else { line }
     });
@@ -513,6 +513,20 @@ pub fn effect(hunk: &Hunk, own: &[Hunk], made: &[Hunk]) -> Effect {
     } else {
         Effect::Contested
     }
+}
+
+/// Which of the changes a result has would go if `hunk` was taken.
+///
+/// `made` are the exact hunks from the original text to the result, as for
+/// [`effect`].
+pub fn replaced<'a>(hunk: &Hunk, made: &'a [Hunk]) -> &'a [Hunk] {
+    touching(made, &hunk.old, |change| &change.new)
+}
+
+/// Whether two hunks lead to some of the same lines of a candidate, or to the
+/// same place between two of them.
+pub fn shares_lines(a: &Hunk, b: &Hunk) -> bool {
+    touches(&a.new, &b.new)
 }
 
 /// The candidate's own changes that can be taken together, as hunks from the

@@ -1,7 +1,7 @@
 use egui::Modifiers;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
 
-use super::window::{Window, click, drop_on, file, open, plain, press, rectangles, request_close, settle, texts, type_into};
+use super::window::{Window, click, drop_on, file, open, open_sized, plain, press, rectangles, request_close, settle, texts, type_into};
 use super::*;
 
 #[test]
@@ -267,7 +267,7 @@ fn quit_alert_keeps_actions_visible_with_a_long_git_target_at_max_font() {
         "quit alert",
     );
     for label in [
-        "Save to Git target and quit",
+        "Save and return to Git",
         "Quit unresolved",
         "Keep working",
     ] {
@@ -647,10 +647,11 @@ fn a_question_about_a_git_merge_recommends_only_keeping_the_work_and_is_left_unh
     let tool = MergeTool { merged: merged.clone(), resolved: Arc::default() };
     let mut window = open(plain(), Launch { files: three_files(dir.path()), mergetool: Some(tool), ..Launch::default() });
     let save = keys::save_label();
-    // A save of what the merge started from is more often a slip than a decision.
-    ask_and_leave(&mut window, dir.path(), |w| press(w, Modifiers::COMMAND, Key::S), &[("Save unchanged result", Drawn::Quiet), CANCEL]);
+    // A save with a conflict nobody has decided is more often a slip than a decision.
+    ask_and_leave(&mut window, dir.path(), |w| press(w, Modifiers::COMMAND, Key::S),
+        &[("Save anyway", Drawn::Quiet), ("Go back Esc", Drawn::Framed)]);
     click(&mut window, "Use B's version");
-    let save_and_quit = format!("Save to Git target and quit {save}");
+    let save_and_quit = format!("Save and return to Git {save}");
     ask_and_leave(&mut window, dir.path(), request_close,
         &[(&save_and_quit, Drawn::Blue), ("Quit unresolved", Drawn::Red), KEEP]);
     press(&mut window, Modifiers::COMMAND, Key::S);
@@ -717,5 +718,26 @@ fn a_dialog_stays_on_screen_and_in_place_from_its_first_frame() {
             stays(size, ui_pt, Dialog::Quit { target_changed: false, refused: None }, "Unresolved Git merge", &answers);
             stays(size, ui_pt, Dialog::Help, "Keyboard and gestures", &["Close"]);
         }
+    }
+}
+
+/// The way out is the last button. On a line of its own it looks like something else.
+#[test]
+fn the_answers_to_a_question_about_a_git_merge_stand_in_one_row() {
+    for ui_pt in [10.0, 13.0, 20.0] {
+        let dir = tempfile::tempdir().unwrap();
+        let merged = file(dir.path(), "merged.txt", "<<<<<<<\n");
+        let tool = MergeTool { merged, resolved: Arc::default() };
+        let launch = Launch { files: three_files(dir.path()), mergetool: Some(tool), ..Launch::default() };
+        let mut window = open_sized(Vec2::new(1240.0, 860.0), Settings { ui_pt, ..plain() }, launch);
+        click(&mut window, "Use B's version");
+        click(&mut window, "Save");
+        click(&mut window, "Undo");
+        request_close(&mut window);
+        let rows: Vec<_> = ["Save disk copy…", "Save and return to Git ", "Quit unresolved", "Keep working"].iter().map(|name| {
+            let button = window.get_all_by(|node| node.label().is_some_and(|label| label.starts_with(name))).last();
+            button.unwrap_or_else(|| panic!("no {name}")).rect().center().y.round()
+        }).collect();
+        assert!(rows.iter().all(|row| *row == rows[0]), "{ui_pt} pt: {rows:?}");
     }
 }

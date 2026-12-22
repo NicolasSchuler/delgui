@@ -129,7 +129,8 @@ to replace your query. Use **Next** and **Previous** to move between matches.
 **Find searches the rendered diff.** An unchanged line far from a difference may be missing.
 Set **Show** to **Whole file** and search again, or choose **Search whole file** after a
 miss. That setting stays on until you change it.
-While building a result, only changed lines are available.
+While building a result, only changed lines are available. If the text is somewhere else in the
+result, **Find in the result** goes there.
 
 ### Copying the diff
 

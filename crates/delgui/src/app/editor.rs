@@ -41,6 +41,15 @@ impl App {
         // Of a text that just fits, the margin under the last row is out of view.
         let fits = |field: egui::Rect| area.expand(EDITOR_PAD).contains_rect(field);
         limit_undo(ui.ctx(), id, &self.panels[i].text);
+        let version = self.panels[i].version();
+        let place = self.navigation.places.iter_mut().find(|place| place.version == version);
+        // Somebody who is typing here is not taken anywhere.
+        let typing = ui.memory(|memory| memory.has_focus(id));
+        let reveal = place.as_ref().is_some_and(|place| place.reveal && !typing);
+        let marked = place.map(|place| {
+            place.reveal = false;
+            (place.lines.clone(), place.found.clone())
+        });
         let (response, edited) = egui::ScrollArea::both()
             .id_salt(self.panels[i].id())
             .auto_shrink([false, false])
@@ -69,13 +78,27 @@ impl App {
                     .id(id)
                     .font(TextStyle::Monospace)
                     .frame(Frame::new().inner_margin(margin))
-                    .background_color(t.surface_sunken)
                     .desired_width(f32::INFINITY)
                     .desired_rows(1)
                     // Down to the end of the view, so that a click under a short text lands in it.
                     .min_size(Vec2::new(0.0, view.height()))
                     .hint_text(hint);
-                let response = ui.new_child(egui::UiBuilder::new().max_rect(page)).add(field);
+                // Drawn before the text, but only the laid out text says where.
+                let below = ui.painter().add(egui::Shape::Noop);
+                let output = field.show(&mut ui.new_child(egui::UiBuilder::new().max_rect(page)));
+                let response = output.response.response;
+                if let Some((lines, found)) = &marked {
+                    let start = mark_place(ui, &t, below, &output.galley, output.galley_pos, lines);
+                    if let Some(found) = found {
+                        let [start, end] = [found.start, found.end]
+                            .map(|at| output.galley.pos_from_cursor(egui::text::CCursor::new(at)).translate(output.galley_pos.to_vec2()));
+                        let around = start.union(end).expand2(Vec2::new(1.0, 0.0));
+                        ui.painter().rect_stroke(around, 2.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Outside);
+                    }
+                    if reveal {
+                        go_to(ui, view.height(), start);
+                    }
+                }
                 let height = if fits(response.rect) { view.height() } else { response.rect.height() };
                 ui.advance_cursor_after_rect(egui::Rect::from_min_size(response.rect.min, Vec2::new(view.width(), height)));
                 let edited = match text {
@@ -87,6 +110,9 @@ impl App {
             .inner;
         ui.ctx().accesskit_node_builder(response.id, |node| {
             node.set_label(name);
+            if let Some((lines, _)) = &marked {
+                node.set_description(format!("Marked at line {}", lines.start + 1));
+            }
         });
         if fits(response.rect) {
             // The view ends with a whole row, which leaves up to one more under it.
@@ -114,6 +140,28 @@ impl App {
         (response, changed)
     }
 
+    /// Go to the next place in the result that has the text to find, from the cursor on.
+    ///
+    /// The keyboard stays where it is. In the result, the Return that goes to the next
+    /// match in the diff would put a line break into the text.
+    pub(super) fn find_in_result(&mut self, ctx: &egui::Context) {
+        let Some(i) = self.result_panel() else { return };
+        let (text, query, id) = (&self.panels[i].text, &self.find_query, self.panels[i].editor_id());
+        let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+        let cursor = state.cursor.char_range().map_or(0, |range| range.primary.index.0);
+        let after = text.char_indices().nth(cursor).map_or(text.len(), |(at, _)| at);
+        // From the top again after the last one.
+        let Some(at) = text[after..].find(query).map(|at| after + at).or_else(|| text.find(query)) else { return };
+        let start = text[..at].chars().count();
+        let found = start..start + query.chars().count();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(found.end))));
+        state.store(ctx, id);
+        let line = text[..at].matches('\n').count();
+        let version = self.panels[i].version();
+        self.navigation.places = vec![Place { version, lines: line..line + 1, found: Some(found), reveal: true }];
+        ctx.request_repaint();
+    }
+
     /// Drop what egui keeps for the editors of documents that are gone. The undo
     /// history of a long text is tens of megabytes, and egui never lets go of it.
     pub(super) fn forget_gone_editors(&self, ctx: &egui::Context) {
@@ -129,6 +177,78 @@ impl App {
             }
         });
     }
+}
+
+/// The height that lines of a text take, from the top of the first to the bottom
+/// of the last. The place between two lines has none.
+fn drawn_rows(galley: &egui::Galley, lines: &Range<usize>) -> egui::Rangef {
+    let (mut line, mut top, mut bottom) = (0, None, None);
+    for row in &galley.rows {
+        if line >= lines.start && top.is_none() {
+            top = Some(row.rect().top());
+        }
+        if line >= lines.end {
+            break;
+        }
+        bottom = Some(row.rect().bottom());
+        line += usize::from(row.ends_with_newline);
+    }
+    let top = top.or(bottom).unwrap_or(galley.rect.top());
+    egui::Rangef::new(top, bottom.unwrap_or(top).max(top))
+}
+
+/// Tint the rows of a place under its text, write a line number beside them, and return
+/// where the rows start. A place between two lines is drawn as a line itself.
+fn mark_place(
+    ui: &egui::Ui, t: &Tokens, below: egui::layers::ShapeIdx, galley: &egui::Galley, text_at: egui::Pos2, lines: &Range<usize>,
+) -> f32 {
+    let view = ui.clip_rect();
+    let rows = drawn_rows(galley, lines);
+    let (top, bottom) = (rows.min + text_at.y, rows.max + text_at.y);
+    let bar = egui::Rect::from_x_y_ranges(view.left()..=view.left() + 3.0, top..=bottom);
+    if bottom > top {
+        let tint = egui::Rect::from_x_y_ranges(view.x_range(), top..=bottom);
+        ui.painter().set(below, vec![
+            egui::Shape::rect_filled(tint, 0.0, t.accent_quiet),
+            egui::Shape::rect_filled(bar, 0.0, t.accent),
+        ]);
+    } else {
+        ui.painter().hline(view.x_range(), top, Stroke::new(1.0, t.accent));
+    }
+    let name = |line: usize| {
+        let name = format!("line {}", line + 1);
+        ui.painter().layout_no_wrap(name, TextStyle::Small.resolve(ui.style()), t.text_secondary)
+    };
+    let end = view.right() - ui.spacing().scroll.bar_width - 8.0;
+    // Beside the text of the first row in view that is short enough, or over the end of
+    // the first one if all of them are full.
+    let room = end - name(lines.end).size().x - 12.0 - text_at.x;
+    let mut next_line = 0;
+    let marked: Vec<(usize, egui::Rect)> = galley.rows.iter().filter_map(|row| {
+        let line = next_line;
+        next_line += usize::from(row.ends_with_newline);
+        let (row, y) = (row.rect(), row.rect().center().y);
+        (rows.contains(y) && view.y_range().contains(y + text_at.y)).then_some((line, row))
+    }).collect();
+    let row = marked.iter().find(|(_, row)| row.right() <= room).or(marked.first());
+    let (line, middle) = row.map_or((lines.start, top), |(line, row)| (*line, row.center().y + text_at.y));
+    let name = name(line);
+    let at = egui::Align2::RIGHT_CENTER.anchor_size(egui::pos2(end, middle), name.size()).expand2(Vec2::new(4.0, 0.0));
+    ui.painter().rect(at, radius::CHIP, t.surface_overlay, Stroke::new(1.0, t.border_strong), egui::StrokeKind::Inside);
+    ui.painter().galley(at.min + Vec2::new(4.0, 0.0), name, t.text_secondary);
+    top
+}
+
+/// Scroll so that a row is in view, with up to three rows of what comes before it.
+fn go_to(ui: &egui::Ui, view_height: f32, top: f32) {
+    let scale = ui.ctx().pixels_per_point();
+    let row = (ui.text_style_height(&TextStyle::Monospace) * scale).round() / scale;
+    let before = ((view_height / row - 1.0) / 2.0).floor().clamp(0.0, 3.0);
+    // egui leaves its usual gap over what it scrolls to, which would cut a row in half.
+    let gap = ui.spacing().item_spacing;
+    let view = ui.clip_rect();
+    let start = egui::pos2(view.left() + gap.x, top - before * row + gap.y);
+    ui.scroll_to_rect(egui::Rect::from_min_size(start, view.size()), Some(Align::Min));
 }
 
 /// The width to wrap a text of so many bytes at, which is the view's.

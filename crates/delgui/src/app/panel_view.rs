@@ -10,7 +10,62 @@ fn language_width(ui: &egui::Ui, label: &str) -> f32 {
     (ui::text_width(ui, ui::small(label)) + 2.0 * ui.spacing().button_padding.x).ceil()
 }
 
+/// What the strip over the diff says about the version on screen while a result
+/// is built.
+struct Tally {
+    changes: String,
+    /// The rest of the sentence, for a strip that has the room.
+    kept: String,
+    /// The button that takes several changes at once, with what it does.
+    take: Option<(String, String)>,
+}
+
 impl App {
+    fn tally(&self) -> Tally {
+        let plain = |changes: String| Tally { changes, kept: String::new(), take: None };
+        if !self.compares() {
+            return plain("Nothing to take yet".to_owned());
+        }
+        if !self.is_fresh() {
+            let running = self.renders.in_flight().is_some();
+            return plain(if running { "Comparing…" } else { "Count out of date" }.to_owned());
+        }
+        let cached = self.renders.cache.get(&self.shown);
+        if cached.is_some_and(|cached| cached.problem.is_some()) {
+            return plain("Take unavailable".to_owned());
+        }
+        let from = title(self.shown);
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        let differences = cached.map_or(0, |cached| cached.hunks.len());
+        // Compared with the text it was started from, every difference is a change of
+        // the result.
+        let effects = cached.and_then(|cached| cached.effects.as_ref())
+            .filter(|_| differences > 0 && self.original_panel() != Some(self.shown));
+        let Some(effects) = effects else {
+            return plain(format!("{differences} difference{} from {from}", plural(differences)));
+        };
+        let (changes, included) = (effects.changes(), effects.included());
+        let take = (included > 1).then(|| if included == changes {
+            (format!("Take all {changes}"), format!("Take every change that {from} has and the result has not, in one step."))
+        } else {
+            (
+                format!("Take {included} of {changes}"),
+                format!("Take the changes from {from} that replace nothing in the result. The others are for you to decide."),
+            )
+        });
+        Tally {
+            changes: match changes {
+                0 => format!("Nothing to take from {from}"),
+                n => format!("{n} change{} from {from}", plural(n)),
+            },
+            kept: match differences - changes {
+                0 => String::new(),
+                kept => format!(" · {kept} where {from} kept {}", self.original_name()),
+            },
+            take,
+        }
+    }
+
     /// One card per panel: what it holds, where it came from, and everything you
     /// can do to it behind a single menu that does not move.
     pub(super) fn panel_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -472,34 +527,11 @@ impl App {
         let result_exists = result_panel.is_some();
         let can_undo = self.result.can_undo();
         let reveal_pair = self.reveal_pair;
-        let fresh = self.is_fresh();
-        let merge_status = merging.then(|| {
-            if !self.compares() {
-                "Nothing to take yet".to_owned()
-            } else if !fresh {
-                if self.renders.in_flight().is_some() {
-                    "Comparing…".to_owned()
-                } else {
-                    "Count out of date".to_owned()
-                }
-            } else if self
-                .renders.cache
-                .get(&shown)
-                .is_some_and(|cached| cached.problem.is_some())
-            {
-                "Take unavailable".to_owned()
-            } else {
-                let left = self.renders.cache.get(&shown).map_or(0, |c| c.hunks.len());
-                format!(
-                    "{left} difference{} from {}",
-                    if left == 1 { "" } else { "s" },
-                    title(shown)
-                )
-            }
-        });
-        let mut seed: Option<Option<usize>> = None;
+        let tally = merging.then(|| self.tally());
+        let mut seed = None;
         let mut stop = false;
         let mut undo = false;
+        let mut take_undisputed = false;
         let mut go = None;
         let mut resume = None;
         let mut swap = false;
@@ -514,6 +546,7 @@ impl App {
             !self.panels[reference].text.is_empty() || !self.panels[shown].text.is_empty();
         let strip_height = ui::strip_height(ui);
 
+        let strip_width = ui.available_width();
         egui::containers::Sides::new()
             .shrink_left()
             .height(strip_height)
@@ -708,10 +741,21 @@ impl App {
                     {
                         undo = true;
                     }
-                    ui.label(
-                            ui::small(merge_status.as_deref().unwrap_or("Comparing…"))
-                                .color(t.text_muted),
-                    );
+                    if let Some(tally) = &tally {
+                        if let Some((label, details)) = &tally.take
+                            && ui::ghost(ui, label).on_hover_text(details).clicked()
+                        {
+                            take_undisputed = true;
+                        }
+                        // The names of the versions keep half of the strip.
+                        let whole = ui::small(format!("{}{}", tally.changes, tally.kept));
+                        let fits = ui.available_width() - ui::text_width(ui, whole.clone()) >= strip_width / 2.0;
+                        let count = ui.label((if fits { whole } else { ui::small(&tally.changes) }).color(t.text_muted));
+                        ui.ctx().accesskit_node_builder(count.id, |node| node.set_label(format!("{}{}", tally.changes, tally.kept)));
+                        if !fits && !tally.kept.is_empty() {
+                            count.on_hover_text(format!("{}{}", tally.changes, tally.kept));
+                        }
+                    }
                 } else {
                     let button = egui::Button::new("Combine…")
                         .corner_radius(radius::CONTROL)
@@ -724,12 +768,12 @@ impl App {
                             ui.label(ui::micro(ui, "start a result from").color(t.text_muted));
                             for (i, label) in &seeds {
                                 if ui::menu_item(ui, label).clicked() {
-                                    seed = Some(Some(*i));
+                                    seed = Some(Seed::Panel(*i));
                                     ui.close();
                                 }
                             }
                             if ui::menu_item(ui, "Start empty").clicked() {
-                                seed = Some(None);
+                                seed = Some(Seed::Empty);
                                 ui.close();
                             }
                         }).0);
@@ -768,8 +812,8 @@ impl App {
         } else if pair_revealed {
             self.reveal_pair = None;
         }
-        if let Some(from) = seed {
-            self.request_destructive(DestructiveAction::Reseed(from));
+        if let Some(seed) = seed {
+            self.request_destructive(DestructiveAction::Reseed(seed));
         }
         if let Some(i) = resume {
             self.resume_result(i);
@@ -782,6 +826,9 @@ impl App {
         }
         if undo {
             self.undo_take(ctx);
+        }
+        if take_undisputed {
+            self.take_undisputed(ctx);
         }
     }
 }

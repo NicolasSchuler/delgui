@@ -133,6 +133,7 @@ fn identical_then_edit_does_not_report_no_differences_from_stale_cache() {
             problem: None,
             warnings: Vec::new(),
             changes: 0,
+            effects: None,
             fit: Default::default(),
             took: Duration::ZERO,
         },
@@ -797,6 +798,7 @@ fn opening_find_again_selects_the_query_so_typing_replaces_it() {
         problem: None,
         warnings: Vec::new(),
         changes: 0,
+        effects: None,
         fit: Default::default(),
         took: Duration::ZERO,
     });

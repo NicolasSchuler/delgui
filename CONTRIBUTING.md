@@ -179,7 +179,7 @@ app with an empty gitconfig and default preferences, then renders at 2× through
 is untouched. Each scene has a dark PNG and a `-light.png` variant.
 
 - `delgui` shows `examples/config_before.rs` beside `examples/config_after.rs`.
-- `merge` starts from A and clicks the first **Use B's version**. Three differences remain.
+- `merge` starts from A and clicks the first **Use B's version**. Three changes remain.
 - `tutorial` takes the proposed timeout from the guide and keeps the original retry limit.
   Check that all four input lines are visible and one difference remains.
 
@@ -202,7 +202,7 @@ print its dimensions and size, which should stay under 250 KB.
   banner, the *4 differences in 1 block* note on screen in the hero, and in the merge scene three
   **Use B's version** rows inside the diff above the result, and the result editor shown whole.
 - Review every image before committing it anyway: no tofu boxes, a complete diff, the *1 of 1*
-  counter and its note in the hero, the *3 differences from B* count and the three take rows in
+  counter and its note in the hero, the *3 changes from B* count and the three take rows in
   the merge scene, and nothing from your own machine.
 - To change a scene, edit `showcase.rs`. The reasons for the window sizes are recorded there.
 

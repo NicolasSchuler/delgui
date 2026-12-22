@@ -1,16 +1,19 @@
 //! The questions asked over the window: help, discarding, quitting and saving
-//! an unchanged result. At most one is drawn, and it holds the keyboard.
+//! an unfinished merge. At most one is drawn, and it holds the keyboard.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use delgui_core::merge::Outstanding;
 use egui::scroll_area::ScrollBarVisibility;
 use egui::{Align, Frame, Layout, Margin, RichText, Stroke, TextStyle, Vec2};
 
 use super::document::Panel;
 use super::files::paths_refer_to_same_file;
-use super::merge_session::{MergeSession, SaveAction, SaveOutcome};
+use super::merge_session::{MergeSession, SaveAction, SaveOutcome, Unfinished};
 use super::messages::About;
-use super::{App, DestructiveAction, MAX_PANELS, tagged_file_name, title};
+use super::versions::Branch;
+use super::{App, DestructiveAction, MAX_PANELS, Seed, tagged_file_name, title};
 use crate::desktop;
 use crate::keys::{self, Action};
 use crate::theme::Tokens;
@@ -35,8 +38,8 @@ pub(super) enum Dialog {
         target_changed: bool,
         refused: Option<String>,
     },
-    /// A save of the untouched Git seed needs an explicit decision first.
-    SaveUnchanged { path: PathBuf, action: SaveAction, then: Then },
+    /// A save to Git's file that would leave something out without a word.
+    SaveUnfinished { path: PathBuf, action: SaveAction, then: Then, unfinished: Unfinished },
     /// Resetting the settings throws choices away. These are the names of those that
     /// would change.
     ResetSettings { changes: Vec<&'static str> },
@@ -48,6 +51,8 @@ pub(super) enum Then {
     Discard(DestructiveAction),
     AskToQuit,
     Quit,
+    /// Close the window, which asks first if another panel would lose something.
+    ReturnToGit,
 }
 
 /// What a dialog's button does to the work the dialog asks about, which is all
@@ -106,7 +111,7 @@ impl Card<'_> {
     ) -> Shown<T> {
         let t = Tokens::of(ctx.theme());
         let content = ctx.content_rect().size();
-        let width = (content.x - 64.0).clamp(280.0, 420.0);
+        let most = (content.x - 64.0).max(280.0);
         // Leave room for the frame outside the inner Ui.
         let height = (content.y - 112.0).clamp(180.0, 620.0);
         let shown = egui::Modal::new(self.id)
@@ -119,7 +124,7 @@ impl Card<'_> {
             )
             .backdrop_color(t.modal_backdrop)
             .show(ctx, |ui| {
-                ui.set_width(width);
+                ui.set_width(self.answers_width(ui, answers).max(420.0).min(most));
                 ui.set_max_height(height);
                 let end = ui.cursor().top() + height;
                 ui.label(ui::heading(&t, self.heading));
@@ -180,6 +185,16 @@ impl Card<'_> {
         Shown { choice, dismissed: dismissed || way_out.clicked(), way_out: way_out.id }
     }
 
+    /// What the buttons take in one row.
+    fn answers_width<T>(&self, ui: &egui::Ui, answers: &[Answer<'_, T>]) -> f32 {
+        let gap = ui.spacing().item_spacing.x;
+        let button = |label: &str, shortcut: &str| {
+            let shortcut = if shortcut.is_empty() { 0.0 } else { 2.0 * gap + ui::text_width(ui, shortcut) };
+            ui::button_width(ui, label) + shortcut + gap
+        };
+        answers.iter().map(|answer| button(answer.label, answer.shortcut)).sum::<f32>() + button(self.way_out, "Esc")
+    }
+
     fn footer<T: Copy>(&self, ui: &mut egui::Ui, t: &Tokens, answers: &[Answer<'_, T>]) -> (Option<T>, egui::Response) {
         debug_assert!(answers.iter().filter(|answer| answer.tone == Tone::Constructive).count() < 2, "one recommendation");
         // A dialog that asks nothing has only the way out, in the corner.
@@ -203,6 +218,20 @@ impl Card<'_> {
             (choice, ui::framed(ui, t, self.way_out, "Esc"))
         }).inner
     }
+}
+
+/// How many places the question about an unfinished merge names. It counts the rest.
+const PLACES_NAMED: usize = 4;
+
+/// Where a result lacks something, from top to bottom, and whose change it is:
+/// nobody's in particular in a conflict.
+fn places(lacks: &Outstanding) -> Vec<(Range<usize>, Option<Branch>)> {
+    let kinds = [(&lacks.conflicts, None), (&lacks.ours, Some(Branch::Ours)), (&lacks.theirs, Some(Branch::Theirs))];
+    let mut places: Vec<_> = kinds.into_iter()
+        .flat_map(|(ranges, gone)| ranges.iter().map(move |range| (range.clone(), gone)))
+        .collect();
+    places.sort_by_key(|(at, _)| at.start);
+    places
 }
 
 /// Why the save a question offered did not happen, above the question: it covers
@@ -265,7 +294,9 @@ impl App {
             DestructiveAction::Reload(i) => self.reload_panel(i),
             DestructiveAction::Clear(i) => self.clear_panel(i),
             DestructiveAction::Remove(i) => self.remove_panel(i),
-            DestructiveAction::Reseed(seed) => self.start_result(seed),
+            DestructiveAction::Reseed(Seed::Empty) => self.start_result(None),
+            DestructiveAction::Reseed(Seed::Panel(i)) => self.start_result(Some(i)),
+            DestructiveAction::Reseed(Seed::Merge) => self.start_merge(),
         }
     }
 
@@ -281,15 +312,15 @@ impl App {
         };
     }
 
-    /// Ask before a save that would resolve Git's conflict with the text it
-    /// started from, and remember the question this one interrupts.
-    pub(super) fn confirm_unchanged_save(&mut self, path: PathBuf, action: SaveAction) {
+    /// Ask before Git gets a result that leaves something out, and remember the
+    /// question this one interrupts.
+    pub(super) fn ask_about_unfinished(&mut self, path: PathBuf, action: SaveAction, unfinished: Unfinished) {
         let then = match self.dialog.take() {
             Some(Dialog::Discard { action, .. }) => Then::Discard(action),
             Some(Dialog::Quit { .. }) => Then::AskToQuit,
-            Some(Dialog::Help | Dialog::SaveUnchanged { .. } | Dialog::ResetSettings { .. }) | None => Then::Stay,
+            Some(Dialog::Help | Dialog::SaveUnfinished { .. } | Dialog::ResetSettings { .. }) | None => Then::Stay,
         };
-        self.dialog = Some(Dialog::SaveUnchanged { path, action, then });
+        self.dialog = Some(Dialog::SaveUnfinished { path, action, then, unfinished });
     }
 
     /// Open the quit prompt. `refused` is why a save it offered did not happen,
@@ -386,47 +417,109 @@ impl App {
         });
     }
 
-    /// Saving the starting text can be intentional, but must not silently
-    /// resolve Git's conflict before the user has made that choice.
-    pub(super) fn seed_save_modal(&mut self, ctx: &egui::Context) {
-        let Some(Dialog::SaveUnchanged { path, action, .. }) = &self.dialog else { return };
+    /// What the result has in a place that lacks a change, and who made the change.
+    fn lack(&self, at: &Range<usize>, gone: Option<Branch>) -> String {
+        let letter = |branch| self.side_panel(branch).map(title);
+        let who = match gone {
+            Some(branch) => letter(branch).map_or("One side".into(), String::from),
+            None => match (letter(Branch::Ours), letter(Branch::Theirs)) {
+                (Some(ours), Some(theirs)) => format!("{ours} and {theirs} both"),
+                _ => "Both sides".into(),
+            },
+        };
+        if at.is_empty() {
+            let place = if at.start == 0 { "at the start".into() } else { format!("after line {}", at.start) };
+            let missing = if gone.is_some() { "It is missing." } else { "The result has neither." };
+            return format!("{who} added something {place}. {missing}");
+        }
+        let (lines, them) = if at.len() == 1 {
+            (format!("Line {} is", at.end), "it")
+        } else {
+            (format!("Lines {}–{} are", at.start + 1, at.end), "them")
+        };
+        let state = if gone.is_some() { "the original text again" } else { "still the original text" };
+        format!("{lines} {state}. {who} changed {them}.")
+    }
+
+    /// Git commits what a save gives it, so what is missing in a result has to be
+    /// said before that. Nothing says it afterwards.
+    pub(super) fn unfinished_save_modal(&mut self, ctx: &egui::Context) {
+        let Some(Dialog::SaveUnfinished { path, action, unfinished, .. }) = &self.dialog else { return };
         let (path, action) = (path.clone(), *action);
         // This modal takes the quit guard's drawing slot. Native window/menu
         // closes still need cancelling while the save decision is pending.
         if ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+        let mut first = None;
+        let (heading, sentences) = match unfinished {
+            Unfinished::Lacks(lacks) => {
+                let places = places(lacks);
+                let mut sentences: Vec<_> = places.iter().take(PLACES_NAMED).map(|(at, gone)| self.lack(at, *gone)).collect();
+                match places.len().saturating_sub(PLACES_NAMED) {
+                    0 => {}
+                    1 => sentences.push("1 more place like these.".into()),
+                    more => sentences.push(format!("{more} more places like these.")),
+                }
+                first = places.into_iter().next();
+                ("Save an unfinished merge?", sentences)
+            }
+            Unfinished::Empty => ("Save an empty file?", vec!["The result has no text.".to_owned()]),
+            Unfinished::Unknown(reason) => {
+                let text = "Git could not compare the result with both sides. Something may be missing in it.";
+                ("Save without a check?", vec![text.to_owned(), reason.clone()])
+            }
+        };
         // Not the blue one: the question is here because this save is more often
         // a slip than a decision.
-        let save = Answer { tone: Tone::Neutral, label: "Save unchanged result", shortcut: "", choice: () };
-        let modal_id = egui::Id::new("save-unchanged-result");
+        let save = Answer { tone: Tone::Neutral, label: "Save anyway", shortcut: "", choice: () };
+        let modal_id = egui::Id::new("save-unfinished-merge");
         let shown = Card {
-            id: modal_id, role: egui::accesskit::Role::AlertDialog,
-            name: "Save unchanged result?", heading: "Save unchanged result?",
-            body_name: "Unchanged result details", tall: false, way_out: "Cancel",
-        }.show(ctx, |ui, _| {
-            ui.label("Nothing has been taken yet, and the result still matches its starting text. Saving to Git's target replaces the conflict with this unchanged text and marks it resolved.");
+            id: modal_id, role: egui::accesskit::Role::AlertDialog, name: heading, heading,
+            body_name: "What the result lacks", tall: false, way_out: "Go back",
+        }.show(ctx, |ui, t| {
+            for sentence in &sentences {
+                ui.label(sentence);
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new("If you save it now, Git takes the merge as finished.").color(t.text_secondary));
         }, &[save]);
         let confirm = shown.choice.is_some();
         self.enter_modal_focus(ctx, modal_id, shown.way_out, None);
-        if confirm || shown.dismissed {
-            let Some(Dialog::SaveUnchanged { then, .. }) = self.dialog.take() else { return };
-            self.leave_modal_focus(ctx, modal_id);
-            let outcome = match self.result_panel() {
-                Some(i) if confirm => self.write_result_to(i, path, action),
-                _ => SaveOutcome::Cancelled,
-            };
-            let saved = outcome == SaveOutcome::Saved;
-            let refused = if let SaveOutcome::Refused(reason) = outcome { Some(reason) } else { None };
-            match then {
-                Then::Stay => {}
-                Then::Discard(action) if saved => self.apply_destructive(action),
-                Then::Discard(action) => {
-                    self.dialog = Some(Dialog::Discard { action, restore_focus: None, refused });
-                }
-                Then::Quit if saved => self.close(ctx),
-                Then::Quit | Then::AskToQuit => self.ask_to_quit(refused),
+        if !confirm && !shown.dismissed {
+            return;
+        }
+        let Some(Dialog::SaveUnfinished { then, .. }) = self.dialog.take() else { return };
+        self.leave_modal_focus(ctx, modal_id);
+        if !confirm {
+            // Back to the merge, not to a question that waited for the save.
+            if let Some((at, gone)) = first {
+                self.show_place(at, gone);
             }
+            return;
+        }
+        let outcome = match self.result_panel() {
+            Some(i) => {
+                if let Some(session) = &mut self.mergetool {
+                    session.accept(&self.panels[i].text);
+                }
+                self.write_result_to(i, path, action)
+            }
+            None => SaveOutcome::Cancelled,
+        };
+        let saved = outcome == SaveOutcome::Saved;
+        let refused = if let SaveOutcome::Refused(reason) = outcome { Some(reason) } else { None };
+        match then {
+            Then::Stay => {}
+            Then::Discard(action) if saved => self.apply_destructive(action),
+            Then::Discard(action) => {
+                self.dialog = Some(Dialog::Discard { action, restore_focus: None, refused });
+            }
+            Then::Quit if saved => self.close(ctx),
+            Then::Quit | Then::AskToQuit => self.ask_to_quit(refused),
+            Then::ReturnToGit if saved => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            // The message over the diff says why it was not saved.
+            Then::ReturnToGit => {}
         }
     }
 
@@ -565,9 +658,9 @@ impl App {
             self.close_allowed = false;
             return false;
         }
-        // `seed_save_modal` takes the quit prompt's place, and cancels for
+        // `unfinished_save_modal` takes the quit prompt's place, and cancels for
         // itself only in a frame where it is drawn.
-        if matches!(self.dialog, Some(Dialog::SaveUnchanged { .. })) {
+        if matches!(self.dialog, Some(Dialog::SaveUnfinished { .. })) {
             self.close_allowed = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             return true;
@@ -586,6 +679,19 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         self.ask_to_quit(None);
         true
+    }
+
+    /// Save for Git, and if that worked, close the window the way its own button does.
+    pub(super) fn save_and_return_to_git(&mut self, ctx: &egui::Context) {
+        match self.save_result(SaveAction::Save) {
+            SaveOutcome::Saved => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            SaveOutcome::NeedsConfirmation => {
+                if let Some(Dialog::SaveUnfinished { then, .. }) = &mut self.dialog {
+                    *then = Then::ReturnToGit;
+                }
+            }
+            SaveOutcome::Cancelled | SaveOutcome::Refused(_) => {}
+        }
     }
 
     fn close(&mut self, ctx: &egui::Context) {
@@ -644,7 +750,7 @@ impl App {
             has_result.then_some(if other_unsaved {
                 ("Save to Git target", Choice::Save)
             } else {
-                ("Save to Git target and quit", Choice::SaveAndQuit)
+                ("Save and return to Git", Choice::SaveAndQuit)
             })
         } else {
             result.is_some().then_some(if other_unsaved {
@@ -765,7 +871,7 @@ impl App {
                 }
                 SaveOutcome::Cancelled => leave = false,
                 SaveOutcome::NeedsConfirmation => {
-                    if save_and_quit && let Some(Dialog::SaveUnchanged { then, .. }) = &mut self.dialog {
+                    if save_and_quit && let Some(Dialog::SaveUnfinished { then, .. }) = &mut self.dialog {
                         *then = Then::Quit;
                     }
                     leave = false;

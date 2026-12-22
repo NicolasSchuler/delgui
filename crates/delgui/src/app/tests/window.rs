@@ -122,10 +122,13 @@ pub(super) fn press(window: &mut Window, modifiers: egui::Modifiers, key: Key) {
     settle(window);
 }
 
-/// A place in the first line of the control whose name starts with `prefix`. An editor
-/// is as tall as all of its text, and a low panel shows only the start of that.
+/// A place in the first line that is in view of the control whose name starts with
+/// `prefix`. An editor is as tall as all of its text.
 fn first_line(window: &Window, prefix: &str) -> egui::Pos2 {
-    let rect = place_of(window, prefix);
+    let named = |i: usize| if window.state().panels[i].result { "Result editor".into() } else { format!("Panel {} editor", title(i)) };
+    let editor = (0..window.state().panels.len()).find(|&i| prefix.starts_with(&named(i)));
+    let in_view = editor.and_then(|i| window.ctx.read_response(window.state().panels[i].editor_id()));
+    let rect = in_view.map_or_else(|| place_of(window, prefix), |editor| editor.interact_rect);
     egui::pos2(rect.center().x, rect.top() + rect.height().min(32.0) / 2.0)
 }
 

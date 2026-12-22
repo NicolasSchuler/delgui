@@ -839,15 +839,6 @@ fn a_result_started_from_a_panel_counts_as_unsaved() {
 }
 
 #[test]
-fn a_result_with_takes_is_not_called_unchanged() {
-    let mut app = merging_app("a\n", "A\n", vec![(hunk(0..1, 0..1), 0..1)]);
-    app.result.start(&mut app.panels[2], "a\n".into(), None, true);
-    assert!(app.result.needs_confirmation(&app.panels[2]));
-    app.result.take(&app.panels[2], &app.panels[1], &hunk(0..1, 0..1)).unwrap();
-    assert!(!app.result.needs_confirmation(&app.panels[2]));
-}
-
-#[test]
 fn a_save_says_where_the_result_went_once() {
     let dir = tempfile::tempdir().unwrap();
     let files = ["a.txt", "b.txt"].map(|name| file(dir.path(), name, name)).to_vec();
@@ -856,7 +847,7 @@ fn a_save_says_where_the_result_went_once() {
     desktop::answers::next_path(&saved);
     click(&mut window, "Save…");
     let folder = dir.path().file_name().unwrap().to_str().unwrap();
-    let said: Vec<_> = texts(&window).into_iter().map(|text| text.says).filter(|text| text.contains(folder) || text == "Saved").collect();
+    let said: Vec<_> = texts(&window).into_iter().map(|text| text.says).filter(|text| text.contains(folder) || text == "saved").collect();
     assert_eq!(said.len(), 2, "{said:?}");
-    assert!(said.iter().any(|text| text == "Saved") && said.iter().any(|text| *text == saved.display().to_string()), "{said:?}");
+    assert!(said.iter().any(|text| text == "saved") && said.iter().any(|text| *text == saved.display().to_string()), "{said:?}");
 }

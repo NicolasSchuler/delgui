@@ -9,27 +9,37 @@ delgui puts it in a separate **result** panel. Your input files stay as they wer
 
 1. Open or paste your versions. Click **Combine…** and choose the closest starting point,
    such as **A**. Choose **Start empty** to write from scratch.
-2. Select the version you want to take changes from, such as **B**. The result is now the
-   baseline. Read each difference from the result on the left to B on the right.
-3. Click **Use B's version** above a change to replace just those lines in the result.
-   To take the current change from the keyboard, press <kbd>⌘⇧Enter</kbd> or <kbd>Ctrl+Shift+Enter</kbd>.
+2. Select another version, such as **B**. The result is now the baseline. Read each
+   difference from the result on the left to B on the right.
+3. Click **Use B's version** above a difference to replace just those lines in the result.
+   To take the current one from the keyboard, press <kbd>⌘⇧Enter</kbd> or <kbd>Ctrl+Shift+Enter</kbd>.
+   **Take all** takes every change from B that does not replace something you already have.
 4. Switch to another tab to take changes from that version. If two versions changed the
-   same lines, take the closer one and edit the result by hand.
+   same lines, a note beside the button says what you would lose. Take the closer one and
+   edit the result by hand.
+
+**Restore A's text** takes something out of the result again. You see it instead of
+**Use C's version** where C has the same text as A, the version you started from.
 
 To start directly from the first file, run `delgui --combine ours.rs theirs.rs`.
 Leave a panel free for the result. There’s room for five inputs and one result.
 
 <a href="images/merge-light.png" title="Open the screenshot at full size"><picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/merge.png">
-  <img src="images/merge-light.png" alt="The result at the bottom contains B’s new greeting. The strip shows three remaining differences from B and offers Undo.">
+  <img src="images/merge-light.png" alt="The result at the bottom contains B’s new greeting. The strip shows that three changes from B are left, and offers Undo.">
 </picture></a>
 
 In the [example files](comparing.md#try-the-example-files), taking B’s greeting leaves
-three differences. To keep A’s greeting and take the validation check instead, start
-from A and choose **Use B's version** above the change containing `cfg.validate()?`.
+three changes. To keep A’s greeting and take the validation check instead, start
+from A and choose **Use B's version** above the difference containing `cfg.validate()?`.
 
-**The count compares the result with the selected version.** You can save at any count.
-Switching tabs can make the count go up because you’re comparing against a different version.
+**The count is about the selected version.** For example, **2 changes from C · 1 where C kept A's
+text** means that C has two changes you can take. You can save at any count, and it is different in
+each tab. If you edit or remove the version you started from, delgui can no longer tell the two
+apart. It then counts differences, and every button says **Use C's version**.
+
+**The result and the selected version show where you are.** They scroll to the current difference and
+mark its lines. To go to another one, click its place, such as **line 16**, beside the button.
 
 During a merge, delgui shows **Differences only** and turns off ignore filters. Your choices
 return when you stop building. If delgui cannot match the visible changes to the exact lines

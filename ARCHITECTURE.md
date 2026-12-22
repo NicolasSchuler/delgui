@@ -31,13 +31,20 @@ crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
     app          frame loop, UI composition, scheduling, focus, close guards (delegates state and views)
     app/document         Panel buffers, their header tags, DocumentId, revisions, snapshots [-> files,
                          delgui-core::{delta, language}]
-    app/result           ResultState, seed, bounded take undo/redo, saved or copied since [-> document, delgui-core::merge]
-    app/merge_session    Git MERGED destination, expected bytes, exit resolution [-> document, files]
+    app/result           ResultState, what it was started from, bounded take undo/redo, saved or
+                         copied since [-> document, delgui-core::merge]
+    app/versions         the three versions Git hands over for a merge: what of them goes together by
+                         itself, and what a result lacks [-> document,
+                         delgui-core::{comparison, delta, merge}]
+    app/merge_session    Git MERGED destination, expected bytes, exit resolution, and why a save needs
+                         a second look [-> document, files, versions, delgui-core::{delta, merge}]
+    app/effects          what taking each difference does, seen from the text a result was started
+                         from [-> versions, delgui-core::{comparison, delta, merge}]
     app/files            bounded reads, inode/entry checks, where a link leads, atomic writes
     app/follow           watcher subscriptions and per-path reload deadlines [-> document, files,
                          delgui-core::watch]
     app/render_controller single-flight worker, Cancel, RenderKey cache and last failure [-> document,
-                         settings, delgui-core::{ansi, comparison, delta, fit, merge}]
+                         effects, settings, versions, delgui-core::{ansi, comparison, delta, fit, merge}]
     app/messages         what went wrong or is left to do, and the button for it [-> desktop, document, ui]
     app/navigation       per-pair hunk, Find, and scroll positions [-> document]
     app/preferences      committed settings, drafts, reset, discovery, effective Options [-> render_controller,
@@ -47,17 +54,19 @@ crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
     app/panel_view       input panels, their headers and menus, the comparison strip [-> desktop, document,
                          keys, messages, preferences, theme, ui]
     app/diff_view        diff, navigation row, Find bar, take controls, empty states [-> desktop, dialogs,
-                         document, keys, messages, render, settings, theme, ui, delgui-core::{ansi,
-                         merge}]
-    app/result_view      the band the result is edited in [-> keys, merge_session, settings, theme, ui]
+                         document, effects, keys, messages, navigation, render, settings, theme, ui,
+                         versions, delgui-core::{ansi, merge}]
+    app/result_view      the band the result is edited in [-> keys, merge_session, settings, theme, ui,
+                         versions]
     app/editor           the text editor of the input panels and of the result, its line width, focus
-                         ring and undo history [-> document, theme, ui]
+                         ring, undo history and marked place [-> document, navigation, theme, ui]
     app/settings_view    settings drawer, and where the keyboard goes when it closes [-> dialogs, font_list,
                          fonts, preferences, settings, theme, ui, delgui-core::delta]
     app/font_list        the open list a font is chosen from, and the thread that draws its names
                          [-> fonts, theme, ui]
     app/dialogs          help and the questions before discarding, resetting, quitting or saving [-> desktop,
-                         document, files, hotkey, keys, merge_session, messages, theme, ui]
+                         document, files, hotkey, keys, merge_session, messages, theme, ui, versions,
+                         delgui-core::merge]
   Presentation & platform leaves:
     theme        colour/spacing/type Tokens -> egui Visuals [-> fonts]
     ui           reusable styled controls [-> theme]
@@ -107,9 +116,9 @@ Extend along these seams without modifying unrelated core logic:
 
 ## Core Invariants
 
-- **Single patch truth:** Core runs `git diff --no-index` once and outside every repository, pipes that exact patch to `delta`, and derives equality, Copy diff, and verified merge hunks from it. Merge mode pins zero context, exact matching, and Myers without indent heuristic on a copy of preferences.
+- **Single patch truth:** Core runs `git diff --no-index` once and outside every repository, pipes that exact patch to `delta`, and derives equality, Copy diff, and verified merge hunks from it. What a take does is worked out from two more exact diffs, against the text the result was started from. Merge mode pins zero context, exact matching, and Myers without indent heuristic on a copy of preferences.
 - **Immutable snapshots & cheap keys:** GUI sends `Panel::snapshot()` via `/dev/fd/N` pipes; `RenderKey` tracks `(DocumentId, revision)` + `Options::fingerprint()`. Only an exact fresh match authorizes Take or Copy; cancelled/late worker results never overwrite newer state.
-- **Sync UI vs. background workers:** Each comparison runs Git and delta on a worker with `Cancel` and bounded limits. The language list, a retry of the theme and gitconfig lists, the font scan and the names in an open font list have workers without `Cancel`, and file events arrive on the watcher's thread. The rest runs on the UI thread and can hold it up: every file read, reload and save. Before the window opens, `main` checks delta and Git and reads the theme and gitconfig lists, all four at the same time, and waits for them. `render` keeps drawing cheap by shaping only the 192-row chunks near the viewport.
+- **Sync UI vs. background workers:** Each comparison runs Git and delta on a worker with `Cancel` and bounded limits. The language list, a retry of the theme and gitconfig lists, the font scan and the names in an open font list have workers without `Cancel`, and file events arrive on the watcher's thread. The rest runs on the UI thread and can hold it up: every file read, reload and save, and a save for Git compares the result with Git's versions first. Before the window opens, `main` checks delta and Git and reads the theme and gitconfig lists, all four at the same time, and waits for them. With `--mergetool` it then waits for two diffs, which show what goes together without a decision. `render` keeps drawing cheap by shaping only the 192-row chunks near the viewport.
 - **Validation & safety boundaries:** Enforce `MAX_PANEL_BYTES` / `MAX_TARGET_BYTES` at ingress, validate user fonts with `read-fonts` before `epaint`, write files atomically, protect Git `MERGED` targets in `MergeSession`, and run close/Quit guards in `App::logic` (handling hidden windows and macOS `terminate:`).
 
 Measured justifications and test-pinned edge cases live in [docs/design-constraints.md](docs/design-constraints.md) and [docs/research.md](docs/research.md).

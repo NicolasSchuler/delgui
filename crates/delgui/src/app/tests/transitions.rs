@@ -231,6 +231,8 @@ fn focused_undo_cannot_restore_an_earlier_result_document() {
     app.paste_into_new_panel(Some("seed-two\n".into()));
     app.start_result(Some(0));
     let ctx = ready_window(&mut app);
+    app.focus_panel = Some(app.reference);
+    app_ui_test_pass(&mut app, &ctx, vec![]);
     app_ui_test_pass(&mut app, &ctx, vec![egui::Event::Text("edited".into())]);
     assert!(app.panels[app.reference].text.contains("edited"));
     app.start_result(Some(1));
@@ -266,7 +268,7 @@ fn the_recovery_copy_preserves_disk_bytes_independently_of_the_editable_result()
 fn merge_verification_rejects_devices_oversize_targets_and_dangling_links() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("target");
-    let open = || MergeSession::open(MergeTool {
+    let open = || settled_session(MergeTool {
         merged: path.clone(),
         resolved: Arc::new(AtomicBool::new(false)),
     });

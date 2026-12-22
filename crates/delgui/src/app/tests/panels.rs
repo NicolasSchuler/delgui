@@ -191,7 +191,7 @@ fn opening_a_selected_result_preserves_contents_and_save_identity() {
             app.start_result(Some(0));
             let result = app.result_panel().unwrap();
             if mergetool {
-                app.mergetool = Some(MergeSession::open(MergeTool {
+                app.mergetool = Some(settled_session(MergeTool {
                     merged: saved.clone(),
                     resolved: resolved.clone(),
                 }));

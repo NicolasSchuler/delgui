@@ -235,7 +235,15 @@ pub(super) fn same_entry(a: &Path, b: &Path) -> bool {
         let parent = if parent.is_empty() { Path::new(".") } else { Path::new(parent) };
         Some(parent.canonicalize().ok()?.join(path.file_name()?))
     };
-    entry(a).zip(entry(b)).is_some_and(|(a, b)| a == b)
+    entry(a).zip(entry(b)).is_some_and(|(a, b)| a == b || two_spellings(&a, &b))
+}
+
+/// Whether two names in one folder are the same entry, on a disk that ignores case
+/// or how an accent is written. The names of a hard link are not: the folder has both.
+fn two_spellings(a: &Path, b: &Path) -> bool {
+    let listed = |path: &Path| path.parent().and_then(|folder| folder.read_dir().ok())
+        .is_some_and(|mut entries| entries.any(|entry| entry.is_ok_and(|entry| entry.path() == path)));
+    a.parent() == b.parent() && paths_refer_to_same_file(a, b) && !(listed(a) && listed(b))
 }
 
 /// Git's conflict target can contain all three inputs, markers and context.

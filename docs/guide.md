@@ -37,7 +37,7 @@ the retry limit from 2 to 5. The differences are close together, so the counter 
 2. Click the button above `timeout_seconds`.
 3. Check the result. It should contain `timeout_seconds=45` and `retries=2`.
 
-> **One difference left?** That’s expected. The result still differs from B because you kept
+> **One change left?** That’s expected. The result still differs from B because you kept
 > A’s retry limit. You can finish with a difference still on screen.
 
 <a href="images/tutorial-light.png" title="Open the screenshot at full size"><picture>

@@ -2,10 +2,32 @@
 //! waiting for the next layout must never be replayed against a different pair.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use super::{DocumentId, Panel, moved_cursor};
 
 type Pair = (DocumentId, DocumentId);
+
+/// Lines that the user was led to, for the editor that shows them.
+pub(super) struct Place {
+    /// The version of the panel's text. An edit makes it another one, and the
+    /// place is forgotten.
+    pub(super) version: (DocumentId, u64),
+    /// An empty range is the place between two lines.
+    pub(super) lines: Range<usize>,
+    /// The characters of the text that Find was looking for.
+    pub(super) found: Option<Range<usize>>,
+    /// The editor still has to go there.
+    pub(super) reveal: bool,
+}
+
+/// Lines of the baseline to go to, once an up-to-date comparison can say which
+/// difference is there.
+pub(super) struct Wanted {
+    pub(super) lines: Range<usize>,
+    /// Without a difference in these very lines, go to the nearest one. Otherwise stay.
+    pub(super) or_near: bool,
+}
 
 #[derive(Default)]
 pub(super) struct Navigation {
@@ -14,6 +36,12 @@ pub(super) struct Navigation {
     pub(super) hunk_cursor: usize,
     pub(super) find_cursor: usize,
     pub(super) reveal_hunk: bool,
+    pub(super) wanted: Option<Wanted>,
+    /// After a take, go on with the next change as soon as the new comparison
+    /// can say which one that is.
+    pub(super) moving_on: bool,
+    /// Where the difference that was gone to is in its two texts.
+    pub(super) places: Vec<Place>,
     pub(super) pending_find_move: isize,
     pub(super) find_jump: bool,
     pub(super) diff_offset: f32,

@@ -293,7 +293,7 @@ pub fn discard(ui: &mut Ui, t: &Tokens, label: &str) -> bool {
 }
 
 /// A button with a frame at rest, for the way out of a dialog: it has to look
-/// like something to press without looking recommended.
+/// like something to press without looking recommended. `shortcut` may be empty.
 pub fn framed(ui: &mut Ui, t: &Tokens, label: &str, shortcut: &str) -> egui::Response {
     let mut button = Button::new(label)
         .corner_radius(radius::CONTROL)

@@ -1094,6 +1094,31 @@ fn additions_and_deletions_are_told_apart_at_both_ends_of_a_file() {
     assert_eq!(effects(original, "a\nb\n", "b\nc\n"), [Effect::OwnChange, Effect::RestoresOriginal]);
 }
 
+/// What a warning beside a take is built from: whose change goes, and who else
+/// changed the same lines.
+#[test]
+fn a_take_names_the_changes_it_removes_and_those_beside_it() {
+    let original = numbered(&[], "");
+    let result = numbered(&[10, 20], "ours").replace("line 30\n", "");
+    let candidate = numbered(&[20, 40], "theirs");
+    let made = exact(&original, &result);
+    let takes = exact(&result, &candidate);
+    let removed: Vec<_> = takes.iter()
+        .map(|take| merge::replaced(take, &made).iter().map(|change| change.old.clone()).collect::<Vec<_>>())
+        .collect();
+    // The candidate kept lines 10 and 30, changed line 20 too, and line 40 alone.
+    assert_eq!(removed, [only(9..10), only(19..20), only(29..30), vec![]]);
+    assert_eq!(merge::replaced(&takes[0], &[]), [], "a result without changes loses none");
+
+    let own = exact(&original, &candidate);
+    let beside = |take: &Hunk| own.iter().map(|change| merge::shares_lines(take, change)).collect::<Vec<_>>();
+    assert_eq!(takes.iter().map(beside).collect::<Vec<_>>(), [[false, false], [true, false], [false, false], [false, true]]);
+    // A deletion leads to no line, only to the place between two of them.
+    let deletion = &exact(&original, &original.replace("line 30\n", ""))[0];
+    assert!(deletion.new.is_empty() && merge::shares_lines(deletion, deletion));
+    assert!(!merge::shares_lines(deletion, &own[0]) && !merge::shares_lines(deletion, &own[1]));
+}
+
 #[test]
 fn exact_hunks_leave_out_nothing_that_the_screen_ignores() {
     let ignore = IgnoreRules { whitespace: Whitespace::All, matching: Some(".*".into()), ..IgnoreRules::default() };

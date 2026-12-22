@@ -271,7 +271,7 @@ fn after_first_take(theme: ThemeChoice, scene: Scene, left: usize) -> image::Rgb
     settle(&mut harness);
 
     let window = scene.window();
-    let label = format!("{left} difference{} from B", if left == 1 { "" } else { "s" });
+    let label = format!("{left} change{} from B", if left == 1 { "" } else { "s" });
     let count = harness.get_by_label(&label).rect();
     assert_inside(count, window, "the strip's count of what is left", "the window");
     let undo = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Undo");
@@ -291,7 +291,7 @@ fn after_first_take(theme: ThemeChoice, scene: Scene, left: usize) -> image::Rgb
     render(&mut harness)
 }
 
-/// Start with A and take B's greeting. Three differences remain.
+/// Start with A and take B's greeting. Three changes remain.
 #[test]
 #[ignore = "draws docs/images; run deliberately with scripts/showcase.sh"]
 fn merge() {

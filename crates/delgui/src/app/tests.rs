@@ -16,6 +16,7 @@ mod journeys;
 mod layout;
 mod lifecycle;
 mod look;
+mod merging;
 mod messages;
 mod navigation;
 mod painter;
@@ -27,6 +28,7 @@ mod transitions;
 mod window;
 
 use super::dialogs::Then;
+use super::merge_session::Unfinished;
 use super::settings_view::shell_quote;
 use super::*;
 use crate::settings::ThemeChoice;
@@ -118,8 +120,14 @@ fn asks_to_quit(app: &App) -> bool {
     matches!(app.dialog, Some(Dialog::Quit { .. }))
 }
 
-fn asks_about_unchanged(app: &App) -> bool {
-    matches!(app.dialog, Some(Dialog::SaveUnchanged { .. }))
+fn asks_about_unfinished(app: &App) -> bool {
+    matches!(app.dialog, Some(Dialog::SaveUnfinished { .. }))
+}
+
+/// A session for a merge that has nothing to decide, whatever its result holds.
+fn settled_session(tool: MergeTool) -> MergeSession {
+    let nothing = [Panel::empty(), Panel::empty(), Panel::empty()];
+    MergeSession::open(tool, Versions::compare(&test_delta(), &nothing, &Options::default()))
 }
 
 fn modal_test_context() -> (egui::Context, egui::Rect) {
@@ -226,6 +234,7 @@ fn cache_long_diff(app: &mut App, rows: usize, hunks: Vec<(Hunk, Range<usize>)>)
         problem: None,
         warnings: Vec::new(),
         changes: 0,
+        effects: None,
         fit: Default::default(),
         took: Duration::ZERO,
     });
@@ -314,6 +323,7 @@ fn rendered_for(key: RenderKey) -> Cached {
         problem: None,
         warnings: Vec::new(),
         changes: 0,
+        effects: None,
         fit: Default::default(),
         columns: 120,
         took: Duration::ZERO,
@@ -342,6 +352,7 @@ fn merging_app(base: &str, cand: &str, hunks: Vec<(Hunk, Range<usize>)>) -> App 
             problem: None,
             warnings: Vec::new(),
             changes: 0,
+            effects: None,
             fit: Default::default(),
             took: Duration::ZERO,
         },

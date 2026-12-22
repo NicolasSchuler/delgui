@@ -23,16 +23,16 @@ fn git_s_files_keep_their_positions_even_when_the_ancestor_is_empty() {
     assert_eq!(app.panels[0].path.as_ref(), Some(&base));
     assert_eq!(app.panels[1].path.as_ref(), Some(&local));
     assert_eq!(app.panels[2].path.as_ref(), Some(&remote));
-    // The ancestor seeds the result, which is then the baseline: each side's
-    // changes are differences to take, rather than a diff against git's own
-    // half-merged file and its conflict markers.
+    // The result starts with what Git merges by itself, and is then the baseline:
+    // what is left of either side is a difference to take, rather than a diff
+    // against git's own half-merged file and its conflict markers.
     let result = app.result_panel().expect("a result to merge into");
-    assert!(app.merge_status().unwrap().text.starts_with("Resolving "));
+    assert_eq!(app.merge_status().unwrap().text, "1 conflict is left.");
     assert_eq!(app.reference, result);
     assert!(app.merging());
     assert!(
         app.panels[result].text.is_empty(),
-        "seeded from an empty base"
+        "both sides added the file, so there is nothing to start with"
     );
     // Nothing has been written, so git is told nothing was resolved.
     assert!(!resolved.load(Ordering::Relaxed));
@@ -83,8 +83,8 @@ fn failed_positional_open_keeps_the_following_file_in_its_requested_panel() {
 }
 
 #[test]
-fn untouched_mergetool_save_requires_an_explicit_choice() {
-    for seed in ["", "ancestor\n"] {
+fn saving_an_undecided_conflict_requires_an_explicit_choice() {
+    for (seed, question) in [("", "Save an empty file?"), ("ancestor\n", "Save an unfinished merge?")] {
         let dir = temp_path("mergetool-seed-save");
         std::fs::create_dir_all(&dir).unwrap();
         let base = dir.join("base");
@@ -97,57 +97,59 @@ fn untouched_mergetool_save_requires_an_explicit_choice() {
         std::fs::write(&merged, "conflict markers\n").unwrap();
         let (mut app, resolved) = test_mergetool_app(&[base, local, remote], merged.clone());
         let result = app.result_panel().unwrap();
-        assert!(app.result_identity_view(result).state.contains("Nothing taken yet"));
+        assert_eq!(app.result_identity_view(result).state, "1 conflict left · not saved");
         assert_eq!(app.save_result_to(result, dir.join("export.txt"), SaveAction::SaveAs), SaveOutcome::Saved);
-        assert!(!asks_about_unchanged(&app));
+        assert!(!asks_about_unfinished(&app));
         assert!(!resolved.load(Ordering::Relaxed));
         assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::NeedsConfirmation);
         assert!(!resolved.load(Ordering::Relaxed));
         assert_eq!(std::fs::read_to_string(&merged).unwrap(), "conflict markers\n");
         let (ctx, screen) = modal_test_context();
-        let mut output = ctx.run_ui(screen_input(screen), |_ui| app.seed_save_modal(&ctx));
+        let mut output = ctx.run_ui(screen_input(screen), |_ui| app.unfinished_save_modal(&ctx));
         let update = output.platform_output.accesskit_update.take().unwrap();
         output.textures_delta.clear();
         let safe = app.modal_focus.unwrap().2;
         assert_eq!(ctx.memory(|memory| memory.focused()), Some(safe));
-        let dialog = update.nodes.iter().find(|(_, node)| node.label() == Some("Save unchanged result?")).unwrap();
-        assert_inside_screen(screen, dialog.1.bounds().unwrap(), "seed save confirmation");
+        let dialog = update.nodes.iter().find(|(_, node)| node.label() == Some(question)).unwrap();
+        assert_inside_screen(screen, dialog.1.bounds().unwrap(), "the question before a save");
         let mut cancel = screen_input(screen);
         cancel.events.push(egui::Event::Key { key: Key::Escape, physical_key: None,
             pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
-        ctx.run_ui(cancel, |_ui| app.seed_save_modal(&ctx)).textures_delta.clear();
-        assert!(!asks_about_unchanged(&app));
+        ctx.run_ui(cancel, |_ui| app.unfinished_save_modal(&ctx)).textures_delta.clear();
+        assert!(!asks_about_unfinished(&app));
         assert_eq!(std::fs::read_to_string(&merged).unwrap(), "conflict markers\n");
         assert!(!resolved.load(Ordering::Relaxed));
 
         assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::NeedsConfirmation);
-        let mut output = ctx.run_ui(screen_input(screen), |_ui| app.seed_save_modal(&ctx));
+        let mut output = ctx.run_ui(screen_input(screen), |_ui| app.unfinished_save_modal(&ctx));
         let update = output.platform_output.accesskit_update.take().unwrap();
         output.textures_delta.clear();
-        let save_id = update.nodes.iter().find(|(_, node)| node.label() == Some("Save unchanged result")).unwrap().0;
-        if let Some(Dialog::SaveUnchanged { then, .. }) = &mut app.dialog { *then = Then::Quit; }
+        let save_id = update.nodes.iter().find(|(_, node)| node.label() == Some("Save anyway")).unwrap().0;
+        if let Some(Dialog::SaveUnfinished { then, .. }) = &mut app.dialog { *then = Then::Quit; }
         let mut confirm = screen_input(screen);
         confirm.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
             action: egui::accesskit::Action::Click, target_tree: egui::accesskit::TreeId::ROOT,
             target_node: save_id, data: None,
         }));
-        let mut saved = ctx.run_ui(confirm, |_ui| app.seed_save_modal(&ctx));
+        let mut saved = ctx.run_ui(confirm, |_ui| app.unfinished_save_modal(&ctx));
         assert!(saved.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::Close));
         saved.textures_delta.clear();
         assert!(app.closing);
         assert!(!asks_to_quit(&app));
         assert_eq!(std::fs::read_to_string(&merged).unwrap(), seed);
         assert!(resolved.load(Ordering::Relaxed));
-        assert!(!asks_about_unchanged(&app));
+        assert!(!asks_about_unfinished(&app));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
 #[test]
-fn a_native_close_during_seed_confirmation_keeps_unsaved_panels_open() {
+fn a_native_close_during_the_question_before_a_save_keeps_unsaved_panels_open() {
     let mut app = test_app();
     app.panels[0].text = "unsaved source text\n".into();
-    app.dialog = Some(Dialog::SaveUnchanged { path: temp_path("seed-confirmation-close"), action: SaveAction::Save, then: Then::Stay });
+    app.dialog = Some(Dialog::SaveUnfinished {
+        path: temp_path("save-question-close"), action: SaveAction::Save, then: Then::Stay, unfinished: Unfinished::Empty,
+    });
     let (ctx, screen) = modal_test_context();
     let mut input = screen_input(screen);
     input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap()
@@ -239,9 +241,7 @@ fn mergetool_first_save_uses_git_s_target_and_resolves_immediately() {
     assert!(app.merge_status().unwrap().text.contains("changed on disk"));
     for seed in [Some(1), Some(2), None] {
         app.start_result(seed);
-        let status = app.merge_status().unwrap().text;
-        assert!(status.starts_with("Resolving "));
-        assert!(!status.contains("ancestor"));
+        assert_eq!(app.merge_status().unwrap().text, "The result is not saved.", "Git merged nothing of this one");
     }
 
     std::fs::remove_dir_all(&dir).ok();
@@ -615,7 +615,7 @@ fn a_target_deleted_during_the_merge_is_not_recreated_unasked() {
     let dir = tempfile::tempdir().unwrap();
     let merged = dir.path().join("merged");
     std::fs::write(&merged, "conflict\n").unwrap();
-    let session = MergeSession::open(MergeTool { merged: merged.clone(), resolved: Arc::new(AtomicBool::new(false)) });
+    let session = settled_session(MergeTool { merged: merged.clone(), resolved: Arc::new(AtomicBool::new(false)) });
     assert!(session.overwrite_refusal().is_none());
     std::fs::remove_file(&merged).unwrap();
     assert!(session.overwrite_refusal().is_some());

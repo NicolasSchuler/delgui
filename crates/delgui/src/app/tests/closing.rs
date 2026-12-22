@@ -339,8 +339,6 @@ fn a_merge_for_git_asks_about_every_unsaved_text() {
     press(&mut window, Modifiers::COMMAND, Key::N);
     paste_into(&mut window, "Panel E editor", PASTED);
     assert_eq!(window.state().unsaved_panels(), [result, 4]);
-    click(&mut window, "C · ");
-    click(&mut window, "Use C's version at line 2");
     press(&mut window, Modifiers::COMMAND, Key::S);
     assert_eq!(window.state().unsaved_panels(), [4]);
     request_close(&mut window);
