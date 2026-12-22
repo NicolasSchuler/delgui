@@ -4,7 +4,7 @@
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use delgui_core::config::{self, DeltaConfig};
-use delgui_core::delta::{Appearance, Delta, DeltaError, Options};
+use delgui_core::delta::{Appearance, Delta, DeltaError, IgnoreRules, Options};
 use crate::settings::{Context, Settings};
 use super::{comparison_mode, features_gone_notice};
 
@@ -16,22 +16,26 @@ use super::{comparison_mode, features_gone_notice};
 fn preferred_options(settings: &Settings) -> Options {
     let Settings {
         side_by_side, line_numbers, wrap, hunk_headers, whitespace, granularity,
-        ignore_blank_lines, ignore_cr_at_eol, syntax_theme, inherit_gitconfig,
+        ignore_blank_lines, ignore_cr_at_eol, ignore_matching, syntax_theme, inherit_gitconfig,
         // Decided per render, in `render_options` and `App::effective_options`.
-        context: _, ignore_matching: _, features: _,
+        context: _, features: _,
         // Nothing delta or git is told.
         theme: _, ui_font: _, ui_font_strong: _, mono_font: _, ui_pt: _, mono_pt: _,
         settings_open: _, result_placement: _,
     } = settings;
+    let pattern = ignore_matching.trim();
     Options {
         side_by_side: *side_by_side,
         line_numbers: *line_numbers,
         wrap: *wrap,
         hunk_headers: *hunk_headers,
-        whitespace: *whitespace,
+        ignore: IgnoreRules {
+            whitespace: *whitespace,
+            blank_lines: *ignore_blank_lines,
+            cr_at_eol: *ignore_cr_at_eol,
+            matching: (!pattern.is_empty()).then(|| pattern.to_owned()),
+        },
         granularity: *granularity,
-        ignore_blank_lines: *ignore_blank_lines,
-        ignore_cr_at_eol: *ignore_cr_at_eol,
         syntax_theme: syntax_theme.clone(),
         inherit_gitconfig: *inherit_gitconfig,
         ..Options::default()
@@ -58,8 +62,6 @@ pub(crate) fn render_options(settings: &Settings, merging: bool) -> Options {
     let mut options = comparison_mode(merging).options(&preferred_options(settings));
     if !merging {
         options.context = settings.context.lines();
-        let pattern = settings.ignore_matching.trim();
-        options.ignore_matching = (!pattern.is_empty()).then(|| pattern.to_owned());
     }
     options
 }
@@ -102,6 +104,65 @@ impl Languages {
                 Err(TryRecvError::Empty) => return,
                 Ok(Err(_)) | Err(TryRecvError::Disconnected) => Self::Failed,
             };
+        }
+    }
+}
+
+/// Themes that draw with the terminal's sixteen colours instead of their own.
+/// delta lists them as dark, but delgui supplies those colours to suit whichever
+/// background it has.
+const PALETTE_THEMES: [&str; 3] = ["ansi", "base16", "base16-256"];
+
+/// How a syntax theme goes with the background of the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ThemeFit {
+    Fits,
+    /// Made for the other background: a dark one in a light window or the reverse.
+    OtherBackground,
+    /// delta does not know it, and would use its dark default in either window.
+    Unknown,
+}
+
+/// Where a syntax theme that was not chosen in delgui comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThemeSource {
+    Gitconfig,
+    BatTheme,
+}
+
+/// An inherited syntax theme that this window does not use, and what it uses
+/// instead: delta's own default for its background.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ReplacedTheme<'a> {
+    name: &'a str,
+    source: ThemeSource,
+    fit: ThemeFit,
+    appearance: Appearance,
+}
+
+impl ReplacedTheme<'_> {
+    /// What Settings says about it. `None` for a theme set to nothing at all,
+    /// which nobody is waiting to see.
+    pub(super) fn note(&self) -> Option<String> {
+        let source = match self.source {
+            ThemeSource::Gitconfig => "Your gitconfig",
+            ThemeSource::BatTheme => "BAT_THEME",
+        };
+        let (name, default) = (self.name, self.appearance.default_syntax_theme());
+        let (window, other) = match self.appearance {
+            Appearance::Dark => ("dark", "light"),
+            Appearance::Light => ("light", "dark"),
+        };
+        match self.fit {
+            ThemeFit::Unknown if !name.is_empty() => Some(format!(
+                "{source} asks for {name}, a theme delta does not know. This window uses \
+                 delta's default, {default}. You can pick another one in the list."
+            )),
+            ThemeFit::OtherBackground => Some(format!(
+                "{source} asks for {name}, a {other} theme. This {window} window uses \
+                 delta's default, {default}. To use {name} anyway, pick it in the list."
+            )),
+            ThemeFit::Unknown | ThemeFit::Fits => None,
         }
     }
 }
@@ -172,6 +233,44 @@ impl Preferences {
             config_available,
             themes_available,
             retry: None,
+        }
+    }
+
+    /// Whether a syntax theme suits the window. `None` while either is unknown.
+    pub(super) fn theme_fit(&self, name: &str) -> Option<ThemeFit> {
+        let dark = self.appearance?.is_dark();
+        if self.themes.is_empty() {
+            return None;
+        }
+        Some(if name == "none" || PALETTE_THEMES.contains(&name) {
+            ThemeFit::Fits
+        } else {
+            match self.themes.iter().find(|(known, _)| known == name) {
+                None => ThemeFit::Unknown,
+                Some((_, theme)) if *theme != dark => ThemeFit::OtherBackground,
+                Some(_) => ThemeFit::Fits,
+            }
+        })
+    }
+
+    /// The inherited theme that would not suit the window, if there is one. A
+    /// theme picked in Settings is always used as it is.
+    pub(super) fn replaced_theme<'a>(&'a self, inherited: &'a config::Settings) -> Option<ReplacedTheme<'a>> {
+        if self.settings.syntax_theme.is_some() || !self.settings.inherit_gitconfig {
+            return None;
+        }
+        let configured = inherited.get("syntax-theme").map(|name| (name.as_str(), ThemeSource::Gitconfig));
+        let (name, source) = configured
+            .or_else(|| Some((self.gitconfig.bat_theme.as_deref()?, ThemeSource::BatTheme)))?;
+        let fit = self.theme_fit(name).filter(|fit| *fit != ThemeFit::Fits)?;
+        Some(ReplacedTheme { name, source, fit, appearance: self.appearance? })
+    }
+
+    /// Fill in what depends on the configuration delta is going to read.
+    pub(super) fn inherit(&self, options: &mut Options) {
+        options.inherited = self.gitconfig.inherited_by(options);
+        if let Some(replaced) = self.replaced_theme(&options.inherited) {
+            options.syntax_theme = Some(replaced.appearance.default_syntax_theme().into());
         }
     }
 

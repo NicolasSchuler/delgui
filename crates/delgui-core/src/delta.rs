@@ -1,10 +1,12 @@
 //! Locating, probing and invoking the `delta` binary.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use crate::fit::{LONG_LINE_TOKENS, LineLimits};
 use crate::process::{Captured, RunError, over_two_inputs, run_simple_command, run_with_stdin};
 pub use crate::process::{Cancel, Input, PROCESS_LIMITS, ProcessLimits, TIMEOUT_PER_MEGABYTE};
 use crate::programs::Folders;
@@ -18,9 +20,24 @@ pub use crate::programs::INSTALL_FOLDERS;
 /// costs little.
 pub const MINIMUM_VERSION: (u32, u32) = (0, 18);
 
-/// Maximum side-by-side continuations per line when Wrap is on. Unlimited
-/// wrapping of a single minified line can exhaust the render budget.
-pub const WRAP_MAX_LINES: u32 = 8;
+/// The style stated for each kind of line number: removed, added, unchanged.
+///
+/// delta's own colours leave the numbers of unchanged lines at a contrast of
+/// 2.0:1 on a near-black background and 1.4:1 on a white one, and those of
+/// removed lines at 1.9:1 on the dark one. These are ANSI names, so the
+/// frontend's palette decides what they look like.
+pub const LINE_NUMBER_STYLES: [(&str, &str); 3] = [
+    ("line-numbers-minus-style", "red"),
+    ("line-numbers-plus-style", "green"),
+    ("line-numbers-zero-style", "brightblack"),
+];
+
+/// The left number column of the single-column view: delta's own format, with
+/// `┊` (U+250A) in place of its `⋮` (U+22EE).
+///
+/// Most fixed-width fonts, Hack, Menlo and SF Mono among them, have no glyph for
+/// those dots and would show an empty box in every row.
+pub const UNIFIED_LEFT_FORMAT: &str = "{nm:^4}┊";
 
 /// Every way a comparison or discovery command can fail.
 ///
@@ -771,6 +788,17 @@ impl Appearance {
     pub fn is_dark(self) -> bool {
         self == Self::Dark
     }
+
+    /// The syntax theme delta uses on this background when none is named.
+    ///
+    /// Only when none is named: a name it does not know gets the dark one of
+    /// these on either background.
+    pub fn default_syntax_theme(self) -> &'static str {
+        match self {
+            Self::Dark => "Monokai Extended",
+            Self::Light => "GitHub",
+        }
+    }
 }
 
 /// How much of a whitespace change counts as a difference.
@@ -797,6 +825,77 @@ impl Whitespace {
             Self::Amount => Some("--ignore-space-change"),
             Self::All => Some("--ignore-all-space"),
         }
+    }
+}
+
+/// What to stop calling a difference.
+///
+/// These reach `git diff` and nothing else, which is why they sit apart from
+/// the delta options: `delta -w a b` is not an ignore, it is delta parsing
+/// `-w` as `--width` and then refusing the filename. Owning the diff step is
+/// what makes them reachable at all.
+///
+/// Reading only. [`Mode::Merge`](crate::comparison::Mode::Merge) puts all of
+/// them back to the default, which ignores nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IgnoreRules {
+    /// How much of a whitespace change counts.
+    pub whitespace: Whitespace,
+    /// `--ignore-blank-lines`: a change whose lines are all blank is not a
+    /// difference.
+    pub blank_lines: bool,
+    /// `--ignore-cr-at-eol`. The cheap half of the CRLF problem: a file saved on
+    /// Windows against one saved anywhere else differs on every single line.
+    pub cr_at_eol: bool,
+    /// `--ignore-matching-lines`: changes where every changed line matches are
+    /// not differences. A timestamp or a build number is the case for it.
+    pub matching: Option<String>,
+}
+
+// Both methods name every rule rather than ending in `..`: a new one does not
+// compile until it reaches Git and there are words for it on screen.
+impl IgnoreRules {
+    /// The rules as `git diff` takes them.
+    fn args(&self) -> Vec<String> {
+        let Self { whitespace, blank_lines, cr_at_eol, matching } = self;
+        let mut a: Vec<String> = Vec::new();
+        a.extend(whitespace.flag().map(String::from));
+        if *blank_lines {
+            a.push("--ignore-blank-lines".into());
+        }
+        if *cr_at_eol {
+            a.push("--ignore-cr-at-eol".into());
+        }
+        // One argument rather than `-I` and its value, so that a pattern
+        // beginning with a dash stays a pattern and does not become an option.
+        if let Some(pattern) = matching {
+            a.push(format!("--ignore-matching-lines={pattern}"));
+        }
+        a
+    }
+
+    /// What is being ignored, for saying so on screen. `None` when nothing is.
+    ///
+    /// An ignore that suppresses a difference silently is the one way this does
+    /// harm, so the app never leaves it invisible.
+    pub fn describe(&self) -> Option<String> {
+        let Self { whitespace, blank_lines, cr_at_eol, matching } = self;
+        let mut what: Vec<&str> = Vec::new();
+        match whitespace {
+            Whitespace::Exact => {}
+            Whitespace::Amount => what.push("whitespace changes"),
+            Whitespace::All => what.push("whitespace"),
+        }
+        if *blank_lines {
+            what.push("blank lines");
+        }
+        if *cr_at_eol {
+            what.push("line endings");
+        }
+        if matching.is_some() {
+            what.push("matching lines");
+        }
+        (!what.is_empty()).then(|| format!("ignoring {}", what.join(", ")))
     }
 }
 
@@ -863,14 +962,22 @@ pub struct Options {
     /// `--side-by-side`: removed lines on the left, added on the right. delta
     /// forces line numbers on in this layout; see `line_numbers`.
     pub side_by_side: bool,
-    /// `--line-numbers`. Off in the unified view is simply the flag left out.
-    /// Side by side, delta switches numbers on for itself and has no flag to
-    /// refuse, so [`Options::to_args`] empties both line-number column formats
-    /// instead, which takes the column separators with them.
+    /// `--line-numbers`. Off in the unified view keeps the `+` and `-` instead,
+    /// because colour would otherwise be all that tells an added line from a
+    /// removed one. Side by side, delta switches numbers on for itself and has
+    /// no flag to refuse, so [`Options::to_args`] empties both line-number
+    /// column formats, which takes the column separators with them.
     pub line_numbers: bool,
-    /// Whether delta wraps side-by-side lines up to [`WRAP_MAX_LINES`] continuations.
-    /// Off truncates each side at its column edge.
+    /// Whether a side-by-side line continues on further rows, up to
+    /// [`LineLimits::wrap_lines`] of them. Off truncates each side at its
+    /// column edge. The single column never wraps.
     pub wrap: bool,
+    /// How long lines are drawn before they are cut.
+    ///
+    /// [`compare`](crate::comparison::compare) chooses these for every patch
+    /// and puts them in place of what is here. Only a caller that renders a
+    /// patch itself has a use for setting them.
+    pub limits: LineLimits,
     /// delta's `@@ …` replacement: a boxed line number above each hunk. Useful
     /// on a long diff and pure noise on a two-buffer comparison of ten lines,
     /// where the app's own panel headers already say what is being compared.
@@ -900,25 +1007,11 @@ pub struct Options {
     /// every ordinary diff worse than the one delta would have drawn.
     pub pin_hunk_structure: bool,
     /// What to stop calling a difference.
-    ///
-    /// These reach `git diff` and nothing else, which is why they sit apart from
-    /// the delta options: `delta -w a b` is not an ignore, it is delta parsing
-    /// `-w` as `--width` and then refusing the filename. Owning the diff step is
-    /// what makes them reachable at all.
-    pub whitespace: Whitespace,
+    pub ignore: IgnoreRules,
     /// How much of a changed line is picked out inside it. Unlike the ignores
     /// above this is presentation only -- it reaches delta, never the diff -- so
     /// merge mode leaves it exactly as the user set it.
     pub granularity: Granularity,
-    /// `--ignore-blank-lines`: a change whose lines are all blank is not a
-    /// difference.
-    pub ignore_blank_lines: bool,
-    /// `--ignore-cr-at-eol`. The cheap half of the CRLF problem: a file saved on
-    /// Windows against one saved anywhere else differs on every single line.
-    pub ignore_cr_at_eol: bool,
-    /// `--ignore-matching-lines`: changes where every changed line matches are
-    /// not differences. A timestamp or a build number is the case for it.
-    pub ignore_matching: Option<String>,
     /// Lines of unchanged context each hunk carries, for the diff step.
     ///
     /// Three is git's default and what delta uses when it runs the diff itself.
@@ -947,6 +1040,16 @@ pub struct Options {
     /// pass `--no-gitconfig`, which is the only way to get reproducible output
     /// for tests (`GIT_CONFIG_GLOBAL` is *not* honoured by delta).
     pub inherit_gitconfig: bool,
+    /// What delta will find in gitconfig under these options, one value per
+    /// option of its own, as [`DeltaConfig::inherited_by`] resolves it.
+    ///
+    /// delta reads the configuration itself. This is here because an argument
+    /// beats it: [`Options::to_args`] states the line-number colours and
+    /// separator and the `+` and `-` only where the user has not said otherwise.
+    /// Left empty, they are stated over whatever the user set.
+    ///
+    /// [`DeltaConfig::inherited_by`]: crate::config::DeltaConfig::inherited_by
+    pub inherited: BTreeMap<String, String>,
     /// Directory delta runs in. This is load-bearing: a repo-local `[delta]`
     /// section is picked up from here when `inherit_gitconfig` is set. The `git
     /// diff` step runs outside every repository, whatever this says.
@@ -965,20 +1068,19 @@ impl Default for Options {
             side_by_side: false,
             line_numbers: true,
             wrap: true,
+            limits: LineLimits::default(),
             hunk_headers: true,
             marked_hunks: false,
             pin_hunk_structure: false,
-            whitespace: Whitespace::Exact,
+            ignore: IgnoreRules::default(),
             granularity: Granularity::default(),
-            ignore_blank_lines: false,
-            ignore_cr_at_eol: false,
-            ignore_matching: None,
             context: 3,
             syntax_theme: None,
             appearance: None,
             default_language: None,
             features: Vec::new(),
             inherit_gitconfig: true,
+            inherited: BTreeMap::new(),
             working_dir: None,
             extra_args: Vec::new(),
         }
@@ -1016,20 +1118,7 @@ impl Options {
             a.push("--diff-algorithm=myers".into());
             a.push("--no-indent-heuristic".into());
         }
-        if let Some(flag) = self.whitespace.flag() {
-            a.push(flag.into());
-        }
-        if self.ignore_blank_lines {
-            a.push("--ignore-blank-lines".into());
-        }
-        if self.ignore_cr_at_eol {
-            a.push("--ignore-cr-at-eol".into());
-        }
-        // One argument rather than `-I` and its value, so that a pattern
-        // beginning with a dash stays a pattern and does not become an option.
-        if let Some(pattern) = &self.ignore_matching {
-            a.push(format!("--ignore-matching-lines={pattern}"));
-        }
+        a.extend(self.ignore.args());
         // Stated rather than inherited from `diff.context`, because the width is
         // a control the app offers and merge mode depends on it being zero.
         a.push(format!("--unified={}", self.context));
@@ -1042,27 +1131,9 @@ impl Options {
         a
     }
 
-    /// What is being ignored, for saying so on screen.
-    ///
-    /// An ignore that suppresses a difference silently is the one way this does
-    /// harm, so the app never leaves it invisible.
-    pub fn ignoring(&self) -> Option<String> {
-        let mut what: Vec<&str> = Vec::new();
-        match self.whitespace {
-            Whitespace::Exact => {}
-            Whitespace::Amount => what.push("whitespace changes"),
-            Whitespace::All => what.push("whitespace"),
-        }
-        if self.ignore_blank_lines {
-            what.push("blank lines");
-        }
-        if self.ignore_cr_at_eol {
-            what.push("line endings");
-        }
-        if self.ignore_matching.is_some() {
-            what.push("matching lines");
-        }
-        (!what.is_empty()).then(|| format!("ignoring {}", what.join(", ")))
+    /// What the user's configuration sets for `key`, one of delta's options.
+    pub(crate) fn configured(&self, key: &str) -> Option<&str> {
+        self.inherited.get(key).filter(|_| self.inherit_gitconfig).map(String::as_str)
     }
 
     /// delta's argv for this render; the patch itself arrives on stdin.
@@ -1072,19 +1143,38 @@ impl Options {
     /// [`Options::fingerprint`]. Public so a frontend can show the command it
     /// actually runs.
     pub fn to_args(&self) -> Vec<String> {
+        // Named in full rather than with `..`: a new option does not compile
+        // until delta is told about it here or it is listed with the rest.
+        let Self {
+            width, side_by_side, line_numbers, wrap, limits, hunk_headers, marked_hunks,
+            granularity, syntax_theme, appearance, default_language, features,
+            inherit_gitconfig, extra_args,
+            // Asked for below through `configured`.
+            inherited: _,
+            // What shapes the diff is in `git_diff_args`, where both run in `apply_env`.
+            pin_hunk_structure: _, ignore: _, context: _, working_dir: _,
+        } = self;
         let mut a = vec![
             "--paging=never".into(),
-            format!("--width={}", self.width),
+            format!("--width={width}"),
             // The app draws its own panel headers, so delta's
             // "dev/fd/63 ⟶ b.rs" line would be noise.
             "--file-style=omit".into(),
         ];
-        if self.side_by_side {
+        if *side_by_side {
             a.push("--side-by-side".into());
         }
-        if self.line_numbers {
+        if *line_numbers {
             a.push("--line-numbers".into());
-        } else if self.side_by_side {
+            for (option, style) in LINE_NUMBER_STYLES {
+                if self.configured(option).is_none() {
+                    a.push(format!("--{option}={style}"));
+                }
+            }
+            if !side_by_side && self.configured("line-numbers-left-format").is_none() {
+                a.push(format!("--line-numbers-left-format={UNIFIED_LEFT_FORMAT}"));
+            }
+        } else if *side_by_side {
             // delta's side-by-side layout switches line numbers on for itself
             // and offers no way to say no: there is no `--no-line-numbers`, and
             // `--line-numbers=false` exits 2. Emptying both column formats is
@@ -1093,50 +1183,63 @@ impl Options {
             // mode, which is exactly how it was found.
             a.push("--line-numbers-left-format=".into());
             a.push("--line-numbers-right-format=".into());
+        } else if self.configured("keep-plus-minus-markers").is_none() {
+            // One column and no numbers: without the signs only the background
+            // says which lines went and which came.
+            a.push("--keep-plus-minus-markers".into());
         }
-        let wrap_limit = if self.wrap { WRAP_MAX_LINES } else { 0 };
-        a.push(format!("--wrap-max-lines={wrap_limit}"));
+        a.push(format!("--wrap-max-lines={}", if *wrap { limits.wrap_lines } else { 0 }));
+        if let Some(length) = limits.length {
+            a.push(format!("--max-line-length={length}"));
+        }
         // One `--hunk-header-style` or none: delta exits 2 on a repeated flag,
         // and the app emits `=omit` by default, so an out-of-band `=raw` on top
         // of it would kill the whole diff rather than just the take controls.
-        if self.marked_hunks && !self.hunk_headers {
+        if *marked_hunks && !hunk_headers {
             // A row to find, and as little of one as possible, because it is
             // about to be dropped. Stated even though `line-number` is delta's
             // default, because a `[delta]` section can set it to `omit` -- and
             // then there is no row to find at all.
             a.push("--hunk-header-style=line-number".into());
             a.push("--hunk-header-decoration-style=none".into());
-        } else if !self.marked_hunks && !self.hunk_headers {
+        } else if !marked_hunks && !hunk_headers {
             a.push("--hunk-header-style=omit".into());
         }
-        if self.marked_hunks {
+        if *marked_hunks {
             // `raw` (git's own `@@ …` line) would carry the ranges too, but
             // `--hunk-label` does not apply to it, and a line of file content
             // can look exactly like a header. The ranges come from the diff
             // itself instead; this row only has to be findable.
             a.push(format!("--hunk-label={}", crate::merge::HUNK_LABEL));
         }
-        if let Some(t) = &self.syntax_theme {
+        if let Some(t) = syntax_theme {
             a.push(format!("--syntax-theme={t}"));
         }
-        match self.appearance {
+        match appearance {
             Some(Appearance::Dark) => a.push("--dark".into()),
             Some(Appearance::Light) => a.push("--light".into()),
             None => {}
         }
-        if let Some(l) = &self.default_language {
+        if let Some(l) = default_language {
             a.push(format!("--default-language={l}"));
         }
-        a.push(self.granularity.arg().into());
+        // One `--word-diff-regex` or none, or delta exits 2. With `Line` nothing
+        // in a line is marked, but delta 0.18 compares the two all the same.
+        if limits.whole_words {
+            a.push(format!("--word-diff-regex={LONG_LINE_TOKENS}"));
+        }
+        if !limits.whole_words || *granularity == Granularity::Line {
+            a.push(granularity.arg().into());
+        }
         // Even when empty: omitting this lets delta.features re-enable presets
         // the user has just unticked. apply_env also clears DELTA_FEATURES.
-        if self.inherit_gitconfig || !self.features.is_empty() {
-            a.push(format!("--features={}", self.features.join(" ")));
+        if *inherit_gitconfig || !features.is_empty() {
+            a.push(format!("--features={}", features.join(" ")));
         }
-        if !self.inherit_gitconfig {
+        if !inherit_gitconfig {
             a.push("--no-gitconfig".into());
         }
-        a.extend(self.extra_args.iter().cloned());
+        a.extend(extra_args.iter().cloned());
         a
     }
 
@@ -1190,6 +1293,8 @@ impl Options {
             cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
             cmd.env("GIT_CONFIG_SYSTEM", "/dev/null");
             cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+            // delta takes its syntax theme from here even with --no-gitconfig.
+            cmd.env_remove("BAT_THEME");
         }
     }
 }
@@ -1246,14 +1351,13 @@ mod tests {
     /// entries, a pattern starting with a dash becomes the next option.
     #[test]
     fn ignore_settings_reach_the_diff_step() {
-        let options = Options {
+        let ignoring = |ignore| Options { ignore, ..Options::default() }.git_diff_args();
+        let args = ignoring(IgnoreRules {
             whitespace: Whitespace::All,
-            ignore_blank_lines: true,
-            ignore_cr_at_eol: true,
-            ignore_matching: Some("--version".into()),
-            ..Options::default()
-        };
-        let args = options.git_diff_args();
+            blank_lines: true,
+            cr_at_eol: true,
+            matching: Some("--version".into()),
+        });
         assert!(args.contains(&"--ignore-all-space".to_string()));
         assert!(args.contains(&"--ignore-blank-lines".to_string()));
         assert!(args.contains(&"--ignore-cr-at-eol".to_string()));
@@ -1261,64 +1365,55 @@ mod tests {
         assert!(!args.iter().any(|a| a == "--version"), "split into two");
 
         // `-b` and `-w` are not the same offer, and neither is the default.
-        let amount = Options {
-            whitespace: Whitespace::Amount,
-            ..Options::default()
-        };
-        assert!(
-            amount
-                .git_diff_args()
-                .contains(&"--ignore-space-change".to_string())
-        );
-        assert!(
-            !Options::default()
-                .git_diff_args()
-                .iter()
-                .any(|a| a.starts_with("--ignore"))
-        );
+        let amount = ignoring(IgnoreRules { whitespace: Whitespace::Amount, ..IgnoreRules::default() });
+        assert!(amount.contains(&"--ignore-space-change".to_string()));
+        assert!(!ignoring(IgnoreRules::default()).iter().any(|a| a.starts_with("--ignore")));
     }
 
     /// None of these reach delta's argv, so the cache key has to carry them or
-    /// switching one on would leave the previous diff on screen forever.
+    /// switching one on would leave the previous diff on screen forever. Each
+    /// one has to be announced, and none may be on while a result is built.
     #[test]
-    fn the_fingerprint_covers_every_ignore() {
+    fn every_ignore_rule_reaches_git_is_said_out_loud_and_ends_with_a_merge() {
+        use crate::comparison::Mode;
+        // Named in full: a new rule belongs in the list below as well.
+        let IgnoreRules { whitespace: _, blank_lines: _, cr_at_eol: _, matching: _ } = IgnoreRules::default();
         let base = Options::default();
-        for changed in [
-            Options {
-                whitespace: Whitespace::All,
-                ..Options::default()
-            },
-            Options {
-                ignore_blank_lines: true,
-                ..Options::default()
-            },
-            Options {
-                ignore_cr_at_eol: true,
-                ..Options::default()
-            },
-            Options {
-                ignore_matching: Some("x".into()),
-                ..Options::default()
-            },
+        let mut words = Vec::new();
+        for ignore in [
+            IgnoreRules { whitespace: Whitespace::Amount, ..IgnoreRules::default() },
+            IgnoreRules { whitespace: Whitespace::All, ..IgnoreRules::default() },
+            IgnoreRules { blank_lines: true, ..IgnoreRules::default() },
+            IgnoreRules { cr_at_eol: true, ..IgnoreRules::default() },
+            IgnoreRules { matching: Some("x".into()), ..IgnoreRules::default() },
         ] {
+            let changed = Options { ignore, ..Options::default() };
             assert_eq!(base.to_args(), changed.to_args(), "not a delta flag");
-            assert_ne!(base.fingerprint(), changed.fingerprint());
+            assert_ne!(base.fingerprint(), changed.fingerprint(), "{:?}", changed.ignore);
+            words.push(changed.ignore.describe().unwrap_or_else(|| panic!("{:?} is silent", changed.ignore)));
+            assert_eq!(Mode::Read.options(&changed).ignore, changed.ignore);
+            assert_eq!(Mode::Merge.options(&changed).ignore, IgnoreRules::default());
         }
+        words.sort();
+        words.dedup();
+        assert_eq!(words.len(), 5, "two rules are described alike: {words:?}");
     }
 
     /// An ignore that quietly removes a difference is the one way this feature
     /// does harm, so the app can always say what is being left out.
     #[test]
     fn what_is_being_ignored_can_be_said_out_loud() {
-        assert_eq!(Options::default().ignoring(), None);
-        let options = Options {
+        assert_eq!(IgnoreRules::default().describe(), None);
+        let rules = |matching: Option<&str>| IgnoreRules {
             whitespace: Whitespace::All,
-            ignore_blank_lines: true,
-            ..Options::default()
+            blank_lines: true,
+            cr_at_eol: matching.is_some(),
+            matching: matching.map(String::from),
         };
+        assert_eq!(rules(None).describe().as_deref(), Some("ignoring whitespace, blank lines"));
         assert_eq!(
-            options.ignoring().as_deref(),
-            Some("ignoring whitespace, blank lines")
+            rules(Some("^build")).describe().as_deref(),
+            Some("ignoring whitespace, blank lines, line endings, matching lines")
         );
     }
 
@@ -1432,6 +1527,18 @@ mod tests {
         assert!(args(Granularity::Line).contains(&"--max-line-distance=0".to_owned()));
         assert!(!distance(&args(Granularity::Character)));
         assert!(!distance(&args(Granularity::Word)));
+        // Lines too long for any of them get one pattern of their own, and only
+        // one, because delta exits 2 on a repeated flag.
+        let long = |granularity| Options {
+            granularity,
+            limits: LineLimits { whole_words: true, ..LineLimits::default() },
+            ..Options::default()
+        }.to_args();
+        for granularity in [Granularity::Character, Granularity::Word, Granularity::Line] {
+            let patterns: Vec<_> = long(granularity).into_iter().filter(|a| a.starts_with("--word-diff-regex")).collect();
+            assert_eq!(patterns, [format!("--word-diff-regex={LONG_LINE_TOKENS}")]);
+            assert_eq!(distance(&long(granularity)), granularity == Granularity::Line);
+        }
         // And the cache follows: three renderings, three keys.
         assert_ne!(args(Granularity::Character), args(Granularity::Word));
         assert_ne!(args(Granularity::Word), args(Granularity::Line));

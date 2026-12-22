@@ -192,10 +192,9 @@ print its dimensions and size, which should stay under 250 KB.
 - It runs only on macOS: the chord labels and the interface font follow the platform the scenes
   run on, and the images show the Mac app.
 - It needs delta and git on your `PATH`, and ImageMagick's `magick`.
-- It runs the scenes without `BAT_THEME`, which delta would otherwise use for its syntax theme,
-  and with an empty `XDG_CONFIG_HOME` and `GIT_ATTR_NOSYSTEM=1`, because a Git attributes file
-  can change the hunk headers. Pointed at a directory by hand, a scene still refuses to start
-  with `BAT_THEME` set.
+- It runs the scenes with an empty `XDG_CONFIG_HOME` and `GIT_ATTR_NOSYSTEM=1`, because a Git
+  attributes file can change the hunk headers. The scenes themselves leave out your gitconfig and
+  `BAT_THEME`.
 - The output depends on the installed delta and on the system's interface font. Run the script
   deliberately, when the app's look or the example pair changes. It is not part of the test
   suite and never runs in CI.

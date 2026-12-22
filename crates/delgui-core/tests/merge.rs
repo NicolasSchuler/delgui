@@ -7,13 +7,16 @@
 //! inspection, and all of them produce output that looks plausible in a buffer
 //! the user is about to write to disk.
 
+mod common;
+
 use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use common::under_gitconfig;
 use delgui_core::ansi::{self, Line};
 use delgui_core::comparison::{Comparison, HunkUnavailable, HunksError, Mode, compare, exact_hunks};
-use delgui_core::delta::{Cancel, Delta, DeltaError, Input, Options, Whitespace};
+use delgui_core::delta::{Cancel, Delta, DeltaError, IgnoreRules, Input, Options, Whitespace};
 use delgui_core::merge::{self, Changes, Effect, Hunk, Outstanding, Side};
 
 fn delta() -> &'static Delta {
@@ -213,13 +216,14 @@ fn dropping_the_marked_rows_restores_the_unmarked_rendering() {
         (context, name, patch, hunks)
     });
     let render_jobs: Vec<_> = (0..patches.len())
-        .flat_map(|p| [false, true].into_iter().map(move |side_by_side| (p, side_by_side)))
+        .flat_map(|p| [(false, true), (false, false), (true, true)].map(|layout| (p, layout)))
         .collect();
-    par_for_each(&render_jobs, |&(p, side_by_side)| {
+    par_for_each(&render_jobs, |&(p, (side_by_side, line_numbers))| {
         let (context, name, patch, hunks) = &patches[p];
         let marked = Options {
             hunk_headers: false,
             side_by_side,
+            line_numbers,
             context: *context,
             ..options()
         };
@@ -238,56 +242,85 @@ fn dropping_the_marked_rows_restores_the_unmarked_rendering() {
         assert_eq!(
             drawn,
             ansi::body(&plain),
-            "{name}: side_by_side={side_by_side} context={context} -- \
+            "{name}: side_by_side={side_by_side} line_numbers={line_numbers} context={context} -- \
              asking delta to mark the hunks changed what is drawn",
         );
     });
 }
 
 /// The other half: with hunk headers on, the marked row stays and becomes the
-/// header. The difference from an unmarked render is then confined to that row
-/// and to the decoration rules delta draws around it, which it sizes to the
-/// header text -- so they come out as wide as the label made it. That is the
-/// whole price of being able to navigate a diff whose headers are switched on.
+/// header. delta sizes the box around a header to its text, the mark included,
+/// so the box has to shrink with it or its lines stick out past the side.
 #[test]
-fn a_kept_marked_row_is_the_header_without_its_mark() {
-    let marked = Options {
-        hunk_headers: true,
-        ..options()
-    };
-    let unmarked = Options {
-        marked_hunks: false,
-        ..marked.clone()
-    };
-    let (name, base, cand) = CASES[16];
-    let (hunks, lines) = pipeline(base, cand, &marked);
-    let (drawn, spans) = merge::prepare_rows(rows(&lines), hunks.len(), true);
-    let spans = spans.unwrap_or_else(|| panic!("{name}: marks do not match the hunks"));
-    let (_, plain) = pipeline(base, cand, &unmarked);
-
-    assert_eq!(
-        drawn.len(),
-        ansi::body(&plain).len(),
-        "{name}: keeping the marked rows changed how many rows are drawn",
-    );
-    for span in &spans {
-        assert!(
-            !drawn[span.start].spans.iter().any(|s| s.text.contains('␟')),
-            "{name}: the mark is still visible in the header it was written on",
-        );
-    }
-    // Every row is untouched but the headers and the rules delta drew for them.
-    let rule = |line: &Line| {
-        let text: String = line.spans.iter().map(|s| s.text.as_str()).collect();
-        !text.is_empty() && text.chars().all(|c| "─│┌┐└┘├┤┄┈".contains(c))
-    };
-    let headers: Vec<usize> = spans.iter().map(|s| s.start).collect();
-    for (i, (ours, theirs)) in drawn.iter().zip(ansi::body(&plain)).enumerate() {
-        if headers.contains(&i) || (rule(ours) && rule(theirs)) {
-            continue;
+fn a_kept_header_is_the_one_delta_draws_without_a_mark() {
+    // A header quotes the line above its hunk that looks like the start of
+    // something. This one is wider than the narrow rendering below.
+    let quoted = "fn a_function_whose_name_goes_on_for_a_good_while(argument: &str) {";
+    let long = format!("{quoted}\n{}", "  let a = 1;\n".repeat(9));
+    let pairs = [(CASES[16].1, CASES[16].2.to_owned()), (long.as_str(), format!("{long}  let b = 2;\n"))];
+    let patches = pairs.map(|(base, cand)| {
+        let input = |text: &str| Input::new(text);
+        delta().diff(&input(base), &input(&cand), &Options { context: 1, ..options() }).expect("git diff")
+    });
+    let looks = [
+        ("blue box", "line-number syntax"),
+        ("blue box", "file line-number syntax"),
+        ("box", "line-number syntax"),
+        ("bold blue box", "line-number syntax"),
+        ("blue box ul", "line-number syntax"),
+        ("box ul", "line-number syntax"),
+        ("bold yellow box ul", "line-number syntax"),
+        ("blue ul", "line-number syntax"),
+        ("none", "line-number syntax"),
+    ];
+    let jobs: Vec<_> = looks.into_iter()
+        .flat_map(|look| [(false, true), (false, false), (true, true), (true, false)].map(|layout| (look, layout)))
+        .collect();
+    par_for_each(&jobs, |&((decoration, style), (side_by_side, line_numbers))| {
+        let drawn = |patch: &[u8], width, marked_hunks| {
+            let opts = Options {
+                hunk_headers: true,
+                marked_hunks,
+                side_by_side,
+                line_numbers,
+                width,
+                extra_args: vec![
+                    format!("--hunk-header-decoration-style={decoration}"),
+                    format!("--hunk-header-style={style}"),
+                ],
+                ..options()
+            };
+            let lines = ansi::parse(&delta().render_patch(patch, &opts).expect("delta"));
+            if !marked_hunks {
+                return rows(&lines).to_vec();
+            }
+            let (drawn, spans) = merge::prepare_rows(rows(&lines), merge::parse(patch).len(), true);
+            assert!(spans.is_some(), "{decoration} / {style}: the marks do not match the hunks");
+            drawn
+        };
+        let look = format!("{decoration} / {style}, side_by_side={side_by_side} line_numbers={line_numbers}");
+        for patch in &patches {
+            let (ours, own) = (drawn(patch, 120, true), drawn(patch, 120, false));
+            assert_eq!(ours.len(), own.len(), "{look}");
+            for (ours, own) in ours.iter().zip(&own) {
+                assert_eq!(ours, own, "{look}: {:?} is {:?} without a mark", ours.plain_text(), own.plain_text());
+            }
         }
-        assert_eq!(ours, theirs, "{name}: row {i} changed and is not a header");
-    }
+        // delta 0.25 continues a header that is too long on the next row, two
+        // characters earlier with a mark in front; 0.18 never does. The box has
+        // to close all the same, around as many rows as without a mark.
+        let [ours, own] = [true, false].map(|marked| {
+            let rows: Vec<_> = drawn(&patches[1], 40, marked).iter().map(Line::plain_text).collect();
+            let top = rows.iter().position(|row| row.ends_with(['┐', '┓']))?;
+            let corner = rows[top].chars().count() - 1;
+            let at_corner = |row: &String| row.chars().nth(corner).unwrap_or(' ');
+            let sides = rows[top + 1..].iter().take_while(|row| "│┃".contains(at_corner(row))).count();
+            assert!("┘┛┴┻".contains(at_corner(&rows[top + 1 + sides])), "{look}: {rows:#?}");
+            Some(sides)
+        });
+        assert_eq!(ours, own, "{look}: rows inside the box");
+        assert_ne!(ours, Some(0), "{look}: the box is open");
+    });
 }
 
 /// Two changes far apart, read as one reads any diff: with lines around them.
@@ -497,12 +530,14 @@ fn identical_buffers_have_nothing_to_take() {
 
 #[test]
 fn mismatched_marks_never_remove_a_row_of_file_content() {
-    let opts = Options { line_numbers: false, ..options() };
+    // The one layout in which a row begins with the text of the file.
+    let opts = Options { side_by_side: true, line_numbers: false, ..options() };
     let (hunks, rendered) = pipeline("␟foo\n", "␟bar\n", &opts);
     let (drawn, mapping) = merge::prepare_rows(rows(&rendered), hunks.len(), false);
     assert!(mapping.is_none());
-    assert!(drawn.iter().any(|line| line.plain_text() == "␟foo"));
-    assert!(drawn.iter().any(|line| line.plain_text() == "␟bar"));
+    assert_eq!(drawn, rows(&rendered));
+    assert!(drawn.iter().any(|line| line.plain_text().starts_with("␟foo")));
+    assert!(drawn.iter().any(|line| line.plain_text().trim() == "␟bar"));
 }
 
 fn comparison(base: &str, candidate: &str, opts: &Options, mode: Mode) -> Comparison {
@@ -518,12 +553,17 @@ fn comparison(base: &str, candidate: &str, opts: &Options, mode: Mode) -> Compar
 
 #[test]
 fn marker_content_is_drawn_verbatim_without_unsafe_actions() {
-    let opts = Options { line_numbers: false, ..options() };
-    for mode in [Mode::Read, Mode::Merge] {
+    for (side_by_side, mode) in [(false, Mode::Read), (false, Mode::Merge), (true, Mode::Read), (true, Mode::Merge)] {
+        let opts = Options { side_by_side, line_numbers: false, ..options() };
         let diff = comparison("␟foo\n", "␟bar\n", &opts, mode);
         assert!(!diff.is_equal());
         assert_eq!(diff.hunks, Err(HunkUnavailable::Unmapped));
-        assert_eq!(diff.lines.iter().map(Line::plain_text).collect::<Vec<_>>(), ["␟foo", "␟bar"]);
+        let drawn: String = diff.lines.iter().map(|line| line.plain_text() + "\n").collect();
+        if side_by_side {
+            assert!(drawn.starts_with("␟foo") && drawn.trim_end().ends_with("␟bar"), "{drawn}");
+        } else {
+            assert_eq!(drawn, "-␟foo\n+␟bar\n");
+        }
     }
 }
 
@@ -557,19 +597,28 @@ fn a_blank_line_is_a_displayable_and_takeable_change() {
     let diff = comparison("", "\n", &opts, Mode::Merge);
     assert!(!diff.is_equal());
     assert_eq!(diff.lines.len(), 1);
-    assert!(diff.lines[0].spans.is_empty());
+    assert_eq!(diff.lines[0].plain_text(), "+");
     assert!(diff.lines[0].fill_to_eol.is_some());
     let [(hunk, span)] = diff.hunks.as_ref().unwrap().as_slice() else { panic!("expected one change") };
     assert_eq!(*span, 0..1);
     assert_eq!(merge::take("", "\n", hunk).as_deref(), Some("\n"));
 }
 
-/// Without a background or line numbers, delta draws an added empty line like the
-/// blank row between two hunks. A take would then have no row to stand beside.
+/// Without a background, line numbers or signs, delta draws an added empty line like
+/// the blank row between two hunks. A take would then have no row to stand beside.
 #[test]
 fn takes_are_not_offered_when_a_hunk_has_no_row_of_its_own() {
+    let signs = "keep-plus-minus-markers";
+    let gitconfig = format!("[delta]\n\t{signs} = false\n");
+    if !under_gitconfig("takes_are_not_offered_when_a_hunk_has_no_row_of_its_own", &gitconfig, &[]) {
+        return;
+    }
     let opts = Options { line_numbers: false, extra_args: vec!["--plus-style=syntax".into()], ..options() };
-    let diff = comparison("a\nb\nc\nd\n", "a\n\nb\nc\nD\n", &opts, Mode::Merge);
+    let compared = |opts: &Options| comparison("a\nb\nc\nd\n", "a\n\nb\nc\nD\n", opts, Mode::Merge);
+    // The sign alone is such a row.
+    assert_eq!(compared(&opts).hunks.unwrap().len(), 2);
+    let opts = Options { inherit_gitconfig: true, inherited: [(signs.into(), "false".into())].into(), ..opts };
+    let diff = compared(&opts);
     assert_eq!(merge::parse(&diff.patch).len(), 2);
     assert_eq!(diff.hunks, Err(HunkUnavailable::Unmapped));
     assert!(diff.lines.iter().any(|row| row.plain_text() == "D"), "the difference is still shown");
@@ -578,8 +627,11 @@ fn takes_are_not_offered_when_a_hunk_has_no_row_of_its_own() {
 #[test]
 fn equality_respects_filters_only_when_reading() {
     let opts = Options {
-        whitespace: Whitespace::All,
-        ignore_matching: Some(".*".into()),
+        ignore: IgnoreRules {
+            whitespace: Whitespace::All,
+            matching: Some(".*".into()),
+            ..IgnoreRules::default()
+        },
         context: 3,
         ..options()
     };
@@ -593,7 +645,7 @@ fn equality_respects_filters_only_when_reading() {
     assert_eq!(merging.changes, 2);
     assert_eq!(merging.hunks.unwrap().len(), 2);
     assert_eq!(opts.context, 3);
-    assert!(opts.ignoring().is_some());
+    assert!(opts.ignore.describe().is_some());
 }
 
 /// `diff.algorithm` and `diff.indentHeuristic` in a gitconfig move hunks, and the
@@ -933,7 +985,8 @@ fn additions_and_deletions_are_told_apart_at_both_ends_of_a_file() {
 
 #[test]
 fn exact_hunks_leave_out_nothing_that_the_screen_ignores() {
-    let ignoring = Options { whitespace: Whitespace::All, ignore_matching: Some(".*".into()), context: 3, ..options() };
+    let ignore = IgnoreRules { whitespace: Whitespace::All, matching: Some(".*".into()), ..IgnoreRules::default() };
+    let ignoring = Options { ignore, context: 3, ..options() };
     let (left, right) = (Input::new("a\nb\nc\n"), Input::new(" a\nb\n c\n"));
     let hunks = exact_hunks(delta(), &left, &right, &ignoring, &Cancel::default()).unwrap();
     assert_eq!(hunks.iter().map(|hunk| hunk.old.clone()).collect::<Vec<_>>(), [0..1, 2..3]);

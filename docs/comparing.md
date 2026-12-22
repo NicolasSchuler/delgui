@@ -81,14 +81,22 @@ In **Settings → delta → Highlight**, choose **Characters** to spot a single 
 | Toolbar | What changes |
 | --- | --- |
 | **Side by side** | See the baseline on the left and candidate on the right. Turn it off to interleave removals and additions. |
-| **Numbers** | Show or hide line numbers. |
-| **Wrap** | Continue long lines across up to eight extra rows in each column. Longer lines end with a truncation mark. With Wrap off, the column edge cuts the line. In single-column view, scroll sideways. |
+| **Numbers** | Show or hide line numbers. In one column without them, each line starts with its `+` or `-` instead. |
+| **Wrap** | Continue a long line on the rows below it. With Wrap off, the column edge cuts the line. This needs **Side by side**. In one column, scroll sideways. |
 
 Resizing the window changes the column count beside **Copy diff**. Delta redraws after a
 short pause. [Choose a language](appearance.md#the-language-chip) if pasted code looks plain.
 
 > **No highlights on the last line?** If both versions lack a final newline, delta can show
 > separate removed and added blocks. Add a newline to both to pair the lines.
+
+### Reading very long lines
+
+Side by side, a line continues for as many rows as the longest change needs, up to
+[a limit](reference.md#limits). A line that is longer still, as in minified code, ends with
+`→`. A note beside the difference counter then says how many changed lines are cut off.
+Choose **Show in one column** there to see more of them. One column has a limit too, but
+**Copy diff** always has whole lines.
 
 ### Moving between differences
 

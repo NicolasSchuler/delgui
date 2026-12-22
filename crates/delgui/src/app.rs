@@ -166,6 +166,10 @@ const VIEW_OVERRIDES_GITCONFIG: &str =
 /// the two controls that need a free slot give the same reason for lacking one.
 const PANELS_FULL: &str = "All six panels are in use";
 
+/// Why Wrap is disabled in one column: delta wraps side by side only.
+const ONE_COLUMN_NEVER_WRAPS: &str =
+    "Wrap works side by side only. In one column, scroll sideways to read a long line.";
+
 pub(crate) const UNDO_DEPTH: usize = 100;
 pub(crate) const UNDO_BYTES: usize = 64_000_000;
 
@@ -833,13 +837,15 @@ impl App {
     }
 
     fn effective_options(&self) -> Options {
-        Options {
+        let mut options = Options {
             width: self.columns as u16,
             default_language: self.resolve_language(),
             features: self.preferences.features.clone(),
             appearance: self.preferences.appearance,
             ..render_options(&self.preferences.settings, self.merging())
-        }
+        };
+        self.preferences.inherit(&mut options);
+        options
     }
 
     fn current_key(&self) -> RenderKey {
@@ -1799,6 +1805,15 @@ impl App {
 
     // ---- input -----------------------------------------------------------
 
+    /// Flip one of the toolbar's view modes, as its button does.
+    fn flip_view(&mut self, mode: fn(&mut Settings) -> &mut bool) {
+        let settings = &mut self.preferences.settings;
+        let before = (settings.side_by_side, settings.line_numbers, settings.wrap);
+        let on = mode(settings);
+        *on = !*on;
+        self.take_view_control(before);
+    }
+
     fn take_view_control(&mut self, before: (bool, bool, bool)) {
         let inherited = self.preferences.gitconfig.inherited_view_modes(self.preferences.features.iter().map(String::as_str));
         // Turning side-by-side off also removes our empty number-column
@@ -1911,21 +1926,11 @@ impl App {
                     self.set_reference(shown);
                 }
                 Action::SwapSides => self.swap_sides(),
-                Action::ToggleSideBySide => {
-                    let before = (self.preferences.settings.side_by_side, self.preferences.settings.line_numbers, self.preferences.settings.wrap);
-                    self.preferences.settings.side_by_side = !self.preferences.settings.side_by_side;
-                    self.take_view_control(before);
-                }
-                Action::ToggleLineNumbers => {
-                    let before = (self.preferences.settings.side_by_side, self.preferences.settings.line_numbers, self.preferences.settings.wrap);
-                    self.preferences.settings.line_numbers = !self.preferences.settings.line_numbers;
-                    self.take_view_control(before);
-                }
-                Action::ToggleWrap => {
-                    let before = (self.preferences.settings.side_by_side, self.preferences.settings.line_numbers, self.preferences.settings.wrap);
-                    self.preferences.settings.wrap = !self.preferences.settings.wrap;
-                    self.take_view_control(before);
-                }
+                Action::ToggleSideBySide => self.flip_view(|settings| &mut settings.side_by_side),
+                Action::ToggleLineNumbers => self.flip_view(|settings| &mut settings.line_numbers),
+                // Disabled along with its button in one column.
+                Action::ToggleWrap if !self.preferences.settings.side_by_side => {}
+                Action::ToggleWrap => self.flip_view(|settings| &mut settings.wrap),
                 Action::ToggleSettings => self.set_settings_open(!self.show_settings, ctx),
                 Action::ToggleHelp => self.toggle_help(),
                 Action::Find => self.open_find(),
@@ -2289,21 +2294,29 @@ impl App {
                                         node.set_label("View modes");
                                     });
                                     ui.spacing_mut().interact_size.y = strip_height - 6.0;
+                                    let one_column = !opts.side_by_side;
                                     view_changed = ui::segmented(
                                         ui,
                                         &t,
                                         &mut [
-                                            (
-                                                "Side by side",
-                                                &keys::side_by_side_hint(),
-                                                &mut opts.side_by_side,
-                                            ),
-                                            (
-                                                "Numbers",
-                                                &keys::line_numbers_hint(),
-                                                &mut opts.line_numbers,
-                                            ),
-                                            ("Wrap", &keys::wrap_hint(), &mut opts.wrap),
+                                            ui::Mode {
+                                                label: "Side by side",
+                                                hint: keys::side_by_side_hint(),
+                                                on: &mut opts.side_by_side,
+                                                unavailable: None,
+                                            },
+                                            ui::Mode {
+                                                label: "Numbers",
+                                                hint: keys::line_numbers_hint(),
+                                                on: &mut opts.line_numbers,
+                                                unavailable: None,
+                                            },
+                                            ui::Mode {
+                                                label: "Wrap",
+                                                hint: keys::wrap_hint(),
+                                                on: &mut opts.wrap,
+                                                unavailable: one_column.then_some(ONE_COLUMN_NEVER_WRAPS),
+                                            },
                                         ],
                                     );
                                 });

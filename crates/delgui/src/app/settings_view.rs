@@ -6,6 +6,7 @@ use delgui_core::delta::Whitespace;
 use egui::{Align, Frame, Layout, Margin, RichText, Stroke};
 
 use super::App;
+use super::preferences::ThemeFit;
 use crate::fonts::Face;
 use crate::settings::{Context, MONO_PT, ThemeChoice, UI_PT};
 use crate::theme::radius;
@@ -180,10 +181,8 @@ impl App {
                 // accident: it sets the code colours, while --light/--dark sets the
                 // ground they land on.
                 if let Some(name) = &self.preferences.settings.syntax_theme {
-                    let dark_theme = self.preferences.themes.iter().find(|(n, _)| n == name).map(|(_, d)| *d);
-                    if let Some(dark) = dark_theme
-                        && dark != t.dark
-                    {
+                    if self.preferences.theme_fit(name) == Some(ThemeFit::OtherBackground) {
+                        let dark = !t.dark;
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
@@ -211,6 +210,11 @@ impl App {
                             }
                         });
                     }
+                } else if let Some(note) = self.preferences.replaced_theme(&self.effective_options().inherited)
+                    .and_then(|replaced| replaced.note())
+                {
+                    ui.add_space(6.0);
+                    ui.label(ui::small(note).color(t.text_muted));
                 }
 
                 ui.add_space(16.0);
@@ -475,7 +479,13 @@ impl App {
     /// deliberately placeholders: exposing a process-local descriptor as a
     /// supposedly runnable command would be less truthful than naming it.
     fn command_line(&self) -> String {
-        let options = self.effective_options();
+        let mut options = self.effective_options();
+        // Chosen from the patch, so only the diff on screen can tell.
+        if self.is_fresh()
+            && let Some(shown) = self.shown_diff()
+        {
+            options.limits = shown.fit.limits;
+        }
         let git = options
             .git_diff_args()
             .into_iter()

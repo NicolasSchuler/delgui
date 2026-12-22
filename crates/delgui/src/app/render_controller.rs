@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use delgui_core::comparison::{self, Mode};
 use delgui_core::delta::{Cancel, Delta, DeltaError, Input, Options};
+use delgui_core::fit::Fit;
 use delgui_core::{Hunk, Line};
 
 use super::{ABANDON_AFTER, Context, DocumentId, Panel};
@@ -53,6 +54,8 @@ pub(super) struct Cached {
     /// `hunks.len()` whenever context joins two of them into one hunk -- and at
     /// whole-file context that is all of them.
     pub(super) changes: usize,
+    /// How long lines were drawn, and how many changed ones are cut off.
+    pub(super) fit: Fit,
     /// The column count delta laid this out against. The window's current width
     /// is not the same thing while a re-render is in flight, and padding the
     /// `ESC[K` fill to the wrong one is visible as a ragged right edge.
@@ -87,6 +90,7 @@ pub(super) fn render_job(
         problem,
         warnings: comparison.warnings,
         changes: comparison.changes,
+        fit: comparison.fit,
     })
 }
 

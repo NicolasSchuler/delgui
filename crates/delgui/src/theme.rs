@@ -103,7 +103,7 @@ impl Tokens {
                 rgb(0xb9, 0x8a, 0xe0), // magenta
                 rgb(0x54, 0xb5, 0xb5), // cyan
                 rgb(0xc7, 0xcb, 0xd1), // white
-                rgb(0x4b, 0x53, 0x5e),
+                rgb(0x7a, 0x83, 0x8f), // bright black -- numbers of unchanged lines
                 rgb(0xe0, 0x65, 0x5f),
                 rgb(0x88, 0xd4, 0x8f),
                 rgb(0xe8, 0xc0, 0x6a),
@@ -155,7 +155,7 @@ impl Tokens {
                 rgb(0x82, 0x50, 0xa8),
                 rgb(0x0f, 0x72, 0x85),
                 rgb(0x5a, 0x62, 0x6c),
-                rgb(0x8a, 0x92, 0x9d),
+                rgb(0x6a, 0x73, 0x80), // bright black -- numbers of unchanged lines
                 rgb(0xe0, 0x55, 0x48),
                 rgb(0x2e, 0x9c, 0x4a),
                 rgb(0xa9, 0x74, 0x00),
@@ -406,6 +406,7 @@ pub(crate) fn contrast(a: Color32, b: Color32) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use delgui_core::delta::LINE_NUMBER_STYLES;
     use egui::style::ScrollAnimation;
     use egui::{Style, TextStyle, Theme};
 
@@ -473,6 +474,22 @@ mod tests {
             assert!(9.0 <= micro && micro <= small && small <= ui_pt, "at {ui_pt}: small {small}, micro {micro}");
             // The smallest text grows with the rest instead of falling behind it.
             assert!(micro >= 0.72 * ui_pt && small >= 0.8 * ui_pt, "at {ui_pt}: small {small}, micro {micro}");
+        }
+    }
+
+    #[test]
+    fn line_numbers_clear_normal_text_contrast_on_the_diff_background() {
+        for (name, tokens) in [("dark", Tokens::dark()), ("light", Tokens::light())] {
+            for (option, style) in LINE_NUMBER_STYLES {
+                let color = match style {
+                    "red" => tokens.ansi16[1],
+                    "green" => tokens.ansi16[2],
+                    "brightblack" => tokens.ansi16[8],
+                    other => panic!("{option} is {other}, which this palette does not name"),
+                };
+                let ratio = contrast(color, tokens.surface_sunken);
+                assert!(ratio >= 4.5, "{name} {option} contrast was {ratio:.3}:1");
+            }
         }
     }
 

@@ -365,14 +365,27 @@ pub fn slider_visuals(ui: &mut Ui, t: &Tokens) {
 
 /// One button of a track. The ring of a focused one has no gap: it fills the two
 /// points between it and the next, which would be drawn over anything wider.
-fn segment(ui: &mut Ui, on: bool, label: &str) -> egui::Response {
+fn segment(ui: &mut Ui, on: bool, enabled: bool, label: &str) -> egui::Response {
     let button = Button::selectable(on, label)
         .frame_when_inactive(true)
         .corner_radius(radius::SEGMENT)
         .min_size(Vec2::new(0.0, 24.0));
-    let response = quiet(ui, on, |ui| ui.add(button));
+    let response = quiet(ui, on, |ui| ui.add_enabled(enabled, button));
     ring(ui, &response, radius::SEGMENT, 0);
     response
+}
+
+/// One switch in [`segmented`].
+pub struct Mode<'a> {
+    pub label: &'a str,
+    /// A one-word label -- "Numbers" -- does not say what it changes or that a
+    /// chord does the same, so this is the tooltip, and the accessible
+    /// description for anyone who never hovers.
+    pub hint: String,
+    pub on: &'a mut bool,
+    /// Why the mode has no effect right now. It is then disabled and drawn as
+    /// off, says this instead of the hint, and keeps its value for later.
+    pub unavailable: Option<&'a str>,
 }
 
 /// Mode switches, grouped in a sunken track.
@@ -380,12 +393,7 @@ fn segment(ui: &mut Ui, on: bool, label: &str) -> egui::Response {
 /// These are not settings -- they are the view the user is looking through, and
 /// they get toggled constantly. A row of stock checkboxes said "form"; this says
 /// "mode", and it is one object instead of three loose ones.
-///
-/// Each item is a label, a hint and the flag it flips. A one-word label --
-/// "Numbers" -- does not say what it changes or that a chord does the same, so
-/// the hint is the tooltip, and the accessible description for anyone who never
-/// hovers.
-pub fn segmented(ui: &mut Ui, t: &Tokens, items: &mut [(&str, &str, &mut bool)]) -> bool {
+pub fn segmented(ui: &mut Ui, t: &Tokens, modes: &mut [Mode]) -> bool {
     let mut changed = false;
     Frame::new()
         // Sunken, not `surface`. The toolbar these sit in is drawn on
@@ -404,12 +412,13 @@ pub fn segmented(ui: &mut Ui, t: &Tokens, items: &mut [(&str, &str, &mut bool)])
             // does wrap, and there the y matters -- see the comment there.
             ui.spacing_mut().item_spacing.x = 2.0;
             ui.horizontal(|ui| {
-                for (label, hint, on) in items.iter_mut() {
-                    let response = segment(ui, **on, label);
+                for Mode { label, hint, on, unavailable } in modes.iter_mut() {
+                    let response = segment(ui, **on && unavailable.is_none(), unavailable.is_none(), label);
+                    let hint = unavailable.unwrap_or(hint);
                     ui.ctx().accesskit_node_builder(response.id, |node| {
-                        node.set_description(*hint);
+                        node.set_description(hint);
                     });
-                    let response = response.on_hover_text(*hint);
+                    let response = response.on_hover_text(hint).on_disabled_hover_text(hint);
                     if response.gained_focus() {
                         response.scroll_to_me(Some(Align::Center));
                     }
@@ -454,7 +463,7 @@ pub fn choice<T: PartialEq + Copy>(
             ui.spacing_mut().item_spacing = Vec2::splat(2.0);
             ui.horizontal_wrapped(|ui| {
                 for (value, label) in options {
-                    let mut response = segment(ui, *current == *value, label);
+                    let mut response = segment(ui, *current == *value, true, label);
                     let hint = hint(*value);
                     ui.ctx().accesskit_node_builder(response.id, |node| {
                         node.set_role(egui::accesskit::Role::RadioButton);
@@ -1185,8 +1194,11 @@ mod tests {
         ctx.enable_accesskit();
         let mut output = ctx.run_ui(Default::default(), |ui| {
             let t = Tokens::dark();
-            let mut wrap = true;
-            segmented(ui, &t, &mut [("Wrap", "Wrap long lines", &mut wrap)]);
+            let (mut numbers, mut wrap) = (true, true);
+            segmented(ui, &t, &mut [
+                Mode { label: "Numbers", hint: "Show line numbers".into(), on: &mut numbers, unavailable: None },
+                Mode { label: "Wrap", hint: "Wrap long lines".into(), on: &mut wrap, unavailable: Some("Not in one column") },
+            ]);
             let mut current = 0usize;
             choice(ui, &t, "Show", &mut current, &[(0, "Hinted"), (1, "Bare")], |v| {
                 (v == 0).then_some("An explanation")
@@ -1195,7 +1207,12 @@ mod tests {
         let update = output.platform_output.accesskit_update.as_ref().unwrap();
         let node = |label| &update.nodes.iter().find(|(_, node)| node.label() == Some(label))
             .expect("named control").1;
-        assert_eq!(node("Wrap").description(), Some("Wrap long lines"));
+        assert_eq!(node("Numbers").description(), Some("Show line numbers"));
+        assert_eq!(node("Numbers").toggled(), Some(egui::accesskit::Toggled::True));
+        // A mode that cannot apply says why, and does not claim to be on.
+        assert_eq!(node("Wrap").description(), Some("Not in one column"));
+        assert_eq!(node("Wrap").toggled(), Some(egui::accesskit::Toggled::False));
+        assert!(node("Wrap").is_disabled() && !node("Numbers").is_disabled());
         assert_eq!(node("Show: Hinted").description(), Some("An explanation"));
         assert_eq!(node("Show: Bare").description(), None);
         output.textures_delta.clear();

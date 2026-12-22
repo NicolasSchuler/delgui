@@ -16,6 +16,11 @@ repository-specific configuration, launch delgui from that repository.
 delgui tells delta the window’s background. If you choose a syntax theme for the other
 background, **Switch to light** or **Switch to dark** changes the window to match.
 
+A theme from your gitconfig or `BAT_THEME` can be made for the other background, or be one
+that delta does not know. The code would then be hard to read, so delgui uses delta’s default
+theme for that background and says so under **Syntax**. To use your theme anyway, pick it in
+the list.
+
 ## The language chip
 
 Look beside **⋯** in the panel header. A file extension such as `rs`, or a whole file name
@@ -49,7 +54,8 @@ which Git configuration files delgui read. If discovery failed, use
 | **Hunk headers** | Off | On |
 
 delgui sets the width, wrapping, background and within-line highlighting for the window.
-Use **Wrap**, **Theme** and **Highlight** here to change those choices. If a toolbar
+It also picks colours for the line numbers that are easy to read, unless your gitconfig sets
+them. Use **Wrap**, **Theme** and **Highlight** here to change those choices. If a toolbar
 choice conflicts with a setting delta cannot switch off, delgui disables inheritance and
 shows a notice. [Check which options apply](troubleshooting.md#my-delta-settings-do-not-apply).
 

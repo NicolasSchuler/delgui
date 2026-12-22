@@ -11,16 +11,15 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::delta::{DeltaError, clear_config_overrides, git, map_run_error};
+use crate::delta::{DeltaError, Options, clear_config_overrides, git, map_run_error};
 use crate::process::{PROCESS_LIMITS, ProcessLimits, run_simple_command};
 
 /// delta options as git reported them, from option name to raw value.
 ///
 /// Names carry neither the `delta.` prefix nor a feature name (`side-by-side`,
-/// `syntax-theme`). Values stay the trimmed strings git printed, because only
-/// a few are ever interpreted here and those have to follow git's boolean
-/// spellings; a valueless entry, which git treats as true, is stored as
-/// `"true"`.
+/// `syntax-theme`). Values stay the strings git printed, because only a few are
+/// ever interpreted here and those have to follow git's boolean spellings; a
+/// valueless entry, which git treats as true, is stored as `"true"`.
 pub type Settings = BTreeMap<String, String>;
 
 /// View modes inherited when the corresponding command-line flag is omitted.
@@ -68,6 +67,9 @@ pub struct DeltaConfig {
     pub active: Vec<String>,
     /// Config files that contributed, for showing the user where this came from.
     pub sources: Vec<PathBuf>,
+    /// The syntax theme `BAT_THEME` names. delta uses it when neither `[delta]`
+    /// nor a feature sets `syntax-theme`, without any gitconfig as well.
+    pub bat_theme: Option<String>,
 }
 
 impl DeltaConfig {
@@ -75,7 +77,8 @@ impl DeltaConfig {
     ///
     /// True when git reported no `[delta]` settings and no feature sections,
     /// and neither `delta.features` nor `DELTA_FEATURES` activates anything;
-    /// the settings panel then says delta's own defaults are in force.
+    /// the settings panel then says delta's own defaults are in force. A theme
+    /// from `BAT_THEME` does not count, since it is not part of any gitconfig.
     pub fn is_empty(&self) -> bool {
         self.settings.is_empty() && self.features.is_empty() && self.active.is_empty()
     }
@@ -101,13 +104,7 @@ impl DeltaConfig {
         &'a self,
         selected: impl IntoIterator<Item = &'a str>,
     ) -> InheritedViewModes {
-        let selected: Vec<_> = selected.into_iter().collect();
-        let mut features = Vec::new();
-        for name in selected.into_iter().rev() {
-            self.collect_feature(name, &mut features);
-        }
-        self.collect_feature_flags(&self.settings, &mut features);
-
+        let features = self.features_in_effect(selected);
         let enabled = |key| {
             self.view_setting(key, &features)
                 .and_then(parse_bool)
@@ -121,6 +118,40 @@ impl DeltaConfig {
                 .and_then(|value| value.parse::<usize>().ok())
                 != Some(0),
         }
+    }
+
+    /// Every option delta takes from this configuration for a render with
+    /// `options`, each with the value that wins. Empty when `options` does not
+    /// inherit gitconfig.
+    ///
+    /// `[delta]` settings win, then later selected features and their children.
+    /// `[delta "line-numbers"]` and `[delta "side-by-side"]` count once that
+    /// view is on, because delta applies a feature named after a flag together
+    /// with the flag. What the features built into delta set is not included.
+    pub fn inherited_by(&self, options: &Options) -> Settings {
+        if !options.inherit_gitconfig {
+            return Settings::new();
+        }
+        let flags = [("line-numbers", options.line_numbers), ("side-by-side", options.side_by_side)];
+        let flags = flags.iter().filter(|(_, on)| *on).map(|(name, _)| *name);
+        let mut settings = self.settings.clone();
+        for name in self.features_in_effect(flags.chain(options.features.iter().map(String::as_str))) {
+            for (key, value) in self.features.get(name).into_iter().flatten() {
+                settings.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+        settings
+    }
+
+    /// The selected features and all they bring with them, the winner first.
+    fn features_in_effect<'a>(&'a self, selected: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+        let selected: Vec<_> = selected.into_iter().collect();
+        let mut features = Vec::new();
+        for name in selected.into_iter().rev() {
+            self.collect_feature(name, &mut features);
+        }
+        self.collect_feature_flags(&self.settings, &mut features);
+        features
     }
 
     fn view_setting<'a>(&'a self, key: &str, features: &[&str]) -> Option<&'a str> {
@@ -174,7 +205,7 @@ impl DeltaConfig {
     }
 }
 
-fn parse_bool(value: &str) -> Option<bool> {
+pub(crate) fn parse_bool(value: &str) -> Option<bool> {
     match value.to_ascii_lowercase().as_str() {
         "true" | "yes" | "on" => Some(true),
         "false" | "no" | "off" | "" => Some(false),
@@ -206,6 +237,7 @@ pub fn discover(cwd: Option<&Path>) -> Result<DeltaConfig, DeltaError> {
         cmd.current_dir(dir);
     }
     let mut cfg = read_config(cmd, PROCESS_LIMITS)?;
+    cfg.bat_theme = std::env::var("BAT_THEME").ok();
 
     // DELTA_FEATURES is read after delta.features and can add to it. A leading
     // '+' means "append to what gitconfig said"; without it, it replaces.
@@ -254,7 +286,9 @@ fn parse_git_output(text: &str) -> DeltaConfig {
             }
         }
         let (key, value) = match entry.split_once(' ') {
-            Some((k, v)) => (k, v.trim()),
+            // Kept to the last blank: Git has dropped what the file did not
+            // quote, and a number format is as wide as its quoted ones make it.
+            Some((k, v)) => (k, v),
             // Git distinguishes a valueless boolean (true) from an explicitly
             // empty value (false), which has a trailing space in this output.
             None => (entry, "true"),
@@ -286,7 +320,7 @@ fn parse_git_output(text: &str) -> DeltaConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{DeltaError, InheritedViewModes, PROCESS_LIMITS, ProcessLimits, parse_git_output, read_config};
+    use super::{DeltaError, InheritedViewModes, Options, PROCESS_LIMITS, ProcessLimits, parse_git_output, read_config};
     use std::process::Command;
     use std::time::Duration;
 
@@ -386,6 +420,30 @@ mod tests {
         // side-by-side default is overridden by the main section.
         let modes = inherited("delta.side-by-side false\n", &["side-by-side"]);
         assert!(!modes.side_by_side && modes.line_numbers);
+    }
+
+    /// Whatever stands here wins over what delgui would state on its own, so a
+    /// preset that is not in effect must not count and one that is has to.
+    #[test]
+    fn an_option_is_inherited_from_whatever_delta_applies() {
+        let config = parse_git_output(
+            "delta.tabs 3\ndelta.a.tabs 5\ndelta.a.max-line-length 100\ndelta.b.max-line-length 200\n\
+             delta.b.features child\ndelta.child.max-line-length 300\ndelta.child.syntax-theme GitHub\n\
+             delta.line-numbers.line-numbers-minus-style blue\ndelta.line-numbers.max-line-length 400\n",
+        );
+        let get = |features: &[&str], line_numbers, key: &str| {
+            let features = features.iter().map(|name| name.to_string()).collect();
+            config.inherited_by(&Options { features, line_numbers, ..Options::default() }).get(key).cloned()
+        };
+        assert_eq!(get(&["a"], false, "tabs").as_deref(), Some("3"), "[delta] wins");
+        assert_eq!(get(&["a", "b"], true, "max-line-length").as_deref(), Some("200"), "then the last preset");
+        assert_eq!(get(&["b", "a"], true, "max-line-length").as_deref(), Some("100"));
+        assert_eq!(get(&["b"], false, "syntax-theme").as_deref(), Some("GitHub"), "with what it brings along");
+        assert_eq!(get(&["a"], false, "syntax-theme"), None);
+        assert_eq!(get(&[], true, "max-line-length").as_deref(), Some("400"), "a section named after a flag");
+        assert_eq!(get(&[], false, "line-numbers-minus-style"), None, "only along with that flag");
+        let off = Options { inherit_gitconfig: false, ..Options::default() };
+        assert!(config.inherited_by(&off).is_empty());
     }
 
     #[test]

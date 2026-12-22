@@ -72,7 +72,7 @@ Open the shortcut list with `⌘/` on macOS, `Ctrl+/` on Linux or the **?** butt
 | --- | --- | --- |
 | **Side by side.** Switches between two columns and one. | <kbd>`⌘⌥S`</kbd> | <kbd>`Ctrl+Alt+S`</kbd> |
 | **Line numbers.** | <kbd>`⌘L`</kbd> | <kbd>`Ctrl+L`</kbd> |
-| **Wrap long lines.** Applies to side-by-side view. | <kbd>`⌘⇧L`</kbd> | <kbd>`Ctrl+Shift+L`</kbd> |
+| **Wrap long lines.** Unavailable in one column. | <kbd>`⌘⇧L`</kbd> | <kbd>`Ctrl+Shift+L`</kbd> |
 | **Wrap long lines (alternate).** Same as `⌘⇧L` (`Ctrl+Shift+L` on Linux). | <kbd>`⌘\`</kbd> | <kbd>`Ctrl+\`</kbd> |
 | **Settings.** Opens or closes the drawer. | <kbd>`⌘,`</kbd> | <kbd>`Ctrl+,`</kbd> |
 | **Keyboard shortcuts.** Includes mouse gestures. | <kbd>`⌘/`</kbd> | <kbd>`Ctrl+/`</kbd> |
@@ -121,6 +121,8 @@ Theme sets delta's colours as well as the window's, so the diff cannot disagree 
 | --- | --- | --- |
 | Theme | any theme `delta --list-syntax-themes` lists, each labelled light or dark; by default from your gitconfig, or delta's default when gitconfig is off | The colours of the code. Picking a theme made for the other appearance offers a one-click switch to match, rather than leaving a light diff on dark chrome. |
 
+A theme from your gitconfig or `BAT_THEME` is used if delta knows it and it was made for the window's background. Otherwise the window uses delta's default for that background, Monokai Extended or GitHub, and this section names the theme it left out. A theme you pick here is always used.
+
 ### Differences
 
 These decide what counts as a difference. Whatever is left out is printed beside the difference count, and on the "no differences" screen, which would otherwise read as "these files are the same" when it means "the same apart from whitespace".
@@ -147,10 +149,10 @@ While a result is being built, all of these except Show are off and Show is Diff
 | Highlight | Words | A word that differs is marked whole. delta's default, `--word-diff-regex=\w+`. |
 | Highlight | Whole lines | Nothing is picked out within a line: removed and added lines are coloured as wholes, the way `diff` has always looked. delta's `--max-line-distance=0`. |
 | Hunk headers | on or off (default off) | On: delta's header above each difference, a boxed line number unless your gitconfig styles it otherwise. Off: no header, since the panel headers already say what is being compared. While a result is being built, each header is replaced by the control that takes it. |
-| Use my `[delta]` gitconfig | on or off (default on) | On: your gitconfig's `[delta]` settings and `DELTA_FEATURES` apply, as in your terminal. Off: delta's defaults, and a diff that does not depend on your gitconfig or on the folder delgui was started in. |
+| Use my `[delta]` gitconfig | on or off (default on) | On: your gitconfig's `[delta]` settings, `DELTA_FEATURES` and `BAT_THEME` apply, as in your terminal. Off: delta's defaults, and a diff that does not depend on your gitconfig or on the folder delgui was started in. |
 | Feature presets | one checkbox per `[delta "name"]` section, plus anything named in `delta.features`; seeded from your gitconfig on first run | Later choices take precedence. Unticking every box turns them all off. Turning inheritance off pauses the selection, including across restarts. |
 
-Highlight colours part of a changed line and never decides which lines are changed. That is why it is here and not under Differences, and why it stays as you set it while a result is being built.
+Highlight colours part of a changed line and never decides which lines are changed. That is why it is here and not under Differences, and why it stays as you set it while a result is being built. When two changed lines are too long for delta to compare that closely, more than about 3000 characters each, Characters and Words both mark whole words in that comparison, together with the spaces and punctuation after them.
 
 If your gitconfig turns on side-by-side, or line numbers in the unified view, delta has no flag to turn them off again. So switching one of those off in the toolbar also turns off **Use my `[delta]` gitconfig**, and delgui says so; turning it back on restores the presets you had ticked. Numbers off in side-by-side view, and both positions of Wrap, work either way, because delgui can state them to delta outright.
 
@@ -160,8 +162,8 @@ If your gitconfig turns on side-by-side, or line numbers in the unified view, de
 | --- | --- | --- |
 | Compare | — | Re-reads untouched file-backed panels and compares now. It reads **Rendering…** while a render runs. |
 | Side by side | on | Old and new in two columns, not one. |
-| Numbers | on | Line numbers beside each line. |
-| Wrap | on | Side-by-side view shows up to 8 continuations per line and marks longer lines as truncated. Off truncates at the column edge. Unified view scrolls horizontally. |
+| Numbers | on | Line numbers beside each line. In one column without them, every line begins with its `+`, `-` or space instead. |
+| Wrap | on | Side by side, a long line continues on the rows below it, and `→` marks one that is cut even so. See [Limits](#limits). Off cuts every line at the edge of its column. Unavailable in one column, which scrolls sideways instead. |
 | + Panel | — | Adds an empty panel. |
 | Settings | — | Opens or closes the settings drawer. |
 | ? | — | Opens or closes the list of shortcuts and gestures. |
@@ -348,6 +350,8 @@ If either is missing or unsupported, delgui prints why to stderr and exits 1. St
 | Git target verification | 16 MB | Allows all three inputs and conflict markers. A plain save requires a regular file within this limit or a target still missing since launch. |
 | Queued captures | 6 | Presses beyond the queue limit are skipped with a notice. |
 | Automatic comparison | up to 1 MB of combined input | Above this, loading and editing wait for **Compare**, so typing is not held up by renders. |
+| Rows for a long line, side by side | 8 to 60 below the first | With Wrap on, every comparison gets as many as its longest changed line needs. Many long lines share a budget, because each row takes delta time. A count beside the difference counter says how many changed lines are cut off even so. |
+| Length of a line, in one column | 3000 to 6000 characters | As many as the longest line needs. Beyond that, delta 0.18 takes too long to compare two lines, and newer versions no longer find what changed in them. Lines cut off are counted as they are side by side. |
 | Undo history | 100 takes or 64 MB | Snapshots of a result that may be megabytes, so it is bounded twice. |
 | Timeout for Git and delta | 15 s, plus 8 s per MB of input | A render that would otherwise hang is stopped. The input is the two panels for Git and the patch for delta, which is what grows when the two panels differ a lot. |
 | Output from Git and delta | 128 MiB on stdout, 1 MiB on stderr | More is reported as a failure rather than read into memory. |
@@ -363,9 +367,10 @@ In a dark window with default settings, the pipeline has this shape.
 ```text
 git --no-pager diff --no-index --no-color --no-ext-diff --no-textconv --text -O/dev/null --unified=3 -- A B \
   | delta --paging=never --width=120 --file-style=omit --side-by-side --line-numbers \
-          --wrap-max-lines=8 --hunk-header-style=line-number \
-          --hunk-header-decoration-style=none --hunk-label=␟ --dark --word-diff-regex=. \
-          --features=
+          --line-numbers-minus-style=red --line-numbers-plus-style=green \
+          --line-numbers-zero-style=brightblack --wrap-max-lines=8 \
+          --hunk-header-style=line-number --hunk-header-decoration-style=none \
+          --hunk-label=␟ --dark --word-diff-regex=. --features=
 ```
 
 A and B reach Git through pipes (`/dev/fd/N`). delgui pipes the patch to delta and uses the same patch for navigation and taking differences. Git exiting 1 with a patch means the inputs differ. The [design research](https://github.com/NicolasSchuler/delgui/blob/main/docs/research.md) compares this output with delta’s two-file mode.
@@ -385,14 +390,18 @@ A and B reach Git through pipes (`/dev/fd/N`). delgui pipes the patch to delta a
 | `--file-style=omit` | There is one "file" in a two-buffer comparison and the app draws its own headers. |
 | `--side-by-side` | The Side by side toggle. |
 | `--line-numbers` | The Numbers toggle. Off in side-by-side view passes `--line-numbers-left-format=` and `--line-numbers-right-format=` instead: delta forces numbers on in that layout, has no `--no-line-numbers`, and `--line-numbers=false` exits 2. |
-| `--wrap-max-lines=8` | The Wrap toggle: 8 when on, 0 when off. Both positions are stated, so wrapping never depends on your gitconfig. |
+| `--line-numbers-minus-style=red` `--line-numbers-plus-style=green` `--line-numbers-zero-style=brightblack` | With Numbers on. delta's own colours for line numbers are hard to read on the window's background. Any of these that your configuration sets is left out. |
+| `--line-numbers-left-format={nm:^4}┊` | With Numbers on in one column. delta separates the two numbers with `⋮`, which most fixed-width fonts do not have. Left out if your configuration sets a format. |
+| `--keep-plus-minus-markers` | With Side by side and Numbers both off, where colour would otherwise be all that tells an added line from a removed one. Left out if your configuration sets it to either value. |
+| `--wrap-max-lines=8` | The Wrap toggle: 0 when off, and when on the [number of rows](#limits) this comparison needs. Always stated, so wrapping never depends on your gitconfig. |
+| `--max-line-length=N` | Passed when a line is longer than delta reads by default. See [Limits](#limits). In one column, a limit from your configuration is kept. |
 | `--hunk-header-style=line-number` | Passed while Hunk headers is off. delgui needs one row to find per difference, so delta draws the smallest header it can and delgui removes it before drawing; the result matches `--hunk-header-style=omit` exactly. With Hunk headers on, no style is passed and delta draws its own header, or your gitconfig's. |
 | `--hunk-header-decoration-style=none` | Passed with the style above, so the header row being removed carries no box or rule. |
-| `--hunk-label=␟` | One marked row per difference, so the app can say where each one was drawn. If the patch contains the marker, delgui leaves the original content intact and disables hunk actions. Otherwise Previous difference, Next difference and the "n of m" counter need it too. The marks are taken back out before drawing. With Hunk headers on, the kept header's decoration comes out as wide as the label made it. |
+| `--hunk-label=␟` | One marked row per difference, so the app can say where each one was drawn. If the patch contains the marker, delgui leaves the original content intact and disables hunk actions. Otherwise Previous difference, Next difference and the "n of m" counter need it too. The marks are taken back out before drawing, and a box around a header is closed again. |
 | `--dark` or `--light` | The window's theme: Light, Dark, or under System whichever the OS currently is. delta picks its plus and minus backgrounds by querying the terminal, which a GUI does not have, so delgui states the answer. This is a separate axis from the syntax theme, and getting it wrong is how you end up with a light diff on dark chrome. |
-| `--syntax-theme=NAME` | The Syntax theme setting, when one is chosen. |
+| `--syntax-theme=NAME` | The Syntax theme setting, when one is chosen, or delta's default in place of an [inherited theme](#syntax) that does not suit the window. |
 | `--default-language=NAME` | The syntax chip of the candidate on screen, or else the baseline's, when either has one. delta infers syntax from the right-hand file name, and panels reach it as `/dev/fd/N` snapshots with no name to infer from, so this is always what decides the syntax. |
-| `--word-diff-regex=.` | The Highlight setting: `--word-diff-regex=.`, `--word-diff-regex=\w+` or `--max-line-distance=0`. The two flags are independent in delta: `--max-line-distance` decides whether a removed and added pair is refined at all, `--word-diff-regex` what a token is. Each choice states only the one that defines it, so a `max-line-distance` set in your own gitconfig keeps working. |
+| `--word-diff-regex=.` | The Highlight setting: `--word-diff-regex=.`, `--word-diff-regex=\w+` or `--max-line-distance=0`. The two flags are independent in delta: `--max-line-distance` decides whether a removed and added pair is refined at all, `--word-diff-regex` what a token is. Each choice states only the one that defines it, so a `max-line-distance` set in your own gitconfig keeps working. Changed lines that are [too long](#delta) for either pattern get `--word-diff-regex=\w+\W*\|\W+`. |
 | `--features=` | The ticked feature presets, separated by spaces. Passed even when empty, so that unticking everything genuinely disables them: without it, `delta.features` would apply. Left out when gitconfig is off and nothing is ticked. |
 | `--no-gitconfig` | Use my `[delta]` gitconfig, when off. delta's output also depends on the folder it runs in, which picks up a repository's own `[delta]` section; this flag is the only way to rule both out, because delta ignores `GIT_CONFIG_GLOBAL`. |
 
@@ -428,6 +437,7 @@ Applied to both Git and delta on every render.
 | `GIT_EXTERNAL_DIFF` | Removed, always. |
 | `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*`, `GIT_CONFIG_VALUE_*` | Removed, always, so the launching environment cannot inject config into a diff of private content. |
 | `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM` | Set to `/dev/null`, `/dev/null` and `1` only when gitconfig inheritance is off. delta ignores `GIT_CONFIG_GLOBAL`, but the diff step honours it. The list of presets comes from the files that delta reads, whatever these three say. |
+| `BAT_THEME` | Read when discovering your configuration, for the [syntax theme](#syntax). Removed when gitconfig inheritance is off, because delta uses it even with `--no-gitconfig`. |
 | `DELTA_FEATURES` | Read when discovering your configuration — a leading `+` appends to `delta.features`, otherwise it replaces. Removed from child processes after discovery so it cannot override your selection. |
 
 delgui has no environment variable of its own: the `DELGUI_` variables in its source are read only by its tests.

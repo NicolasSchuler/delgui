@@ -97,17 +97,11 @@ impl Scene {
 
 /// Open the example files or paste the tutorial snippets, then wait for delta.
 fn shoot(theme: ThemeChoice, scene: Scene) -> Harness<'static, App> {
-    // delta falls back to it for the syntax theme even under --no-gitconfig, so
-    // the images would carry this machine's taste rather than delta's default.
-    assert!(
-        std::env::var_os("BAT_THEME").is_none(),
-        "BAT_THEME is set, and delta would draw with it; run scripts/showcase.sh, which unsets it",
-    );
     let delta = Delta::discover().expect("the screenshots are drawn by the installed delta");
     let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let settings = Settings {
         theme,
-        // A gitconfig preset would put the maintainer's taste in the README.
+        // A gitconfig preset or BAT_THEME would put the maintainer's taste in the README.
         inherit_gitconfig: false,
         result_placement: ResultPlacement::Bottom,
         ..Settings::default()

@@ -7,6 +7,28 @@ fn navigation_height(ui: &egui::Ui) -> f32 {
     ui.spacing().interact_size.y.max(ui.text_style_height(&TextStyle::Body) + 12.0)
 }
 
+/// What stands beside the counter when changed lines end before their text does,
+/// and what to do about it. A change behind the cut is nowhere else on screen.
+fn cut_lines_note(count: usize, side_by_side: bool, wrap: bool) -> (String, &'static str) {
+    let note = if count == 1 {
+        "1 changed line is cut off".into()
+    } else {
+        format!("{count} changed lines are cut off")
+    };
+    let advice = match (side_by_side, wrap) {
+        (true, true) => {
+            "Two columns have no room for all of a line this long. One column shows more of it, \
+             and Copy diff has all of it."
+        }
+        (true, false) => {
+            "With Wrap off, a line ends at the edge of its column. Turn Wrap on, or use one \
+             column. Copy diff always has whole lines."
+        }
+        (false, _) => "A line this long is not drawn to its end. Copy diff has all of it.",
+    };
+    (note, advice)
+}
+
 impl App {
     /// Make sure `prepared` describes the comparison on screen, and refresh
     /// where every hunk is drawn.
@@ -172,6 +194,7 @@ impl App {
             None => false,
         };
         let mut move_hunk = 0;
+        let mut one_column = false;
         let mut move_find = std::mem::take(&mut self.navigation.pending_find_move);
         let mut find_row = None;
         let mut take = None;
@@ -205,7 +228,10 @@ impl App {
             let mut close_find = false;
             let mut copy = false;
             let hunk_cursor = self.navigation.hunk_cursor;
-            let ignoring = self.effective_options().ignoring();
+            let ignoring = self.effective_options().ignore.describe();
+            let side_by_side = self.preferences.settings.side_by_side;
+            let cut = self.shown_diff().map_or(0, |c| c.fit.cut);
+            let cut = (cut > 0).then(|| cut_lines_note(cut, side_by_side, self.preferences.settings.wrap));
             egui::containers::Sides::new()
                 .shrink_left()
                 .height(navigation_height(ui))
@@ -269,6 +295,16 @@ impl App {
                                                 "Previous and Next step through the blocks. Differences \
                                                  close to each other share one.",
                                             );
+                                        }
+                                    }
+                                    if let Some((note, advice)) = &cut {
+                                        ui.label(ui::small(note).color(t.warning)).on_hover_text(*advice);
+                                        if side_by_side {
+                                            let button = ui::ghost(ui, "Show in one column").on_hover_text(*advice);
+                                            if button.gained_focus() {
+                                                button.scroll_to_me(Some(Align::Center));
+                                            }
+                                            one_column = button.clicked();
                                         }
                                     }
                                     if let Some(what) = &ignoring {
@@ -412,6 +448,9 @@ impl App {
             }
             if move_hunk != 0 {
                 self.move_change(move_hunk);
+            }
+            if one_column {
+                self.flip_view(|settings| &mut settings.side_by_side);
             }
             if std::mem::take(&mut self.navigation.reveal_hunk)
                 && let Some((top, _)) = self.hunk_boxes.get(self.navigation.hunk_cursor)
@@ -686,7 +725,7 @@ impl App {
         // An ignore that turns a difference into "no differences" has to say so
         // here above all: this is the screen someone reads as "these are the
         // same file".
-        let qualifier = match self.effective_options().ignoring() {
+        let qualifier = match self.effective_options().ignore.describe() {
             Some(what) => format!(" — {what}"),
             None => String::new(),
         };

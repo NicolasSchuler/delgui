@@ -4,10 +4,13 @@
 //! against the delta binary actually installed, so they double as a canary for
 //! delta upgrades changing something underneath us.
 
-use delgui_core::ansi::{self, Color};
+mod common;
+
+use common::under_gitconfig;
+use delgui_core::ansi::{self, Color, Line};
 use delgui_core::comparison::{HunkUnavailable, Mode, compare};
 use delgui_core::delta::{
-    Appearance, Cancel, Delta, DeltaError, Granularity, Input, Options, Whitespace,
+    Appearance, Cancel, Delta, DeltaError, Granularity, IgnoreRules, Input, Options, Whitespace,
 };
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
@@ -172,6 +175,7 @@ fn render_delta_two_file(
         cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
         cmd.env("GIT_CONFIG_SYSTEM", "/dev/null");
         cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+        cmd.env_remove("BAT_THEME");
     }
     // The Git that delta starts here hears everything the owned step shuts out:
     // variables, and attributes that call a file binary.
@@ -328,7 +332,7 @@ fn whitespace_can_be_ignored_because_the_diff_step_is_ours() {
 
     for mode in [Whitespace::Amount, Whitespace::All] {
         let opts = Options {
-            whitespace: mode,
+            ignore: IgnoreRules { whitespace: mode, ..IgnoreRules::default() },
             ..exact.clone()
         };
         let patch = d.diff(&left, &right, &opts).expect("diff");
@@ -351,7 +355,7 @@ fn lines_matching_a_pattern_are_not_differences() {
     let right = Input::new("build 5820\nreal change\n");
     let opts = Options {
         inherit_gitconfig: false,
-        ignore_matching: Some("^build ".into()),
+        ignore: IgnoreRules { matching: Some("^build ".into()), ..IgnoreRules::default() },
         ..Options::default()
     };
     assert!(
@@ -505,7 +509,7 @@ fn default_wrapping_renders_long_minified_lines_within_the_budget() {
     let rows: Vec<_> = ansi::parse(&out).iter().map(|row| row.plain_text())
         .filter(|text| text.contains("abcde")).collect();
     assert!(rows.iter().any(|text| text.contains('→')));
-    assert_eq!(rows.len(), 1 + delgui_core::delta::WRAP_MAX_LINES as usize);
+    assert_eq!(rows.len(), 1 + delgui_core::fit::MIN_WRAP_LINES as usize);
 }
 
 #[test]
@@ -1209,11 +1213,118 @@ fn feature_environment_is_applied_once() {
             .env("GIT_CONFIG_KEY_0", "delta.features")
             .env("GIT_CONFIG_VALUE_0", "hidden")
             .env("DELTA_FEATURES", features)
+            .env_remove("BAT_THEME")
             .status()
             .unwrap();
         assert!(status.success(), "DELTA_FEATURES={features}");
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A removed, an added and an unchanged line, as a frontend that inherits this
+/// process's gitconfig gets them.
+fn three_rows(opts: Options) -> Vec<Line> {
+    let mut opts = Options { context: 1, hunk_headers: false, ..opts };
+    opts.inherited = delgui_core::config::discover(None).unwrap().inherited_by(&opts);
+    let input = |text: &str| Input::new(text);
+    let diff = compare(delta(), &input("old\nsame\n"), &input("new\nsame\n"), &opts, Mode::Read, &Cancel::default()).unwrap();
+    assert_eq!(diff.hunks.as_ref().unwrap()[0].1, 0..diff.lines.len());
+    diff.lines.to_vec()
+}
+
+fn texts(rows: &[Line]) -> Vec<String> {
+    rows.iter().map(Line::plain_text).collect()
+}
+
+/// The colour of the first line number in a row.
+fn number_colour(row: &Line) -> Option<Color> {
+    row.spans.iter().find(|span| span.text.contains(|c: char| c.is_ascii_digit())).expect("a line number").style.fg
+}
+
+/// With numbers off in one column nothing but the background is left to tell an
+/// added line from a removed one, and not everyone can see that.
+#[test]
+fn one_column_without_line_numbers_keeps_the_signs() {
+    let bare = Options { inherit_gitconfig: false, line_numbers: false, ..Options::default() };
+    assert_eq!(texts(&three_rows(bare.clone())), ["-old", "+new", " same"]);
+    // Side by side the halves say it.
+    let halves = texts(&three_rows(Options { side_by_side: true, ..bare }));
+    assert!(halves.iter().all(|row| !row.contains(['-', '+'])), "{halves:?}");
+}
+
+/// delta's `⋮` is missing from most fixed-width fonts, Hack among them.
+#[test]
+fn the_number_columns_are_separated_by_a_line_that_fonts_have() {
+    let rows = texts(&three_rows(Options { inherit_gitconfig: false, ..Options::default() }));
+    assert_eq!(rows, ["  1 ┊    │old", "    ┊  1 │new", "  2 ┊  2 │same"].map(String::from));
+}
+
+/// An argument beats gitconfig, so each of these is only given where neither
+/// `[delta]` nor a preset in effect has a value for it.
+#[test]
+fn what_the_user_configured_is_not_overridden() {
+    if !under_gitconfig("what_the_user_configured_is_not_overridden", concat!(
+        "[delta]\n\tkeep-plus-minus-markers = false\n\tline-numbers-left-format = \"{nm:>3}|\"\n",
+        // Named after a flag, so delta applies it together with that flag.
+        "[delta \"line-numbers\"]\n\tline-numbers-minus-style = \"#010203\"\n",
+        "[delta \"mine\"]\n\tline-numbers-plus-style = \"#040506\"\n",
+    ), &[]) {
+        return;
+    }
+    let rows = three_rows(Options::default());
+    assert!(texts(&rows)[0].starts_with("  1|"), "{:?}", texts(&rows));
+    let colours = |rows: &[Line]| rows.iter().map(number_colour).collect::<Vec<_>>();
+    let (red, grey) = (Some(Color::Rgb(1, 2, 3)), Some(Color::Indexed(8)));
+    assert_eq!(colours(&rows), [red, Some(Color::Indexed(2)), grey]);
+    let rows = three_rows(Options { features: vec!["mine".into()], ..Options::default() });
+    assert_eq!(colours(&rows), [red, Some(Color::Rgb(4, 5, 6)), grey]);
+
+    let bare = Options { line_numbers: false, ..Options::default() };
+    assert_eq!(texts(&three_rows(bare.clone())), ["old", "new", "same"]);
+    // Without its sign an added blank line is a background and nothing else,
+    // and it must not be taken for the space between two hunks.
+    let opts = Options { inherited: [("keep-plus-minus-markers".into(), "false".into())].into(), ..bare };
+    let input = |text: &str| Input::new(text);
+    let diff = compare(delta(), &input(""), &input("\n"), &opts, Mode::Merge, &Cancel::default()).unwrap();
+    assert!(diff.lines[0].spans.is_empty() && diff.lines[0].fill_to_eol.is_some());
+    assert_eq!(diff.hunks.unwrap()[0].1, 0..1);
+}
+
+/// What a theme that does not fit the window is replaced with. An unknown name
+/// is no way to get there: delta answers it with the dark one on either ground.
+#[test]
+fn the_default_theme_is_the_one_delta_picks_for_the_background() {
+    let (left, right) = buffers();
+    let draw = |appearance, theme: Option<&str>| delta().render(&left, &right, &Options {
+        inherit_gitconfig: false,
+        default_language: Some("rs".into()),
+        appearance: Some(appearance),
+        syntax_theme: theme.map(String::from),
+        ..Options::default()
+    }).unwrap();
+    for appearance in [Appearance::Dark, Appearance::Light] {
+        assert!(draw(appearance, None) == draw(appearance, Some(appearance.default_syntax_theme())), "{appearance:?}");
+        assert!(draw(appearance, Some("no-such-theme")) == draw(appearance, Some("Monokai Extended")), "{appearance:?}");
+    }
+}
+
+#[test]
+fn bat_theme_is_part_of_what_the_gitconfig_switch_turns_off() {
+    if !under_gitconfig("bat_theme_is_part_of_what_the_gitconfig_switch_turns_off", "", &[("BAT_THEME", "GitHub")]) {
+        return;
+    }
+    let config = delgui_core::config::discover(None).unwrap();
+    assert_eq!(config.bat_theme.as_deref(), Some("GitHub"));
+    assert!(config.is_empty(), "a variable is not a gitconfig");
+    let (left, right) = buffers();
+    let draw = |inherit_gitconfig, theme: Option<&str>| delta().render(&left, &right, &Options {
+        inherit_gitconfig,
+        default_language: Some("rs".into()),
+        syntax_theme: theme.map(String::from),
+        ..Options::default()
+    }).unwrap();
+    assert!(draw(true, None) == draw(true, Some("GitHub")), "delta no longer reads BAT_THEME");
+    assert!(draw(false, None) == draw(false, Some("Monokai Extended")), "BAT_THEME reached delta");
 }
 
 /// Identical inputs are delta's way of saying "no difference": empty stdout and

@@ -27,9 +27,10 @@
 use std::fmt::Write as _;
 
 use delgui_core::delta::{
-    Appearance, DeltaError, Granularity, INSTALL_FOLDERS, MINIMUM_GIT_VERSION, MINIMUM_VERSION, Options,
-    PROCESS_LIMITS, TIMEOUT_PER_MEGABYTE, WRAP_MAX_LINES, Whitespace,
+    Appearance, DeltaError, Granularity, INSTALL_FOLDERS, LINE_NUMBER_STYLES, MINIMUM_GIT_VERSION,
+    MINIMUM_VERSION, Options, PROCESS_LIMITS, TIMEOUT_PER_MEGABYTE, UNIFIED_LEFT_FORMAT, Whitespace,
 };
+use delgui_core::fit::{LONG_LINE_TOKENS, MAX_LINE_LENGTH, MAX_WRAP_LINES, MIN_LINE_LENGTH, MIN_WRAP_LINES};
 use delgui_core::merge::HUNK_LABEL;
 
 use crate::app;
@@ -107,7 +108,7 @@ fn describe_action(action: Action) -> &'static str {
         Action::SwapSides => "Unavailable while building a result.",
         Action::ToggleSideBySide => "Switches between two columns and one.",
         Action::ToggleLineNumbers => "",
-        Action::ToggleWrap => "Applies to side-by-side view.",
+        Action::ToggleWrap => "Unavailable in one column.",
         Action::ToggleSettings => "Opens or closes the drawer.",
         Action::ToggleHelp => "Includes mouse gestures.",
         Action::SaveResult => "Asks where the first time. In a [Git merge](git.md), writes `MERGED`.",
@@ -279,7 +280,7 @@ fn both(action: Action) -> String {
 /// dark window. Everything else a running window adds -- the column count, the
 /// language hint, the ticked presets -- is left at the value it starts from,
 /// because reading the real ones would mean reading this machine.
-fn documented_options(settings: &Settings) -> Options {
+pub(crate) fn documented_options(settings: &Settings) -> Options {
     Options {
         appearance: Some(Appearance::Dark),
         ..app::render_options(settings, false)
@@ -346,20 +347,19 @@ pub fn reference() -> String {
         side_by_side: _,
         line_numbers: _,
         wrap: _,
+        limits: _,
         hunk_headers: _,
         marked_hunks: _,
         pin_hunk_structure: _,
-        whitespace: _,
+        ignore: _,
         granularity: _,
-        ignore_blank_lines: _,
-        ignore_cr_at_eol: _,
-        ignore_matching: _,
         context: default_context,
         syntax_theme: _,
         appearance: _,
         default_language: _,
         features: _,
         inherit_gitconfig: _,
+        inherited: _,
         working_dir: _,
         extra_args: _,
     } = o.clone();
@@ -526,13 +526,19 @@ pub fn reference() -> String {
         d,
         "| Theme | any theme `delta --list-syntax-themes` lists, each labelled light or dark; {} | \
          The colours of the code. Picking a theme made for the other appearance offers a \
-         one-click switch to match, rather than leaving a light diff on dark chrome. |\n",
+         one-click switch to match, rather than leaving a light diff on dark chrome. |\n\n\
+         A theme from your gitconfig or `BAT_THEME` is used if delta knows it and it was made for \
+         the window's background. Otherwise the window uses delta's default for that background, \
+         {} or {}, and this section names the theme it left out. A theme you pick here is always \
+         used.\n",
         match syntax_theme {
             Some(t) => format!("{t} by default"),
             None => "by default from your gitconfig, or delta's default when gitconfig is \
                      off"
                 .into(),
-        }
+        },
+        Appearance::Dark.default_syntax_theme(),
+        Appearance::Light.default_syntax_theme()
     );
 
     d.push_str(
@@ -606,9 +612,9 @@ pub fn reference() -> String {
     );
     let _ = writeln!(
         d,
-        "| Use my `[delta]` gitconfig | {} | On: your gitconfig's `[delta]` settings and \
-         `DELTA_FEATURES` apply, as in your terminal. Off: delta's defaults, and a diff that \
-         does not depend on your gitconfig or on the folder delgui was started in. |",
+        "| Use my `[delta]` gitconfig | {} | On: your gitconfig's `[delta]` settings, \
+         `DELTA_FEATURES` and `BAT_THEME` apply, as in your terminal. Off: delta's defaults, and \
+         a diff that does not depend on your gitconfig or on the folder delgui was started in. |",
         by_default(inherit_gitconfig)
     );
     let _ = writeln!(
@@ -621,15 +627,19 @@ pub fn reference() -> String {
             Some(_) => "an explicit selection",
         }
     );
-    d.push_str(
+    let _ = write!(
+        d,
         "Highlight colours part of a changed line and never decides which lines are changed. \
          That is why it is here and not under Differences, and why it stays as you set it while \
-         a result is being built.\n\n\
+         a result is being built. When two changed lines are too long for delta to compare \
+         that closely, more than about {MIN_LINE_LENGTH} characters each, Characters and Words \
+         both mark whole words in that comparison, together with the spaces and punctuation \
+         after them.\n\n\
          If your gitconfig turns on side-by-side, or line numbers in the unified view, delta has \
          no flag to turn them off again. So switching one of those off in the toolbar also \
          turns off **Use my `[delta]` gitconfig**, and delgui says so; turning it back on \
          restores the presets you had ticked. Numbers off in side-by-side view, and both \
-         positions of Wrap, work either way, because delgui can state them to delta outright.\n\n",
+         positions of Wrap, work either way, because delgui can state them to delta outright.\n\n"
     );
 
     // ---- Toolbar ------------------------------------------------------------
@@ -645,14 +655,15 @@ pub fn reference() -> String {
     );
     let _ = writeln!(
         d,
-        "| Numbers | {} | Line numbers beside each line. |",
+        "| Numbers | {} | Line numbers beside each line. In one column without them, every line \
+         begins with its `+`, `-` or space instead. |",
         onoff(line_numbers)
     );
     let _ = writeln!(
         d,
-        "| Wrap | {} | Side-by-side view shows up to {WRAP_MAX_LINES} continuations per line and \
-         marks longer lines as truncated. Off truncates at the column edge. Unified view scrolls \
-         horizontally. |",
+        "| Wrap | {} | Side by side, a long line continues on the rows below it, and `→` marks one \
+         that is cut even so. See [Limits](#limits). Off cuts every line at the edge of its \
+         column. Unavailable in one column, which scrolls sideways instead. |",
         onoff(wrap)
     );
     d.push_str("| + Panel | — | Adds an empty panel. |\n");
@@ -939,6 +950,20 @@ pub fn reference() -> String {
     );
     let _ = writeln!(
         d,
+        "| Rows for a long line, side by side | {MIN_WRAP_LINES} to {MAX_WRAP_LINES} below the \
+         first | With Wrap on, every comparison gets as many as its longest changed line needs. \
+         Many long lines share a budget, because each row takes delta time. A count beside the \
+         difference counter says how many changed lines are cut off even so. |"
+    );
+    let _ = writeln!(
+        d,
+        "| Length of a line, in one column | {MIN_LINE_LENGTH} to {MAX_LINE_LENGTH} characters | \
+         As many as the longest line needs. Beyond that, delta 0.18 takes too long to compare \
+         two lines, and newer versions no longer find what changed in them. Lines cut off are \
+         counted as they are side by side. |"
+    );
+    let _ = writeln!(
+        d,
         "| Undo history | {} takes or {} | Snapshots of a result that may be megabytes, so it is \
          bounded twice. |",
         app::UNDO_DEPTH,
@@ -1006,14 +1031,30 @@ pub fn reference() -> String {
     d.push_str("| `--file-style=omit` | There is one \"file\" in a two-buffer comparison and the app draws its own headers. |\n");
     d.push_str("| `--side-by-side` | The Side by side toggle. |\n");
     d.push_str("| `--line-numbers` | The Numbers toggle. Off in side-by-side view passes `--line-numbers-left-format=` and `--line-numbers-right-format=` instead: delta forces numbers on in that layout, has no `--no-line-numbers`, and `--line-numbers=false` exits 2. |\n");
+    let [removed, added, unchanged] = LINE_NUMBER_STYLES.map(|(option, style)| format!("`--{option}={style}`"));
     let _ = writeln!(
         d,
-        "| `--wrap-max-lines={WRAP_MAX_LINES}` | The Wrap toggle: {WRAP_MAX_LINES} when on, 0 \
-         when off. Both positions are stated, so wrapping never depends on your gitconfig. |"
+        "| {removed} {added} {unchanged} | With Numbers on. delta's own colours for line numbers \
+         are hard to read on the window's background. Any of these that your configuration sets \
+         is left out. |"
     );
+    let _ = writeln!(
+        d,
+        "| `--line-numbers-left-format={UNIFIED_LEFT_FORMAT}` | With Numbers on in one column. \
+         delta separates the two numbers with `⋮`, which most fixed-width fonts do not have. Left \
+         out if your configuration sets a format. |"
+    );
+    d.push_str("| `--keep-plus-minus-markers` | With Side by side and Numbers both off, where colour would otherwise be all that tells an added line from a removed one. Left out if your configuration sets it to either value. |\n");
+    let _ = writeln!(
+        d,
+        "| `--wrap-max-lines={MIN_WRAP_LINES}` | The Wrap toggle: 0 when off, and when on the \
+         [number of rows](#limits) this comparison needs. Always stated, so wrapping never \
+         depends on your gitconfig. |"
+    );
+    d.push_str("| `--max-line-length=N` | Passed when a line is longer than delta reads by default. See [Limits](#limits). In one column, a limit from your configuration is kept. |\n");
     d.push_str("| `--hunk-header-style=line-number` | Passed while Hunk headers is off. delgui needs one row to find per difference, so delta draws the smallest header it can and delgui removes it before drawing; the result matches `--hunk-header-style=omit` exactly. With Hunk headers on, no style is passed and delta draws its own header, or your gitconfig's. |\n");
     d.push_str("| `--hunk-header-decoration-style=none` | Passed with the style above, so the header row being removed carries no box or rule. |\n");
-    let _ = writeln!(d, "| `--hunk-label={HUNK_LABEL}` | One marked row per difference, so the app can say where each one was drawn. If the patch contains the marker, delgui leaves the original content intact and disables hunk actions. Otherwise Previous difference, Next difference and the \"n of m\" counter need it too. The marks are taken back out before drawing. With Hunk headers on, the kept header's decoration comes out as wide as the label made it. |");
+    let _ = writeln!(d, "| `--hunk-label={HUNK_LABEL}` | One marked row per difference, so the app can say where each one was drawn. If the patch contains the marker, delgui leaves the original content intact and disables hunk actions. Otherwise Previous difference, Next difference and the \"n of m\" counter need it too. The marks are taken back out before drawing, and a box around a header is closed again. |");
     let _ = writeln!(
         d,
         "| {} or {} | The window's theme: Light, Dark, or under System whichever the OS \
@@ -1024,9 +1065,11 @@ pub fn reference() -> String {
         describe_appearance(Appearance::Dark),
         describe_appearance(Appearance::Light)
     );
-    d.push_str("| `--syntax-theme=NAME` | The Syntax theme setting, when one is chosen. |\n");
+    d.push_str("| `--syntax-theme=NAME` | The Syntax theme setting, when one is chosen, or delta's default in place of an [inherited theme](#syntax) that does not suit the window. |\n");
     d.push_str("| `--default-language=NAME` | The syntax chip of the candidate on screen, or else the baseline's, when either has one. delta infers syntax from the right-hand file name, and panels reach it as `/dev/fd/N` snapshots with no name to infer from, so this is always what decides the syntax. |\n");
-    d.push_str("| `--word-diff-regex=.` | The Highlight setting: `--word-diff-regex=.`, `--word-diff-regex=\\w+` or `--max-line-distance=0`. The two flags are independent in delta: `--max-line-distance` decides whether a removed and added pair is refined at all, `--word-diff-regex` what a token is. Each choice states only the one that defines it, so a `max-line-distance` set in your own gitconfig keeps working. |\n");
+    d.push_str("| `--word-diff-regex=.` | The Highlight setting: `--word-diff-regex=.`, `--word-diff-regex=\\w+` or `--max-line-distance=0`. The two flags are independent in delta: `--max-line-distance` decides whether a removed and added pair is refined at all, `--word-diff-regex` what a token is. Each choice states only the one that defines it, so a `max-line-distance` set in your own gitconfig keeps working. ");
+    // A bar would end the table cell.
+    let _ = writeln!(d, "Changed lines that are [too long](#delta) for either pattern get `--word-diff-regex={}`. |", LONG_LINE_TOKENS.replace('|', "\\|"));
     d.push_str("| `--features=` | The ticked feature presets, separated by spaces. Passed even when empty, so that unticking everything genuinely disables them: without it, `delta.features` would apply. Left out when gitconfig is off and nothing is ticked. |\n");
     d.push_str("| `--no-gitconfig` | Use my `[delta]` gitconfig, when off. delta's output also depends on the folder it runs in, which picks up a repository's own `[delta]` section; this flag is the only way to rule both out, because delta ignores `GIT_CONFIG_GLOBAL`. |\n\n");
     d.push_str("`--hunk-header-style=line-number` is stated even though it is delta's default, because a `[delta]` section can set the style to `omit`, and then there would be no row to find.\n\n");
@@ -1059,6 +1102,7 @@ pub fn reference() -> String {
     d.push_str("| `GIT_EXTERNAL_DIFF` | Removed, always. |\n");
     d.push_str("| `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*`, `GIT_CONFIG_VALUE_*` | Removed, always, so the launching environment cannot inject config into a diff of private content. |\n");
     d.push_str("| `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM` | Set to `/dev/null`, `/dev/null` and `1` only when gitconfig inheritance is off. delta ignores `GIT_CONFIG_GLOBAL`, but the diff step honours it. The list of presets comes from the files that delta reads, whatever these three say. |\n");
+    d.push_str("| `BAT_THEME` | Read when discovering your configuration, for the [syntax theme](#syntax). Removed when gitconfig inheritance is off, because delta uses it even with `--no-gitconfig`. |\n");
     d.push_str("| `DELTA_FEATURES` | Read when discovering your configuration — a leading `+` appends to `delta.features`, otherwise it replaces. Removed from child processes after discovery so it cannot override your selection. |\n\n");
     d.push_str("delgui has no environment variable of its own: the `DELGUI_` variables in its source are read only by its tests.\n\n");
 

@@ -32,6 +32,41 @@ fn clipboard_diff_labels_the_pair_and_preserves_the_filtered_signed_hunks() {
     assert_eq!(app.clipboard_diff(), None);
 }
 
+/// The signs are part of delta's rows there. What is found, copied and counted
+/// is still the text of the panels.
+#[test]
+fn signs_in_front_of_the_lines_change_neither_find_nor_copy_nor_navigation() {
+    let delta = Delta::discover().expect("the test suite needs delta");
+    let mut app = test_app();
+    app.preferences.settings.inherit_gitconfig = false;
+    app.preferences.settings.side_by_side = false;
+    app.preferences.settings.context = Context::Tight;
+    app.panels[0].text = "one\nkeep\ntwo\n".into();
+    app.panels[1].text = "ONE\nkeep\nTWO\n".into();
+    app.show_find = true;
+    app.find_query = "TWO".into();
+    let ctx = diff_test_context(&app);
+    find_test_pass(&mut app, &ctx, Vec::new()); // settles the column count
+    let mut seen = Vec::new();
+    for line_numbers in [true, false] {
+        app.preferences.settings.line_numbers = line_numbers;
+        render_test_pair(&mut app, &delta);
+        find_test_pass(&mut app, &ctx, Vec::new());
+        let cached = app.shown_diff().unwrap();
+        assert_eq!(cached.problem, None);
+        let rows = cached.lines.iter().map(|line| line.plain_text().trim_end().to_owned()).collect::<Vec<_>>();
+        let hunks = cached.hunks.iter().map(|(_, span)| rows[span.clone()].to_vec()).collect::<Vec<_>>();
+        if !line_numbers {
+            assert_eq!(hunks, [["-one", "+ONE"], ["-two", "+TWO"]]);
+        }
+        seen.push((
+            hunks.len(), app.find_matches.as_ref().unwrap().1.clone(), app.clipboard_diff().expect("a current diff"),
+        ));
+    }
+    assert_eq!(seen[0], seen[1]);
+    assert_eq!(seen[0].1.len(), 1, "Find has to see the candidate's line once");
+}
+
 #[test]
 fn find_can_expand_a_miss_to_whole_file_without_retyping() {
     let mut app = test_app();
@@ -99,6 +134,7 @@ fn refining_find_targets_the_current_query_and_keeps_navigation_working() {
         problem: None,
         warnings: Vec::new(),
         changes: 0,
+        fit: Default::default(),
     });
     app.show_find = true;
     app.find_query = "a".into();
@@ -147,7 +183,7 @@ fn find_reuses_matches_until_the_layout_or_query_changes() {
     app.renders.cache.insert(app.shown, Cached {
         patch: Box::default(),
         key, lines: ansi::parse(b"target\nother\ntarget\n").into(),
-        columns: app.columns, hunks: Vec::new(), problem: None, warnings: Vec::new(), changes: 0,
+        columns: app.columns, hunks: Vec::new(), problem: None, warnings: Vec::new(), changes: 0, fit: Default::default(),
     });
     let ctx = egui::Context::default();
     ctx.set_fonts(crate::fonts::test_definitions());
@@ -173,7 +209,7 @@ fn find_feedback_is_a_polite_accessibility_status() {
     app.renders.cache.insert(app.shown, Cached {
         patch: Box::default(),
         key: app.current_key(), lines: ansi::parse(b"present\n").into(),
-        columns: app.columns, hunks: Vec::new(), problem: None, warnings: Vec::new(), changes: 0,
+        columns: app.columns, hunks: Vec::new(), problem: None, warnings: Vec::new(), changes: 0, fit: Default::default(),
     });
     let ctx = egui::Context::default();
     ctx.set_fonts(crate::fonts::test_definitions());

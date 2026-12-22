@@ -171,7 +171,7 @@ fn check(app: &App) {
     let (reference, shown) = (app.reference, app.shown);
     assert!(reference < app.panels.len() && shown < app.panels.len() && reference != shown, "{reference} against {shown}");
     assert!(app.panels.iter().filter(|panel| panel.result).count() <= 1, "two results");
-    if app.is_fresh() && app.reports_no_differences() && app.effective_options().ignoring().is_none() {
+    if app.is_fresh() && app.reports_no_differences() && app.effective_options().ignore.describe().is_none() {
         assert_eq!(app.panels[reference].text, app.panels[shown].text, "called identical");
     }
 }

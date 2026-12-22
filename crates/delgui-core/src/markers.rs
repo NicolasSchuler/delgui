@@ -60,8 +60,8 @@ pub fn locate(rows: &[Line], hunks: usize) -> Option<Vec<Range<usize>>> {
 /// label is *visible*, so the marked rows are taken back out here. Either they
 /// go entirely -- merge mode draws its own control row in their place, and a
 /// plain render with hunk headers switched off wants nothing there at all -- or,
-/// when the user did ask for headers, the row stays and only the mark comes off
-/// the front of it.
+/// when the user did ask for headers, the row stays, the mark comes off the front
+/// of it, and a box around it is closed again.
 ///
 /// On a marker count mismatch the spans are `None` and every row is preserved.
 /// Stripping rows in that case can erase the difference itself.
@@ -81,6 +81,42 @@ pub fn prepare_rows(
     (rows, spans)
 }
 
+/// Close the box around a header whose mark is about to go.
+///
+/// delta sized the box with the mark in it, so the side would stand two columns
+/// inside the corners. With `box ul` the lower line runs on to the edge of the
+/// rendering, and that end has to stay where it is.
+fn close_box(rows: &mut [Line], header: usize) {
+    // The label and the space delta puts after it.
+    const MARK: usize = 2;
+    // No other header has a corner above it, whatever text it quotes.
+    let Some(top) = header.checked_sub(1).filter(|top| rows[*top].plain_text().ends_with(['┐', '┓'])) else { return };
+    let corner = rows[top].plain_text().chars().count() - 1;
+    let height = rows[header..].iter().take_while(|row| row.plain_text().ends_with(['│', '┃'])).count();
+    let bottom = header + height;
+    let lower: Vec<char> = rows.get(bottom).map(|row| row.plain_text().chars().collect()).unwrap_or_default();
+    if height == 0 || corner <= MARK || !matches!(lower.get(corner), Some('┘' | '┛' | '┴' | '┻')) {
+        return;
+    }
+    if height > 1 {
+        // Too long for one row, so the box is as wide as the rendering.
+        if let Some(side) = rows[header].spans.last_mut().map(|span| &mut span.text) {
+            let end = side.trim_end_matches(['│', '┃']).len();
+            side.insert_str(end, &" ".repeat(MARK));
+        }
+        return;
+    }
+    for border in [top, bottom] {
+        let line = &mut rows[border].spans[0].text;
+        *line = line.chars().skip(MARK).collect();
+    }
+    if let Some(rule) = lower.get(corner + 1)
+        && let Some(end) = rows[bottom].spans.last_mut()
+    {
+        end.text.extend([rule; MARK]);
+    }
+}
+
 /// The worker owns these rows and can remove markers without cloning every
 /// span and hyperlink in the comparison.
 pub(crate) fn prepare(
@@ -89,6 +125,11 @@ pub(crate) fn prepare(
     keep_marked_rows: bool,
 ) -> Option<Vec<Range<usize>>> {
     let mut spans = locate(rows, hunks)?;
+    if keep_marked_rows {
+        for span in &spans {
+            close_box(rows, span.start - 1);
+        }
+    }
     rows.retain_mut(|row| {
         let Some(first) = row.spans.first() else { return true };
         let Some(rest) = first.text.strip_prefix(HUNK_LABEL) else { return true };

@@ -12,15 +12,16 @@ crates/delgui-core  (zero GUI, serde, or CLI dependencies)
                  one ancestor, what a result lacks of it, and what taking a hunk does
     markers      (private; re-exported via merge) maps --hunk-label rows -> hunks [-> ansi]
     language     prose-biased syntax heuristic
+    fit          rows and columns for long lines, chosen from the patch [-> merge]
   Subprocess & OS adapters:
     process      (private) bounded child runner, /dev/fd pipes, Cancel, timeouts
     programs     (private) finds delta and git on PATH, then in INSTALL_FOLDERS
-    delta        Git/delta discovery, Options, fingerprint, diff/render [-> process, programs, merge]
+    delta        Git/delta discovery, Options, fingerprint, diff/render [-> process, programs, merge, fit]
     config       local Git/delta config and ordered presets [-> delta, process]
     watch        parent-directory FileWatcher with rename rebinding (notify)
   Core facade:
     comparison   compare() -> Comparison, the entry point for everything drawn; exact_hunks() ->
-                 verified Hunks without a rendering [-> delta, ansi, markers, merge]
+                 verified Hunks without a rendering [-> delta, config, ansi, markers, merge, fit]
 
 crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
   Composition root & CLI:
@@ -61,7 +62,7 @@ crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
     app/tests/painter  CPU painter for the tests that look at pixels
 ```
 
-**Dependency rules:** `delgui` → `delgui-core` (never reversed). Pure modules in `delgui-core` (`ansi`, `merge`, `markers`, `language`) never import `process`, `delta`, `config`, or `watch`. Leaf UI modules (`theme`, `ui`, `render`, `keys`, `fonts`, `cli`) never depend on `app` state. Drawing happens in `app.rs`, in the application views, and in `ui` and `render`; the other `app/*` modules own state and draw nothing. The one exception is `Panel::edit` in `app/document`, which builds the input editor.
+**Dependency rules:** `delgui` → `delgui-core` (never reversed). Pure modules in `delgui-core` (`ansi`, `merge`, `markers`, `language`, `fit`) never import `process`, `delta`, `config`, or `watch`. Leaf UI modules (`theme`, `ui`, `render`, `keys`, `fonts`, `cli`) never depend on `app` state. Drawing happens in `app.rs`, in the application views, and in `ui` and `render`; the other `app/*` modules own state and draw nothing. The one exception is `Panel::edit` in `app/document`, which builds the input editor.
 
 ## Declared Axes of Change
 

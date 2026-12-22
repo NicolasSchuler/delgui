@@ -1,4 +1,5 @@
 use super::*;
+use delgui_core::fit::MIN_WRAP_LINES;
 
 /// Ignoring differences is a way of *reading* a diff, and building a result
 /// is not reading: a take copies a difference's lines exactly, and
@@ -15,24 +16,21 @@ fn building_a_result_ignores_nothing_and_keeps_the_settings() {
     app.preferences.settings.context = Context::Whole;
 
     let reading = app.effective_options();
-    assert_eq!(reading.whitespace, Whitespace::All);
+    assert_eq!(reading.ignore.whitespace, Whitespace::All);
     assert_eq!(reading.context, Context::Whole.lines());
     // Trimmed, because a pattern typed with a stray space is not a pattern
     // for a line that begins with one.
-    assert_eq!(reading.ignore_matching.as_deref(), Some("^build"));
-    assert!(reading.ignoring().is_some());
+    assert_eq!(reading.ignore.matching.as_deref(), Some("^build"));
+    assert!(reading.ignore.describe().is_some());
 
     app.panels[0].result = true;
     app.reference = 0;
     app.result.building = true;
     assert!(app.merging());
     let building = app.effective_options();
-    assert_eq!(building.whitespace, Whitespace::Exact);
-    assert!(!building.ignore_blank_lines);
-    assert!(!building.ignore_cr_at_eol);
-    assert_eq!(building.ignore_matching, None);
+    assert_eq!(building.ignore, IgnoreRules::default());
     assert_eq!(building.context, 0, "each change has to be takeable alone");
-    assert_eq!(building.ignoring(), None);
+    assert_eq!(building.ignore.describe(), None);
 
     // Forced in `effective_options`, never on `opts`: `save` persists `opts`
     // verbatim, so building a result once would otherwise rewrite the
@@ -48,8 +46,76 @@ fn building_a_result_ignores_nothing_and_keeps_the_settings() {
 fn an_empty_ignore_pattern_is_not_passed_to_git() {
     let mut app = test_app();
     app.preferences.settings.ignore_matching = "   ".into();
-    assert_eq!(app.effective_options().ignore_matching, None);
-    assert_eq!(app.effective_options().ignoring(), None);
+    assert_eq!(app.effective_options().ignore, IgnoreRules::default());
+    assert_eq!(app.effective_options().ignore.describe(), None);
+}
+
+/// A change behind the end of a cut line is nowhere on screen. The window has
+/// to say that something is missing, and how to see it.
+#[test]
+fn a_line_that_is_cut_off_is_counted_and_one_column_shows_its_end() {
+    let delta = Delta::discover().expect("the test suite needs delta");
+    let mut app = test_app();
+    app.preferences.settings.inherit_gitconfig = false;
+    app.panels[0].text = "first\nlast\n".into();
+    app.panels[1].text = format!("first\n{}tail\nlast\n", "word ".repeat(1_100));
+    app.compared = true;
+    let ctx = diff_test_context(&app);
+    ctx.enable_accesskit();
+    app_ui_test_pass(&mut app, &ctx, Vec::new()); // settles the column count
+    let drawn = |app: &App| app.shown_diff().unwrap().lines.iter().any(|line| line.plain_text().contains("tail"));
+
+    render_test_pair(&mut app, &delta);
+    assert!(!drawn(&app), "the line fits, so there is nothing to say");
+    let tree = app_ui_test_pass(&mut app, &ctx, Vec::new());
+    assert!(node_texts(&tree).iter().any(|text| text == "1 changed line is cut off"), "{:?}", node_texts(&tree));
+
+    click(&mut app, &ctx, "Show in one column");
+    assert!(!app.preferences.settings.side_by_side);
+    render_test_pair(&mut app, &delta);
+    assert!(drawn(&app), "one column still cuts the line");
+    let tree = app_ui_test_pass(&mut app, &ctx, Vec::new());
+    for gone in ["cut off", "Show in one column"] {
+        assert!(!node_texts(&tree).iter().any(|text| text.contains(gone)), "{gone:?} is still there");
+    }
+
+    // Longer than one column takes: still counted, with nowhere left to go.
+    app.panels[0].text = format!("first\n{}\nlast\n", "word ".repeat(1_900));
+    app.panels[1].text = format!("first\n{}tail\nlast\n", "word ".repeat(1_900));
+    render_test_pair(&mut app, &delta);
+    assert!(!drawn(&app));
+    let tree = app_ui_test_pass(&mut app, &ctx, Vec::new());
+    let texts = node_texts(&tree);
+    assert!(texts.iter().any(|text| text == "2 changed lines are cut off"), "{texts:?}");
+    assert!(!texts.iter().any(|text| text == "Show in one column"));
+}
+
+/// The limits on long lines are chosen from the patch, so the pipeline in
+/// Settings can only name them for the diff that is on screen.
+#[test]
+fn the_pipeline_in_settings_has_the_limits_of_the_diff_on_screen() {
+    let delta = Delta::discover().expect("the test suite needs delta");
+    let mut app = test_app();
+    app.preferences.settings.inherit_gitconfig = false;
+    app.panels[0].text = "first\n".into();
+    app.panels[1].text = format!("first\n{}\n", "word ".repeat(620));
+    let limits = |app: &mut App| {
+        // Once as the label, and once more per text run, which can be cut short.
+        let pipeline = settings_texts(app).into_iter().filter(|text| text.contains(" | delta "))
+            .max_by_key(String::len).expect("the pipeline in Settings");
+        ["--wrap-max-lines=", "--max-line-length="].map(|flag| {
+            pipeline.split(' ').find_map(|word| word.trim_matches('\'').strip_prefix(flag)?.parse::<u32>().ok())
+        })
+    };
+    assert_eq!(limits(&mut app), [Some(MIN_WRAP_LINES), None], "nothing is drawn yet");
+
+    render_test_pair(&mut app, &delta);
+    let shown = app.shown_diff().unwrap().fit.limits;
+    assert!(shown.wrap_lines > MIN_WRAP_LINES && shown.length.is_some(), "the line was meant to need more: {shown:?}");
+    assert_eq!(limits(&mut app), [Some(shown.wrap_lines), shown.length]);
+
+    app.touch_edit(1);
+    assert_eq!(limits(&mut app), [Some(MIN_WRAP_LINES), None], "limits of a diff that is out of date");
 }
 
 /// An empty delta render means equality only for the exact revision that
@@ -71,6 +137,7 @@ fn identical_then_edit_does_not_report_no_differences_from_stale_cache() {
             problem: None,
             warnings: Vec::new(),
             changes: 0,
+            fit: Default::default(),
         },
     );
     assert!(app.reports_no_differences());
@@ -425,9 +492,9 @@ fn auto_render_waits_for_both_debounces_and_respects_the_size_limit() {
     );
 }
 
-/// A gitconfig `syntax-theme` delta does not know drew the diff in delta's
-/// default theme -- a dark one, in a light window -- with no word about it:
-/// delta exits 0 and the only trace is a line on its stderr.
+/// A syntax theme delta does not know leaves the diff in delta's dark default,
+/// in a light window too, with no word about it: delta exits 0 and the only
+/// trace is a line on its stderr.
 #[test]
 fn a_warning_from_a_successful_render_is_shown_once() {
     let delta = Delta::discover().expect("these tests require `delta` on PATH");
@@ -518,6 +585,7 @@ fn opening_find_again_selects_the_query_so_typing_replaces_it() {
         problem: None,
         warnings: Vec::new(),
         changes: 0,
+        fit: Default::default(),
     });
     app.find_query = "ap-south".into();
     app.open_find();

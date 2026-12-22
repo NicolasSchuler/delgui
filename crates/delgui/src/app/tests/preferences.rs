@@ -88,10 +88,189 @@ fn view_toggles_preserve_unrelated_gitconfig_settings() {
         app.handle_keys(&ctx, vec![Action::ToggleWrap]);
         assert!(app.preferences.settings.inherit_gitconfig);
         let on = app.effective_options();
-        assert!(on.to_args().contains(&format!("--wrap-max-lines={}", delgui_core::delta::WRAP_MAX_LINES)));
+        assert!(on.to_args().contains(&format!("--wrap-max-lines={}", delgui_core::fit::MIN_WRAP_LINES)));
         assert_ne!(on.fingerprint(), off.fingerprint());
         app.handle_keys(&ctx, vec![Action::ToggleWrap]);
         assert_eq!(app.effective_options().fingerprint(), off.fingerprint());
+    }
+}
+
+/// delta wraps side by side only. In one column the toggle would change nothing
+/// that anyone can see.
+#[test]
+fn wrap_is_disabled_in_one_column_and_says_why() {
+    let mut app = test_app();
+    let ctx = diff_test_context(&app);
+    ctx.enable_accesskit();
+    let wrap = |app: &mut App| control(&app_ui_test_pass(app, &ctx, Vec::new()), "Wrap").1;
+    assert!(!wrap(&mut app).is_disabled());
+
+    app.handle_keys(&ctx, vec![Action::ToggleSideBySide]);
+    let button = wrap(&mut app);
+    assert!(button.is_disabled());
+    assert_eq!(button.description(), Some(ONE_COLUMN_NEVER_WRAPS));
+    app.handle_keys(&ctx, vec![Action::ToggleWrap]);
+    assert!(app.preferences.settings.wrap, "its shortcut still changed the setting");
+
+    app.handle_keys(&ctx, vec![Action::ToggleSideBySide]);
+    let button = wrap(&mut app);
+    assert!(!button.is_disabled());
+    assert_eq!(button.toggled(), Some(egui::accesskit::Toggled::True), "the choice has to come back");
+}
+
+/// A window with its background, the themes delta knows and what the user's
+/// configuration and `BAT_THEME` say.
+fn themed_app(appearance: Appearance, configured: Option<&str>, bat_theme: Option<&str>) -> App {
+    let mut app = test_app();
+    app.preferences.appearance = Some(appearance);
+    app.preferences.themes = [
+        ("Dracula", true), ("GitHub", false), ("Monokai Extended", true), ("Solarized (light)", false), ("ansi", true),
+    ].map(|(name, dark)| (name.to_owned(), dark)).into();
+    if let Some(name) = configured {
+        app.preferences.gitconfig.settings.insert("syntax-theme".into(), name.into());
+    }
+    app.preferences.gitconfig.bat_theme = bat_theme.map(str::to_owned);
+    app
+}
+
+/// A dark theme's colours on a white background, or delta's dark default in
+/// place of a theme it does not know, are close to invisible.
+#[test]
+fn an_inherited_theme_that_does_not_suit_the_window_gives_way_to_deltas_default() {
+    use Appearance::{Dark, Light};
+    let (dark, light) = (Some("Monokai Extended"), Some("GitHub"));
+    for (appearance, configured, bat_theme, used) in [
+        (Light, Some("Dracula"), None, light),
+        (Dark, Some("Solarized (light)"), None, dark),
+        (Light, None, Some("Dracula"), light),
+        (Light, Some("no-such-theme"), None, light),
+        (Dark, None, Some("no-such-theme"), dark),
+        // Names are case-sensitive in delta.
+        (Dark, Some("dracula"), None, dark),
+        (Light, Some(""), None, light),
+        // One that suits the window is delta's to read, and nothing is stated.
+        (Dark, Some("Dracula"), None, None),
+        (Light, None, Some("Solarized (light)"), None),
+        (Light, None, None, None),
+        // The gitconfig wins over the variable, here as in delta.
+        (Light, Some("GitHub"), Some("Dracula"), None),
+        (Light, Some("Dracula"), Some("GitHub"), light),
+        // These two have no background of their own.
+        (Light, Some("ansi"), None, None),
+        (Light, Some("none"), None, None),
+    ] {
+        let app = themed_app(appearance, configured, bat_theme);
+        assert_eq!(
+            app.effective_options().syntax_theme.as_deref(), used,
+            "{appearance:?} window, gitconfig {configured:?}, BAT_THEME {bat_theme:?}",
+        );
+    }
+
+    // Set by a preset, and only while that preset is ticked.
+    let mut app = themed_app(Light, None, None);
+    let preset = [("syntax-theme".to_owned(), "Dracula".to_owned())].into();
+    app.preferences.gitconfig.features.insert("night".into(), preset);
+    assert_eq!(app.effective_options().syntax_theme, None);
+    app.preferences.features = vec!["night".into()];
+    assert_eq!(app.effective_options().syntax_theme.as_deref(), light);
+
+    // Without delta's list there is no telling which themes it knows.
+    let mut app = themed_app(Light, Some("Dracula"), None);
+    app.preferences.themes.clear();
+    assert_eq!(app.effective_options().syntax_theme, None);
+}
+
+#[test]
+fn a_theme_picked_in_settings_is_used_whatever_the_background() {
+    for appearance in [Appearance::Dark, Appearance::Light] {
+        for name in ["Dracula", "Solarized (light)"] {
+            let mut app = themed_app(appearance, Some("no-such-theme"), Some("no-such-theme"));
+            app.preferences.settings.syntax_theme = Some(name.into());
+            assert_eq!(app.effective_options().syntax_theme.as_deref(), Some(name));
+        }
+    }
+}
+
+#[test]
+fn a_picked_theme_made_for_the_other_background_is_pointed_out() {
+    use Appearance::{Dark, Light};
+    for (appearance, name, warning) in [
+        (Light, "Dracula", Some("Dracula is a dark theme.")),
+        (Dark, "GitHub", Some("GitHub is a light theme.")),
+        (Dark, "Dracula", None),
+        // It draws with the window's own colours, whichever background it is listed for.
+        (Light, "ansi", None),
+    ] {
+        let mut app = themed_app(appearance, None, None);
+        app.preferences.settings.syntax_theme = Some(name.into());
+        let said = settings_texts(&mut app).into_iter().find(|text| text.contains(" is a "));
+        assert_eq!(said.as_deref(), warning, "{name} in a {appearance:?} window");
+    }
+}
+
+/// Unread, neither of them can be unsuitable.
+#[test]
+fn themes_from_outside_count_only_with_the_gitconfig() {
+    let mut app = themed_app(Appearance::Light, Some("Dracula"), Some("Dracula"));
+    app.preferences.settings.inherit_gitconfig = false;
+    let options = app.effective_options();
+    assert_eq!(options.syntax_theme, None);
+    assert!(options.inherited.is_empty());
+}
+
+#[test]
+fn settings_name_a_replaced_theme_and_how_to_keep_it() {
+    let note = |app: &mut App| settings_texts(app).into_iter().find(|text| text.contains(" asks for "));
+    let mut app = themed_app(Appearance::Dark, Some("Solarized (light)"), None);
+    assert_eq!(note(&mut app).as_deref(), Some(
+        "Your gitconfig asks for Solarized (light), a light theme. This dark window uses delta's default, \
+         Monokai Extended. To use Solarized (light) anyway, pick it in the list."
+    ));
+    app.preferences.settings.syntax_theme = Some("Solarized (light)".into());
+    assert_eq!(note(&mut app), None, "it is not replaced any more");
+
+    let mut app = themed_app(Appearance::Dark, None, Some("no-such-theme"));
+    assert_eq!(note(&mut app).as_deref(), Some(
+        "BAT_THEME asks for no-such-theme, a theme delta does not know. This window uses delta's default, \
+         Monokai Extended. You can pick another one in the list."
+    ));
+    assert_eq!(note(&mut themed_app(Appearance::Dark, Some("Dracula"), None)), None);
+    assert_eq!(note(&mut themed_app(Appearance::Dark, Some(""), None)), None, "there is no name to give");
+}
+
+/// delgui has defaults of its own for a few options. The user's configuration
+/// goes before them, whether it is a plain setting or in a ticked preset.
+#[test]
+fn an_option_set_in_the_gitconfig_is_not_stated_again() {
+    let stated = |app: &App, option: &str| app.effective_options().to_args().iter().any(|arg| arg.contains(option));
+    let set = |value: &str| -> delgui_core::config::Settings {
+        [
+            ("line-numbers-zero-style", value), ("line-numbers-left-format", value), ("keep-plus-minus-markers", "false"),
+        ].map(|(key, value)| (key.to_owned(), value.to_owned())).into()
+    };
+    for (line_numbers, options) in [
+        (true, vec!["--line-numbers-zero-style", "--line-numbers-left-format"]),
+        (false, vec!["--keep-plus-minus-markers"]),
+    ] {
+        let mut app = test_app();
+        app.preferences.settings.side_by_side = false;
+        app.preferences.settings.line_numbers = line_numbers;
+        for option in &options {
+            assert!(stated(&app, option), "{option} is one of delgui's defaults");
+        }
+        app.preferences.gitconfig.settings = set("blue");
+        for option in &options {
+            assert!(!stated(&app, option), "{option} overrides the gitconfig");
+        }
+        app.preferences.gitconfig.settings.clear();
+        app.preferences.gitconfig.features.insert("mine".into(), set("yellow"));
+        for option in &options {
+            assert!(stated(&app, option), "{option} gives way to a preset that is not ticked");
+        }
+        app.preferences.features = vec!["mine".into()];
+        for option in &options {
+            assert!(!stated(&app, option), "{option} overrides a ticked preset");
+        }
     }
 }
 

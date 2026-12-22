@@ -7,7 +7,9 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::delta::{Cancel, Delta, DeltaError, Input, Options, Rendering, Whitespace};
+use crate::config::parse_bool;
+use crate::delta::{Cancel, Delta, DeltaError, IgnoreRules, Input, Options, Rendering};
+use crate::fit::{Fit, Room, fit};
 use crate::{Hunk, Line, ansi, markers, merge};
 
 /// The operation for which a comparison is being prepared.
@@ -32,10 +34,7 @@ impl Mode {
             opts.hunk_headers = false;
             opts.pin_hunk_structure = true;
             opts.context = 0;
-            opts.whitespace = Whitespace::Exact;
-            opts.ignore_blank_lines = false;
-            opts.ignore_cr_at_eol = false;
-            opts.ignore_matching = None;
+            opts.ignore = IgnoreRules::default();
         }
         opts
     }
@@ -77,6 +76,8 @@ pub struct Comparison {
     pub warnings: Vec<String>,
     /// Contiguous runs of changed lines, before context joins them into hunks.
     pub changes: usize,
+    /// How long lines were drawn, and how many changed ones are still cut off.
+    pub fit: Fit,
 }
 
 impl Comparison {
@@ -113,6 +114,8 @@ pub fn compare(
     if memchr::memmem::find(&patch, markers::HUNK_LABEL.as_bytes()).is_some() {
         opts.marked_hunks = false;
     }
+    let fit = fit(&patch, &room(&opts));
+    opts.limits = fit.limits;
     let Rendering { output, warnings } = delta.render_patch_reporting(&patch, &opts, cancel)?;
     if cancel.is_cancelled() {
         return Err(DeltaError::Cancelled);
@@ -154,6 +157,7 @@ pub fn compare(
         hunks,
         warnings,
         changes,
+        fit,
     })
 }
 
@@ -212,4 +216,21 @@ fn verified(left: &Input, right: &Input, hunks: &[Hunk]) -> bool {
         std::str::from_utf8(input.as_bytes()).ok()
     }
     text(left).zip(text(right)).is_some_and(|(base, candidate)| merge::verify(base, candidate, hunks))
+}
+
+/// The room delta has for a line under these options.
+fn room(opts: &Options) -> Room<'_> {
+    let number = |key| opts.configured(key).and_then(|value| value.parse::<usize>().ok());
+    // delta gives the odd column to the right half.
+    let (width, left) = (usize::from(opts.width), usize::from(opts.width) / 2);
+    // What delta puts in front of each half of its side-by-side layout.
+    let numbers = [("line-numbers-left-format", "│{nm:^4}│"), ("line-numbers-right-format", "│{np:^4}│")];
+    Room {
+        halves: opts.side_by_side.then_some([left, width - left]),
+        wrap: opts.wrap,
+        numbers: numbers.map(|(key, own)| if opts.line_numbers { opts.configured(key).unwrap_or(own) } else { "" }),
+        tab: number("tabs").unwrap_or(8).max(1),
+        signs: opts.configured("keep-plus-minus-markers").and_then(parse_bool) == Some(true),
+        own_length: number("max-line-length"),
+    }
 }

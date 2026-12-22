@@ -24,7 +24,7 @@ use super::dialogs::Then;
 use super::settings_view::shell_quote;
 use super::*;
 use crate::settings::ThemeChoice;
-use delgui_core::delta::Whitespace;
+use delgui_core::delta::{IgnoreRules, Whitespace};
 use std::collections::HashMap;
 
 fn test_delta() -> Delta {
@@ -47,15 +47,16 @@ fn test_app() -> App {
     test_app_with_settings(Settings::default())
 }
 
-/// `docs::reference` prints the pipeline `render_options` builds from the
-/// default settings, so a fresh window has to render with exactly that. The
-/// reference once printed core's `Options::default()` instead, a pipeline
+/// `docs::reference` prints the pipeline of a dark window with the default
+/// settings and no gitconfig, so such a window has to render with exactly that.
+/// The reference once printed core's `Options::default()` instead, a pipeline
 /// with side-by-side off that the app never ran.
 #[test]
 fn a_fresh_window_renders_with_the_documented_options() {
-    let settings = Settings::default();
-    let documented = render_options(&settings, false);
-    assert_eq!(test_app().effective_options().fingerprint(), documented.fingerprint());
+    let mut app = test_app();
+    app.preferences.appearance = Some(Appearance::Dark);
+    let documented = crate::docs::documented_options(&Settings::default());
+    assert_eq!(app.effective_options().fingerprint(), documented.fingerprint());
 }
 
 /// What each platform reports for a window eframe does not draw: macOS
@@ -212,6 +213,7 @@ fn cache_long_diff(app: &mut App, rows: usize, hunks: Vec<(Hunk, Range<usize>)>)
         problem: None,
         warnings: Vec::new(),
         changes: 0,
+        fit: Default::default(),
     });
 }
 
@@ -298,6 +300,7 @@ fn rendered_for(key: RenderKey) -> Cached {
         problem: None,
         warnings: Vec::new(),
         changes: 0,
+        fit: Default::default(),
         columns: 120,
     }
 }
@@ -325,6 +328,7 @@ fn merging_app(base: &str, cand: &str, hunks: Vec<(Hunk, Range<usize>)>) -> App 
             problem: None,
             warnings: Vec::new(),
             changes: 0,
+            fit: Default::default(),
         },
     );
     app
@@ -356,6 +360,31 @@ fn labelled_bounds(update: &egui::accesskit::TreeUpdate, label: &str) -> Option<
     // The exact name first, so that a longer one that begins the same way, like
     // a new row of the shortcut list, is not measured in its place.
     named(&|name| name == label).or_else(|| named(&|name| name.starts_with(&format!("{label} "))))
+}
+
+/// The control named `label`, as assistive technology sees it.
+fn control(update: &egui::accesskit::TreeUpdate, label: &str) -> (egui::accesskit::NodeId, egui::accesskit::Node) {
+    update.nodes.iter().find(|(_, node)| node.label() == Some(label))
+        .unwrap_or_else(|| panic!("there is no {label:?} in {:?}", node_texts(update))).clone()
+}
+
+/// Click the control named `label` in the next pass of the whole window.
+fn click(app: &mut App, ctx: &egui::Context, label: &str) {
+    let (target_node, _) = control(&app_ui_test_pass(app, ctx, Vec::new()), label);
+    app_ui_test_pass(app, ctx, vec![egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click, target_tree: egui::accesskit::TreeId::ROOT, target_node, data: None,
+    })]);
+}
+
+/// What the settings drawer says, drawn on its own so no fonts are scanned.
+fn settings_texts(app: &mut App) -> Vec<String> {
+    let ctx = diff_test_context(app);
+    let light = app.preferences.appearance == Some(Appearance::Light);
+    ctx.set_theme(if light { egui::Theme::Light } else { egui::Theme::Dark });
+    ctx.enable_accesskit();
+    let mut output = ctx.run_ui(Default::default(), |ui| app.settings_drawer(ui));
+    output.textures_delta.clear();
+    node_texts(&output.platform_output.accesskit_update.unwrap())
 }
 
 fn node_texts(update: &egui::accesskit::TreeUpdate) -> Vec<String> {

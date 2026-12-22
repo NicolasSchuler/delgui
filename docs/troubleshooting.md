@@ -155,7 +155,10 @@ not, open Settings › delta:
 - **delgui states it itself** on every render: the width, wrapping, the file header, light or dark
   (Settings › Appearance › **Theme**) and within-line highlighting (**Highlight**). A syntax theme
   picked in Settings › Syntax replaces yours, and `hunk-header-style` applies only while **Hunk
-  headers** is on.
+  headers** is on. Side by side with **Wrap** on, a line can be longer than your `max-line-length`.
+- **Your syntax theme does not suit the window.** A dark theme in a light window, or a name delta
+  does not know, gives way to delta's default theme. Settings › Syntax says which one. Pick yours
+  in the list there to use it anyway.
 - **It is in one repository's config.** delta reads that only inside the repository, so start
   delgui from there.
 

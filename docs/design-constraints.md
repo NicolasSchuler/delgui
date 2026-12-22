@@ -57,6 +57,28 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   `Options::appearance` passes `--dark`/`--light` from `ctx.theme()`, `render::Palette` is built
   from the same `theme::Tokens`, and ANSI index 4 *is* the chrome accent — it is the only palette
   entry delta reaches for by default, and it draws every hunk rule and column divider.
+  `LINE_NUMBER_STYLES` adds red, green and bright black for the line numbers, whose own colours in
+  delta go down to 1.4:1 on the window's background, and a test in `theme.rs` holds those three
+  palette entries to 4.5:1.
+- **An inherited syntax theme has to suit the window.** For a name it does not know, delta draws
+  with its dark default even under `--light`, and Dracula on the light background is down to
+  1.1:1. So `Preferences::inherit` states delta's default for the window's background when the
+  theme from gitconfig, a preset or `BAT_THEME` is unknown or made for the other one, and Settings
+  names it. A theme picked in Settings is never replaced.
+- **An argument beats the user's gitconfig.** delta reads `[delta]` itself, so any default stated
+  on its command line silently overrides what the user set. `Options::inherited` holds what delta
+  is going to find there, and `to_args` leaves out the line-number styles, the separator and
+  `--keep-plus-minus-markers` where the user has a value for them. Another default of that kind
+  has to ask `Options::configured` first.
+- **Limits on long lines follow the patch.** delta cuts a line after `--wrap-max-lines` rows or
+  `--max-line-length` columns, and a change behind the cut is not on screen. `fit` chooses both for
+  every patch, within a budget, because delta's time follows the rows it draws (`research.md`
+  §22). What is cut even so is counted from the patch by delta's own layout rules, never from the
+  `→` in the rendering, which can be file content; `tests/long_lines.rs` compares the two around
+  the exact limits. Both follow from the patch and the options, so `RenderKey` does not hold them.
+  Lines too long to compare by character get `LONG_LINE_TOKENS`: delta 0.18 fills a table of every
+  token against every other, gigabytes of it for one long table row, and newer versions give up on
+  too many tokens and mark nothing.
 - **`ESC[K` (`Line::fill_to_eol`) must be honoured.** It is how a diff background reaches the right
   edge; ignoring it gives ragged backgrounds, the most visible way to get delta wrong.
 - **Width is a column count, not pixels.** delta lays out against `--width`, so the UI converts
@@ -150,7 +172,8 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   correct by construction. A failure hides the controls and says so; it never splices anyway.
 - **The filtered Git patch determines equality.** A render normally uses `--hunk-label`
   for navigation in both modes. `markers::prepare` removes the label or the whole header
-  according to the view. If the patch already contains `␟`, `comparison::compare` asks
+  according to the view, and closes the box around a header it keeps, because delta made that box
+  wide enough for the label too. If the patch already contains `␟`, `comparison::compare` asks
   delta for unmarked output. A failed mapping preserves the rows and disables actions.
   A blank changed line with an erase fill still counts as a visible row.
 - **Nothing in the diff is shaped until it is near the screen.** `render::prepare_layout` is
@@ -176,17 +199,19 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   so a subsequent Take uses it. `diff_area` scrolls after layout. The Find field consumes
   Return before egui can surrender focus. `Navigation` restores positions per document pair
   and discards a pending move on a switch. Only visible Take controls join the tab order.
-- **Ignoring differences is reading, and merge mode is not reading.** `Options` carries the diff
-  step's own ignores — `whitespace` (`-b`/`-w`), `ignore_blank_lines`, `ignore_cr_at_eol`,
-  `ignore_matching` — and `effective_options` forces every one of them off while merging, alongside
-  `context`. `merge::verify` requires the regions between hunks to be identical on both sides, and
+- **Ignoring differences is reading, and merge mode is not reading.** `Options::ignore` carries the
+  diff step's own ignores as one `IgnoreRules` — whitespace (`-b`/`-w`), blank lines, line endings,
+  a pattern — and `Mode::Merge` puts all of it back to the default, alongside `context`.
+  `merge::verify` requires the regions between hunks to be identical on both sides, and
   an ignore is precisely what makes that false: left on, building a result would hide its own take
   controls. The core applies these overrides to a copy of the toolbar options. None of these
   reach delta's argv, so `fingerprint` is what keeps the cache honest — and none of them are
   reachable at all through `delta a b`, which reads `-w` as `--width`.
-- **An ignore is never invisible.** `Options::ignoring` puts what is being left out beside the
+- **An ignore is never invisible.** `IgnoreRules::describe` puts what is being left out beside the
   difference count, and into the "no differences" screen — which is the one that would otherwise
-  read as "these files are the same" when it means "the same apart from whitespace".
+  read as "these files are the same" when it means "the same apart from whitespace". It names every
+  field, as the method that builds Git's arguments does, so a new rule does not compile without
+  words for it.
 - **`Context` is the user's choice; `Options::context` is the argument.** The enum lives in
   `settings.rs` because the persisted format is a GUI concern, and `Whitespace` lives in core with
   a `#[serde(remote)]` mirror beside it, so core keeps no serde dependency. "Whole file" uses

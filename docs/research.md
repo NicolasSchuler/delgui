@@ -144,7 +144,8 @@ nothing; `Delta::discover` enforces it and reports the version in the UI.
   two cells or side-by-side columns will drift. **egui's default font has no CJK
   glyphs at all**, and §14 measures what the installed ones do instead.
 - `\ No newline at end of file` is emitted normally and needs no special casing.
-- Wrapping is on by default; `--wrap-max-lines=0` truncates instead.
+- Wrapping is on by default; `--wrap-max-lines=0` truncates instead. §22 has where delta cuts a
+  line that is longer than its limits.
 - `delta A B` is byte-identical to `git diff --no-index A B | delta`, and shells
   out to git (falling back to `diff`) to get there. Both must be reachable from
   the child process.
@@ -212,7 +213,26 @@ markers. Everything else is truecolor or the 256-cube. The other fifteen are sti
 a gitconfig that names colours (`--minus-style "normal red"` emits `SGR 41`), so the palette keeps
 all sixteen -- but index 4 is the one that has to agree with the app's accent.
 
-`appearance_picks_delta_s_colour_scheme` pins the backgrounds.
+**A theme delta does not know is replaced by its dark default, under `--light` too**: exit 0, one
+line on stderr. Names are case-sensitive. Contrast of ordinary code against the unchanged
+background, with the theme as asked for and with delta's default for that background:
+
+| window | theme asked for | as asked | delta's default |
+| --- | --- | --- | --- |
+| light | Dracula | 1.07:1 | 12.63:1 |
+| dark | GitHub | 1.52:1 | 17.99:1 |
+
+**delta's line numbers are its faintest text.** Contrast on the window's background, in delta's
+own colours and in the red, green and bright black that `LINE_NUMBER_STYLES` asks for:
+
+| line | dark, delta's | dark, ours | light, delta's | light, ours |
+| --- | --- | --- | --- | --- |
+| unchanged | 1.97:1 | 5.00:1 | 1.36:1 | 4.80:1 |
+| removed | 1.85:1 | 4.68:1 | 5.44:1 (red) | the same |
+| added | 4.08:1 | 8.58:1 | 5.40:1 (green) | the same |
+
+`appearance_picks_delta_s_colour_scheme` pins the backgrounds,
+`the_default_theme_is_the_one_delta_picks_for_the_background` the two defaults.
 
 ## 12. Empty stdout means two different things
 
@@ -414,9 +434,10 @@ header style is in force — not only to `line-number`. Two cases, both measured
   `--hunk-header-style=omit`, in unified and side-by-side, at `-U0` and `-U3`
   (`dropping_the_marked_rows_restores_the_unmarked_rendering`).
 - **Header on.** Keep delta's configured style, add the label, and take the mark off the front of
-  the row. Everything is identical except the decoration rule, which delta sizes to the header
-  text and so draws two characters wider: `─────┐` where it was `───┐`
-  (`a_kept_marked_row_is_the_header_without_its_mark`).
+  the row. delta sizes the box around the header to its text, mark included, so `markers` takes
+  the same two columns out of the rules above and below. The result is what delta draws without a
+  label (`a_kept_header_is_the_one_delta_draws_without_a_mark`), with one exception: a header too
+  long for one row was broken with the mark in it, so its first row ends two columns early.
 
 Dropping a marker can expose a blank *context* line the marker was hiding, which `ansi::body_range`
 would then trim — silently shifting every span by one. `merge::prepare_rows` re-trims and
@@ -650,6 +671,63 @@ with each build: 553 MB resident before, 398 MB after, against 146 MB for the th
 example. The 252 MB that remains is not the diff — the harness attributes +7 MB to it — and is most
 likely the two input panels' text editors, which lay out their whole buffers; that was not
 measured here.
+
+## 22. Long lines: where delta cuts them, and what showing more costs
+
+Measured on 2026-12-21 and 2026-12-22 on an Apple M4: CPU seconds of delta 0.25.0, best of five, the
+characters that differ marked, and of **delta 0.18.2** where it is named, one run each.
+
+**The rule.** Side by side, a line continues on `--wrap-max-lines` further rows. Every row but the
+last gives one column to the wrap mark, so N extra rows hold a line of (N + 1) × (columns − 1) + 1.
+The columns are half of the width, the odd one going to the right, less the number format, whose
+digits follow the last line number of the hunk. A wide character that does not fit moves to the
+next row; a tab is eight spaces. `--max-line-length` counts before that, a tab as one, and applies
+to one column as it stands. Side by side delta raises it, but only to what the rows hold in a
+terminal of 80 columns, so a wider window has to state it as well.
+
+**Side by side, the cost is the rows drawn**, about 0.05 s for a thousand, at 160 columns:
+
+| changed lines | 8 rows | 20 | 40 | 60 | no limit |
+| --- | --- | --- | --- | --- | --- |
+| one of 111 KB | 0.04 s | | | 0.02 s | 5.8 s |
+| 200 of 4,500 characters | 0.31 s | 0.55 s | 0.73 s | 1.38 s | |
+
+So one minified line can have sixty rows for nothing, and many of them cannot. `fit` allows the
+longest changed line up to 60, as long as all lines together take no more than 10,000 rows beyond
+the first eight each.
+
+**In one column, drawing is cheap and comparing is not.** One line of 111 KB takes 0.02 to 0.03 s
+however much of it is drawn. But delta compares a removed with an added line token by token, and how
+that ends depends on the version. 0.18.2 keeps a table of every token against every other, 24 bytes
+each. 0.25.0 needs 0.05 s and 26 MB at most, and gives up when more than 3,097 tokens lie between two
+changes: it treats the pair as unrelated, marks nothing in either line, and side by side draws them
+below each other. What counts is the number of tokens, and `--word-diff-regex` decides that:
+
+| one pair of lines | token | delta 0.18.2 |
+| --- | --- | --- |
+| 3,000 characters, delta's own limit | a character | 0.13 s, 231 MB |
+| 8,000 characters | a character | 1.3 s, 1,554 MB |
+| 8,000 of minified code | `\w+`, and each character between words | 0.32 s, 510 MB |
+| 8,000 of digits and commas | the same | 0.84 s, 1,553 MB |
+| 6,000 of minified code | a word with what follows it | 0.04 s, 47 MB |
+| 6,000 of digits and commas | the same | 0.10 s, 232 MB |
+| 3,000 of digits and tabs | a character, of 13,500 after the tabs | 2.4 s, 4,390 MB |
+| 6,000 of digits and tabs | a word with what follows it | 0.11 s, 237 MB |
+
+| two changes, 100 characters from either end | last marked by 0.25.0 at: a character | `\w+` | a word with what follows it |
+| --- | --- | --- | --- |
+| prose | 3,250 | 7,750 | 15,000 |
+| minified code | 3,250 | 5,500 | 16,000 |
+| digits and commas | 3,250 | 3,250 | 6,250 |
+
+Hence `LONG_LINE_TOKENS`, a word with what follows it. No token but the last is shorter than two
+characters, so a line of 6,000 never has more of them than one of 3,000 has characters. At that
+length 0.18.2 has no more to do than at its own limit, 0.25.0 still marks everything that changed,
+and neither depends on what the line holds. That makes 6,000 the cap, and 3,000 × 3,000 characters,
+tabs counted as the spaces they become, the size from which a pair is compared this way.
+
+The window adds about 0.13 µs and 200 bytes for each column it lays out, which is why many long
+lines share 500,000 columns.
 
 ## Open items
 

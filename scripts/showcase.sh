@@ -24,10 +24,6 @@ out=$(mktemp -d)
 config=$(mktemp -d)
 trap 'rm -rf "$out" "$config"' EXIT
 
-# delta falls back to BAT_THEME for its syntax theme, and --no-gitconfig does
-# not switch that off. Unset, every machine draws delta's own default; the
-# scenes refuse to run with it set.
-unset BAT_THEME
 # The app keeps the user's git config out of the diff step, but not git's
 # attributes: a user-level file ($XDG_CONFIG_HOME/git/attributes) or a system
 # one with a wildcard diff driver (such as `* diff=...`) still matches the
