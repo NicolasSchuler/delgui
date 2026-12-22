@@ -96,7 +96,6 @@ fn a_failed_watched_reload_preserves_the_buffer_but_marks_the_diff_stale() {
     app.panels[0].text = "reference\n".into();
     app.panels[1].bind(path.clone()).unwrap();
     app.panels[1].watch = true;
-    app.compared = true;
     app.renders.cache.insert(
         app.shown,
         Cached {
@@ -216,7 +215,6 @@ fn a_followed_file_whose_folder_is_removed_ends_like_a_deleted_one() {
     app.panels[0].text = "total=3\n".into();
     app.panels[1].bind(path).unwrap();
     app.panels[1].watch = true;
-    app.compared = true;
     app.renders.cache.insert(app.shown, Cached {
         patch: Box::default(),
         key: app.current_key(),

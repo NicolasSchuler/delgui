@@ -93,8 +93,8 @@ fn describe_flag(flag: &str) -> Option<(&'static str, &'static str)> {
 /// documented before it compiles.
 fn describe_action(action: Action) -> &'static str {
     match action {
-        Action::OpenFile => "Select an input tab first if you’re building a result.",
-        Action::CloseWindow | Action::Quit => "Asks before discarding unsaved work.",
+        Action::OpenFile => "Fills an empty panel first, or replaces the candidate. Select an input tab first if you’re building a result.",
+        Action::CloseWindow | Action::Quit => "Asks first if you would lose [work you did here](privacy.md#before-closing-the-window).",
         Action::Compare => "Reloads untouched files. Use this for [large inputs](#limits).",
         Action::Find => "Searches [visible diff text](comparing.md#finding-text) with case-sensitive matching.",
         Action::NextMatch => "Also Return in Find. Wraps at the end.",
@@ -102,7 +102,7 @@ fn describe_action(action: Action) -> &'static str {
         Action::NextChange => "Use **Differences only** to stop at [each one](comparing.md#moving-between-differences).",
         Action::PreviousChange => "",
         Action::AddPanel => "Adds an empty panel up to the [limit](#limits).",
-        Action::RemovePanel => "Asks first if it holds unsaved text.",
+        Action::RemovePanel => "With two panels left, empties it instead. Asks first if it holds unsaved text.",
         Action::PasteIntoNewPanel => "Uses the first empty panel or adds one. Keeps your selection intact.",
         Action::ShowDiff(_) => "The number matches the panel’s letter.",
         Action::MakeReference => "Compares the other panels with this one.",
@@ -1838,6 +1838,7 @@ mod tests {
             let launch = Launch { preload: Some("one\ntwo\n".into()), combine: true, ..Launch::default() };
             let settings = Settings { result_placement: placement, ..Settings::default() };
             let mut window = open(egui::vec2(1600.0, 900.0), settings, launch);
+            click(&mut window, "Compare");
             let shown = wait_for(&mut window, |text| text.ends_with(" columns"));
             shown.trim_end_matches(" columns").parse::<usize>().expect("a column count")
         };
@@ -1863,7 +1864,6 @@ mod tests {
             window.event(egui::Event::Paste(text.into()));
             window.step();
         }
-        click(&mut window, on_the_page("Compare"));
         for count in ["1 of 1", "2 differences in 1 block"].map(on_the_page) {
             wait_for(&mut window, |text| text == count);
         }

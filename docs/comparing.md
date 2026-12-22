@@ -2,9 +2,9 @@
 
 # Compare text and files
 
-Open two files with `delgui old.rs new.rs`, or drop them into **A** and **B**.
-For text from an editor or a chat, paste into the two panels and click **Compare**.
-A moment after you stop typing, the diff updates.
+Open two files with `delgui old.rs new.rs`, or drop them on the window.
+For text from an editor or a chat, paste one version into each panel. The diff appears as soon
+as both hold text, and updates a moment after you stop typing.
 
 [Compare three drafts](#the-baseline-and-comparisons) · [Find text](#finding-text) ·
 [Copy a diff](#copying-the-diff) · [Ignore noise](#ignoring-noise)
@@ -62,10 +62,21 @@ A is the **baseline**. Each other panel is a **candidate**.
 
 ### Adding, loading and removing panels
 
-**+ Panel** adds an empty panel. Drop several files onto a panel to fill it and the panels
-after it. If they won’t all fit, delgui leaves the panels alone. It asks before replacing
-pasted text or unsaved edits. **Clear panel** empties a panel and detaches its file.
-**Remove panel** closes it. At least two panels stay open.
+**+ Panel** adds an empty panel. To open a file, choose **⋯ → Open…** in the panel, or press
+<kbd>⌘O</kbd> or <kbd>Ctrl+O</kbd>. The shortcut fills the panel you are in if it is empty, then
+the first empty one, and then replaces the candidate.
+
+You can also drop files. On macOS they open in the panel you drop them on and the ones after
+it. While **A** and **B** are both empty, two or more files always start at **A**. If the files
+won’t all fit, delgui leaves the panels alone.
+
+On Linux with X11, delgui cannot tell which panel you are pointing at. It fills empty panels
+first and adds more as needed. Without an empty panel, the first file replaces the candidate. A
+line in the diff area says where the files will go before you let go of them. On Wayland, delgui
+cannot take dropped files.
+
+**Clear panel** empties a panel and detaches its file. **Remove panel** closes it. At least two
+panels stay open. delgui asks before it clears, removes or replaces pasted text or unsaved edits.
 
 You can have [up to six panels](reference.md#limits), including a result. Each holds up to
 4 MB of text. If an edit, paste or take would exceed that limit, the

@@ -54,6 +54,7 @@ to redo. In a text field these shortcuts affect your typing, and
   possible. Subsequent saves go to the same file.
 - **Save as…** (<kbd>⌘⇧S</kbd> or <kbd>Ctrl+Shift+S</kbd>) changes the destination for
   future saves. After the first save, you’ll also find it in the result’s **⋯** menu.
+  If you choose a link, delgui writes the file it leads to and keeps the link.
 
 The header tracks whether you’ve saved and whether the file still matches. If it says
 **saved file missing or changed**, check the file before using **Save as…** to pick or

@@ -26,8 +26,9 @@ retries=5
 log_level=info
 ```
 
-Click **Compare**. The timeout increases from 30 to 45 seconds and the retry limit from 2 to 5.
-The differences are close together, so the counter reads **1 of 1** and **2 differences in 1 block**.
+The diff appears as soon as both panels hold text. The timeout increases from 30 to 45 seconds and
+the retry limit from 2 to 5. The differences are close together, so the counter reads **1 of 1** and
+**2 differences in 1 block**.
 
 ## Keep only the longer timeout
 

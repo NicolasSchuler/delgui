@@ -182,13 +182,13 @@ fn loaded_large_inputs_explain_compare_without_starting_an_automatic_render() {
         Settings::default(),
         Launch { files: vec![left, right], ..Launch::default() },
     );
-    assert!(large.compared);
+    assert!(large.compares());
     assert!(large.pair_bytes() > AUTO_RENDER_BYTES);
-    let mut paste = test_app();
-    paste.panels[0].text = "left\n".into();
-    paste.panels[1].text = "right\n".into();
+    let mut half = test_app();
+    half.panels[0].text = "left\n".into();
     let mut rendering = test_app();
     rendering.panels[0].text = "left\n".into();
+    rendering.panels[1].text = "right\n".into();
     rendering.renders.simulate_running(rendering.current_key(), Duration::ZERO);
     let ctx = egui::Context::default();
     ctx.set_fonts(crate::fonts::test_definitions());
@@ -196,7 +196,7 @@ fn loaded_large_inputs_explain_compare_without_starting_an_automatic_render() {
     ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
     for (mut app, title, explanation, pending) in [
         (test_app(), "Nothing to compare yet", "Put text in two panels", false),
-        (paste, "Ready to compare", "Choose Compare", false),
+        (half, "Add the other version", "Panel B is still empty", false),
         (large, "Ready to compare", "Automatic comparison is paused for large inputs", false),
         (rendering, "Comparing…", "Preparing the differences", true),
     ] {

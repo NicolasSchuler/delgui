@@ -108,6 +108,7 @@ fn an_oversized_file_drop_is_rejected_as_one_batch() {
         fn bytes(&self) -> Result<Vec<u8>, String> { Ok(Vec::new()) }
     }
     let mut app = test_app();
+    app.panels[0].replace("baseline\n".into());
     app.panel_rects = vec![
         egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 100.0)),
         egui::Rect::from_min_size(egui::pos2(100.0, 0.0), egui::vec2(100.0, 100.0)),
@@ -162,7 +163,7 @@ fn opening_a_selected_result_preserves_contents_and_save_identity() {
                     resolved: resolved.clone(),
                 }));
             }
-            assert_eq!(app.save_result_to(result, saved.clone(), SaveAction::SaveAs), SaveOutcome::Saved);
+            assert_eq!(app.write_result_to(result, saved.clone(), SaveAction::SaveAs), SaveOutcome::Saved);
             if dirty {
                 app.panels[result].text.push_str("manual edit\n");
                 app.result_edited(result);
@@ -242,7 +243,7 @@ fn explicit_file_pairs_compare_even_when_one_or_both_files_are_empty() {
             Settings { inherit_gitconfig: false, ..Settings::default() },
             Launch { files: vec![left.clone(), right.clone()], ..Launch::default() },
         );
-        assert!(app.compared, "explicit file pair {a:?} / {b:?} waits for Compare");
+        assert!(app.compares(), "explicit file pair {a:?} / {b:?} waits for Compare");
         assert_eq!(app.panels[0].path.as_ref(), Some(&left));
         assert_eq!(app.panels[1].path.as_ref(), Some(&right));
         let cached = render_job(
@@ -276,10 +277,10 @@ fn explicit_file_pairs_compare_even_when_one_or_both_files_are_empty() {
         delta.clone(), Settings::default(),
         Launch { files, preload, ..Launch::default() },
     );
-    assert!(!startup(Vec::new(), None).compared);
-    assert!(!startup(vec![left], None).compared);
-    assert!(!startup(Vec::new(), Some("clipboard only".into())).compared);
-    assert!(startup(vec![right], Some("clipboard content".into())).compared);
+    assert!(!startup(Vec::new(), None).compares());
+    assert!(!startup(vec![left], None).compares());
+    assert!(!startup(Vec::new(), Some("clipboard only".into())).compares());
+    assert!(startup(vec![right], Some("clipboard content".into())).compares());
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -439,8 +440,8 @@ fn an_up_to_date_pair_is_rendered_once_more_when_its_file_name_turns_out_to_be_k
         let mut app = test_app();
         app.panels[1] = file_panel(&"all: main.o\n".repeat(bytes / 12));
         app.panels[1].path = Some(Path::new("/tmp").join(name));
-        app.compared = pair != Pair::NotCompared;
-        if app.compared {
+        if pair != Pair::NotCompared {
+            app.panels[0].text = "all:\n".into();
             let key = app.current_key();
             app.renders.cache.insert(app.shown, rendered_for(key));
         }
@@ -660,7 +661,6 @@ fn whole_file_view_says_how_many_changes_its_one_block_holds() {
     app.preferences.settings.inherit_gitconfig = false;
     app.panels[0].text = lines.concat();
     app.panels[1].text = changed.concat();
-    app.compared = true;
     let (ctx, _) = modal_test_context();
     let strip = |app: &mut App, context: Context| {
         app.preferences.settings.context = context;
@@ -795,8 +795,8 @@ fn a_language_delta_does_not_know_is_marked_and_still_accepted() {
 
 #[test]
 fn a_drop_with_one_free_slot_counts_it_in_the_singular() {
-    assert!(drop_too_large_notice(2, 1).contains("only 1 available panel slot. "));
-    assert!(drop_too_large_notice(4, 2).contains("only 2 available panel slots. "));
+    assert!(drop_too_large_notice(2, 1, true).contains("only 1 available panel slot. "));
+    assert!(drop_too_large_notice(4, 2, true).contains("only 2 available panel slots. "));
 }
 
 /// A changed image opened as two panels reading "Empty" under the first-run
@@ -881,7 +881,7 @@ fn two_folders_are_reported_as_a_pair_with_the_way_out() {
     let error = message(&mut app, "folders").text;
     assert!(error.contains("one pair of files at a time"), "{error}");
     assert!(error.contains("git difftool without --dir-diff"), "{error}");
-    assert!(!app.compared);
+    assert!(!app.compares());
 
     // One folder beside a file is named alone, and git is not blamed.
     let file = dir.join("v1.txt");

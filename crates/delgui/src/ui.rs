@@ -8,8 +8,8 @@
 use egui::containers::menu::MenuButton;
 use egui::style::Widgets;
 use egui::{
-    Align, Button, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, TextStyle, Ui,
-    Vec2,
+    Align, Align2, Button, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, TextStyle,
+    Ui, Vec2,
 };
 
 use crate::theme::{CHORD, MICRO, STRONG, Tokens, radius};
@@ -280,10 +280,13 @@ pub fn discard(ui: &mut Ui, t: &Tokens, label: &str) -> bool {
 /// A button with a frame at rest, for the way out of a dialog: it has to look
 /// like something to press without looking recommended.
 pub fn framed(ui: &mut Ui, t: &Tokens, label: &str, shortcut: &str) -> egui::Response {
-    let button = Button::new(label)
-        .shortcut_text(shortcut)
+    let mut button = Button::new(label)
         .corner_radius(radius::CONTROL)
         .min_size(Vec2::new(0.0, 28.0));
+    // An empty one still takes the gap before it.
+    if !shortcut.is_empty() {
+        button = button.shortcut_text(shortcut);
+    }
     let response = dressed(ui, |widgets| {
         widgets.inactive.weak_bg_fill = t.hover_fill;
         widgets.inactive.bg_stroke.color = t.border_strong;
@@ -746,7 +749,14 @@ pub fn empty_state(ui: &mut Ui, t: &Tokens, title: &str, body: &str, rows: &[(&s
 /// `empty_state` for something that did not work, with a button for the one thing
 /// to do about it and the button's shortcut. True on the frame it is clicked.
 pub fn failed_state(ui: &mut Ui, t: &Tokens, title: &str, body: &str, action: (&str, &str)) -> bool {
-    empty_state_scroll(ui, t, title, body, Guidance { action: Some(action), ..Default::default() }).inner.2
+    let guidance = Guidance { actions: &[action], failure: true, ..Default::default() };
+    empty_state_scroll(ui, t, title, body, guidance).inner.2.is_some()
+}
+
+/// An empty state with buttons for what comes next, the first of them the likely
+/// one. Returns which one was pressed.
+pub fn next_step(ui: &mut Ui, t: &Tokens, title: &str, body: &str, actions: &[(&str, &str)]) -> Option<usize> {
+    empty_state_scroll(ui, t, title, body, Guidance { actions, ..Default::default() }).inner.2
 }
 
 /// The first-run screen: `empty_state` with one more row whose description is a
@@ -764,15 +774,17 @@ pub fn getting_started(
     link: (&str, &str),
     tip: &str,
 ) -> bool {
-    let guidance = Guidance { rows, link: Some(link), tip: Some(tip), action: None };
-    empty_state_scroll(ui, t, title, body, guidance).inner.2
+    let guidance = Guidance { rows, link: Some(link), tip: Some(tip), ..Default::default() };
+    empty_state_scroll(ui, t, title, body, guidance).inner.2.is_some()
 }
 
 /// What an empty region offers below its title and sentence.
 #[derive(Default)]
 struct Guidance<'a> {
-    /// A button and its shortcut.
-    action: Option<(&'a str, &'a str)>,
+    /// Buttons and their shortcuts, in a row.
+    actions: &'a [(&'a str, &'a str)],
+    /// This is about something that went wrong, and nothing else reports it.
+    failure: bool,
     rows: &'a [(&'a str, &'a str)],
     link: Option<(&'a str, &'a str)>,
     tip: Option<&'a str>,
@@ -794,19 +806,34 @@ fn guidance_top_space(viewport_height: f32) -> f32 {
     }
 }
 
+/// Widgets in a row, in the middle of a centered column. egui gives a row all of
+/// the width, so it is laid out again once it is known how much of it is needed.
+fn centered_row(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
+    let id = ui.id().with("centered-row");
+    let known = ui.data(|data| data.get_temp::<f32>(id));
+    let size = Vec2::new(known.unwrap_or(ui.available_width()), ui.spacing().interact_size.y);
+    let width = ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+        contents(ui);
+        ui.min_rect().width()
+    }).inner;
+    if known.is_none_or(|known| (known - width).abs() > 0.5) {
+        ui.data_mut(|data| data.insert_temp(id, width));
+        ui.ctx().request_discard("the width of a centered row is known now");
+    }
+}
+
 fn empty_state_scroll(
     ui: &mut Ui,
     t: &Tokens,
     title: &str,
     body: &str,
     guidance: Guidance,
-) -> egui::scroll_area::ScrollAreaOutput<(egui::Rect, egui::Rect, bool)> {
-    let Guidance { action, rows, link, tip } = guidance;
-    // With a button this is about a failure, and nothing else reports it.
-    let failure = action.is_some().then(|| format!("{title}. {body}"));
+) -> egui::scroll_area::ScrollAreaOutput<(egui::Rect, egui::Rect, Option<usize>)> {
+    let Guidance { actions, failure, rows, link, tip } = guidance;
+    let failure = failure.then(|| format!("{title}. {body}"));
     let viewport_height = ui.available_height();
     // Where there is little room, a button is worth more than the space above it.
-    let top_space = if action.is_some() && viewport_height < GUIDANCE_COMPACT_HEIGHT {
+    let top_space = if !actions.is_empty() && viewport_height < GUIDANCE_COMPACT_HEIGHT {
         GUIDANCE_COMPACT_TOP
     } else {
         guidance_top_space(viewport_height)
@@ -836,10 +863,19 @@ fn empty_state_scroll(
                     announce(&reason, failure, Tone::Error);
                 }
                 let body = reason.rect;
-                let mut clicked = false;
-                if let Some((action, shortcut)) = action {
+                let mut clicked = None;
+                if !actions.is_empty() {
                     ui.add_space(16.0);
-                    clicked = primary(ui, t, action, shortcut, true);
+                    centered_row(ui, |ui| {
+                        for (i, (label, shortcut)) in actions.iter().enumerate() {
+                            let pressed = if i == 0 {
+                                primary(ui, t, label, shortcut, true)
+                            } else {
+                                framed(ui, t, label, shortcut).clicked()
+                            };
+                            clicked = clicked.or(pressed.then_some(i));
+                        }
+                    });
                 }
                 if !rows.is_empty() || link.is_some() {
                     ui.add_space(16.0);
@@ -878,7 +914,7 @@ fn empty_state_scroll(
                                         // screen reader would not offer it as
                                         // something to press.
                                         ui.style_mut().interaction.selectable_labels = false;
-                                        clicked = ui.link(what).clicked();
+                                        clicked = clicked.or(ui.link(what).clicked().then_some(actions.len()));
                                     });
                                     ui.end_row();
                                 }
@@ -1173,6 +1209,39 @@ pub fn status(ui: &mut Ui, text: &str, color: Color32) -> egui::Response {
     response
 }
 
+/// A short note over what `ui` has drawn, which moves nothing of it. `None` if there
+/// is no room for one.
+pub fn pill(ui: &mut Ui, t: &Tokens, salt: &str, place: Align2, text: &str) -> Option<egui::Response> {
+    const MARGIN: Margin = Margin::symmetric(10, 5);
+    const LINE: f32 = 1.0;
+    let bounds = ui.min_rect().intersect(ui.clip_rect()).shrink(8.0);
+    if bounds.height() < ui.text_style_height(&TextStyle::Small) + 12.0 || bounds.width() < 40.0 {
+        return None;
+    }
+    let text = small(text).color(t.text_secondary);
+    let line = egui::WidgetText::from(text.clone())
+        .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+    let wanted = line.size() + MARGIN.sum() + Vec2::splat(2.0 * LINE);
+    let place = place.align_size_within_rect(wanted.min(bounds.size()), bounds);
+    // This overlays the diff without advancing its layout. A foreground
+    // Area escaped the diff's clip when a failure banner left little room,
+    // drawing the stale state over the result editor below it.
+    let mut overlay = ui.new_child(egui::UiBuilder::new().id_salt(salt).max_rect(place));
+    overlay.set_clip_rect(bounds);
+    let label = Frame::new()
+        .fill(t.surface_overlay)
+        .stroke(Stroke::new(LINE, t.border_strong))
+        .corner_radius(radius::CHIP)
+        .inner_margin(MARGIN)
+        .show(&mut overlay, |ui| {
+            // Not selectable: it is drawn after the diff, and the diff's
+            // copy mount relies on nothing selectable coming after it --
+            // see `render::PreparedLayout::mount_plan`.
+            ui.add(egui::Label::new(text).truncate().selectable(false))
+        });
+    Some(label.inner)
+}
+
 /// Have assistive technology read this out as soon as the label is drawn,
 /// wherever the focus is. macOS reads the value, the other platforms the name.
 pub fn announce(label: &egui::Response, text: &str, tone: Tone) {
@@ -1413,7 +1482,7 @@ mod tests {
                             rows: &rows,
                             link: Some(("⌘/", "show shortcuts")),
                             tip: Some("Click a panel's letter to make it the baseline."),
-                            action: None,
+                            ..Default::default()
                         },
                     );
                     assert_eq!(output.id, expected_id);

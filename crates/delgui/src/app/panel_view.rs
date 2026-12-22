@@ -234,15 +234,14 @@ impl App {
                     let editor_name = format!("Panel {} editor, {}", title(i), self.panel_label(i));
                     // Not "Panel A editor — …": the card is already headed by an
                     // A chip, and the screen reader gets `editor_name`.
-                    let hint = "Paste here, or drop a file";
+                    let hint = if desktop::takes_drops() { "Paste here, or drop a file" } else { "Paste here, or open a file" };
                     let (response, changed) = Frame::new()
                         .inner_margin(CARD_EDITOR_MARGIN)
                         .show(ui, |ui| self.editor(ui, i, editor_name, hint))
                         .inner;
                     editor_gained_focus |= response.gained_focus();
                     if changed {
-                        self.panels[i].edited_by_hand();
-                        self.touch_edit(i);
+                        self.panel_edited(i, ui.ctx());
                     }
                 });
                 self.panel_rects[i] = card.response.rect;
@@ -498,7 +497,9 @@ impl App {
         let reveal_pair = self.reveal_pair;
         let fresh = self.is_fresh();
         let merge_status = merging.then(|| {
-            if !fresh {
+            if !self.compares() {
+                "Nothing to take yet".to_owned()
+            } else if !fresh {
                 if self.renders.in_flight().is_some() {
                     "Comparing…".to_owned()
                 } else {

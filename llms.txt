@@ -6,7 +6,7 @@ Run `delgui --version` and `delgui --help` to check the installed build. This gu
 
 delgui requires delta 0.18 or newer and Git 2.42 or newer with named pipe support, on `PATH` or where Homebrew, MacPorts or Cargo install them. A Git repository is optional for everyday comparisons. Launch from a terminal, including on macOS.
 
-- `delgui` opens two editable panels. Paste the original into A and a revision into B, then choose **Compare**.
+- `delgui` opens two editable panels. Paste the original into A and a revision into B. The diff appears as soon as both hold text.
 - `delgui a.txt b.txt c.txt` compares each candidate with a single baseline. Switch tabs to change candidates.
 - `delgui --paste new.txt` compares clipboard text with a file. `--hotkey` enables global capture while running on macOS or Linux with X11. On Wayland, paste with the app focused.
 - `delgui --watch a.txt b.txt` reloads files on save. Editing a panel pauses following for that panel.

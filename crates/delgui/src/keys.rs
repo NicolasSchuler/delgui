@@ -179,7 +179,7 @@ fn all_bindings() -> Vec<Binding> {
         Binding { mac, other, describe, group, action, key, mods }
     };
     let mut v = vec![
-        bind("file", Action::OpenFile, CMD, Key::O, "open a file in the candidate on screen"),
+        bind("file", Action::OpenFile, CMD, Key::O, "open a file"),
         bind("file", Action::CloseWindow, CMD, Key::W, "close the window"),
         // On macOS AppKit claims the chord for its Quit item. `crate::menu`
         // delivers the resulting application request to the same guard as ⌘W.
@@ -198,7 +198,7 @@ fn all_bindings() -> Vec<Binding> {
         bind("compare", Action::MakeReference, CMD, Key::R, "make the candidate on screen the baseline"),
         bind("compare", Action::SwapSides, CMD_SHIFT, Key::R, "swap the two sides"),
         bind("panels", Action::AddPanel, CMD, Key::N, "add a panel"),
-        bind("panels", Action::RemovePanel, CMD_SHIFT, Key::W, "remove the candidate on screen"),
+        bind("panels", Action::RemovePanel, CMD_SHIFT, Key::W, "remove or clear the candidate on screen"),
         bind("panels", Action::PasteIntoNewPanel, CMD_SHIFT, Key::V, "paste into a fresh panel"),
         bind("view", Action::ToggleSideBySide, CMD_ALT, Key::S, "side by side"),
         bind("view", Action::ToggleLineNumbers, CMD, Key::L, "line numbers"),
@@ -304,7 +304,7 @@ pub fn help_rows() -> Vec<HelpRow> {
     }
     rows.push(HelpRow {
         label: "drop",
-        describe: "load files into the panels you drop them on",
+        describe: "open files in the panels",
         group: "mouse",
     });
     rows.push(HelpRow {

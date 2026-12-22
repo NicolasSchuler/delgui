@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::files::{atomic_write, matches_snapshot, paths_refer_to_same_file, target_bytes};
+use super::files::{atomic_write, matches_snapshot, paths_refer_to_same_file, save_destination, target_bytes};
 use super::{MergeTool, Panel};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -109,6 +109,6 @@ impl MergeSession {
             return Err(io::Error::other("Choose a separate file for the disk copy."));
         }
         let bytes = target_bytes(&self.merged)?;
-        atomic_write(destination, &bytes)
+        atomic_write(&save_destination(destination, Some(&self.merged))?, &bytes)
     }
 }

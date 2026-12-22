@@ -1,5 +1,6 @@
 //! One editable document. Panel order is presentation state, never document identity.
 
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,6 +42,26 @@ impl DocumentId {
     }
 }
 
+/// A text by its length and hash: enough to know it again without keeping a copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TextStamp {
+    bytes: usize,
+    hash: u64,
+}
+
+impl TextStamp {
+    pub(super) fn of(text: &str) -> Self {
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        Self { bytes: text.len(), hash: hasher.finish() }
+    }
+
+    /// Hashes only a text of the right length, so this costs nothing while someone types.
+    pub(super) fn matches(self, text: &str) -> bool {
+        self.bytes == text.len() && self == Self::of(text)
+    }
+}
+
 /// An edit would have made a panel larger than [`MAX_PANEL_BYTES`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TooLarge;
@@ -69,6 +90,9 @@ pub(super) struct Panel {
     pub(super) version_of: Option<PathBuf>,
     /// The buffer has drifted from the file it came from.
     pub(super) edited: bool,
+    /// Every text that one paste has filled this panel with. Undo can bring back
+    /// an earlier one.
+    pasted: Vec<TextStamp>,
     /// Syntax sniffed from the panel's own content, recomputed only on edit.
     /// `None` means "this looks like prose", which is a perfectly good answer.
     pub(super) detected: Option<&'static str>,
@@ -141,6 +165,7 @@ impl Panel {
             git_diff_source: None,
             version_of: None,
             edited: false,
+            pasted: Vec::new(),
             detected: None,
             language: None,
             watch: false,
@@ -183,10 +208,27 @@ impl Panel {
         Input::new(self.text.as_bytes())
     }
 
+    /// Start again with a text that came in one piece, the way a paste does.
     pub(super) fn replace(&mut self, text: String) {
         self.clear();
         self.text = text;
+        self.came_by_paste();
         self.resniff();
+    }
+
+    /// One paste brought the whole text.
+    pub(super) fn came_by_paste(&mut self) {
+        self.pasted.push(TextStamp::of(&self.text));
+    }
+
+    /// Whether this input holds text that was typed or edited in it. What was only
+    /// pasted or opened can be had again where it came from.
+    pub(super) fn made_here(&self) -> bool {
+        if self.path.is_some() {
+            self.edited
+        } else {
+            !self.text.is_empty() && !self.pasted.iter().any(|pasted| pasted.matches(&self.text))
+        }
     }
 
     /// Take over the text an editor has made of this one, unless that is more

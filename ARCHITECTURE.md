@@ -31,9 +31,9 @@ crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
     app          frame loop, UI composition, scheduling, focus, close guards (delegates state and views)
     app/document         Panel buffers, DocumentId, revisions, snapshots [-> files,
                          delgui-core::{delta, language}]
-    app/result           ResultState, seed, bounded take undo/redo [-> document, delgui-core::merge]
+    app/result           ResultState, seed, bounded take undo/redo, saved or copied since [-> document, delgui-core::merge]
     app/merge_session    Git MERGED destination, expected bytes, exit resolution [-> document, files]
-    app/files            bounded reads, inode/entry checks, atomic writes
+    app/files            bounded reads, inode/entry checks, where a link leads, atomic writes
     app/follow           watcher subscriptions and per-path reload deadlines [-> document, files,
                          delgui-core::watch]
     app/render_controller single-flight worker, Cancel, RenderKey cache and last failure [-> document,
@@ -44,10 +44,11 @@ crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
                          settings, delgui-core::{config, delta}]
     app/reader_tree      frames that go without an accessibility tree
   Application views (impl App; draw one area of the window and turn clicks into App calls):
-    app/panel_view       input panels, their headers and menus, the comparison strip [-> keys, messages,
-                         preferences, theme, ui]
-    app/diff_view        diff, navigation row, Find bar, take controls, empty states [-> dialogs, keys,
-                         messages, render, settings, theme, ui, delgui-core::{ansi, merge}]
+    app/panel_view       input panels, their headers and menus, the comparison strip [-> desktop, keys,
+                         messages, preferences, theme, ui]
+    app/diff_view        diff, navigation row, Find bar, take controls, empty states [-> desktop, dialogs,
+                         document, keys, messages, render, settings, theme, ui, delgui-core::{ansi,
+                         merge}]
     app/result_view      the band the result is edited in [-> keys, merge_session, settings, theme, ui]
     app/editor           the text editor of the input panels and of the result, its line width, focus
                          ring and undo history [-> document, theme, ui]
@@ -67,12 +68,14 @@ crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
     settings     RON persistence + #[serde(remote)] mirrors [-> app constants, fonts, delgui-core::delta]
     hotkey       global capture shortcut + hotkey/linux.rs X11 adapter [-> app constants, desktop, keys]
     menu         (macOS) NSApplication subclass routing Quit to window close guard
-    desktop      system file dialogs and clipboard text; tests queue the answers
+    desktop      system file dialogs, clipboard text and drags; tests queue the answers [-> pointer]
+    pointer      (macOS) where files are being dragged over the window, asked of AppKit
   Test-only harnesses:
     docs         (#[cfg(test)]) generates & enforces docs/reference.md, <kbd> chords, GIT_SETUP
     docs/imports what each module takes from the others, for the rules below
     app/showcase offscreen egui_kittest screenshot generator
-    app/tests/window   whole headless window, driven by accessible names (journeys, look, random_use)
+    app/tests/window   whole headless window, driven by accessible names (journeys, inputs, closing,
+                       look, random_use)
     app/tests/painter  CPU painter for the tests that look at pixels
 ```
 
@@ -83,7 +86,7 @@ crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
 - Pure modules in `delgui-core` (`ansi`, `merge`, `markers`, `language`, `fit`) never use `process`, `programs`, `delta`, `config`, `watch`, `libc`, `notify`, `std::env`, `std::fs`, `std::io`, `std::net`, `std::os`, `std::process` or `std::thread`.
 - Leaf UI modules (`theme`, `ui`, `render`, `grid`, `keys`, `fonts`, `cli`) never use `app`.
 - Application state other than `app` itself draws nothing. It never uses `theme`, `render` or `ui`, except for `ui::Tone`, which says how much a message matters.
-- Widgets and painting are for `app`, the application views, `theme`, `ui`, `render`, `grid` and `fonts`. All that other modules use of `egui` is `Context`, `Event`, `Id`, `InputState`, `Key`, `Modifiers`, `RawInput`, `ThemePreference`, `ViewportBuilder`, `ViewportCommand`, `ViewportEvent` and `ViewportId`.
+- Widgets and painting are for `app`, the application views, `theme`, `ui`, `render`, `grid` and `fonts`. All that other modules use of `egui` is `Context`, `Event`, `Id`, `InputState`, `Key`, `Modifiers`, `Pos2`, `pos2`, `RawInput`, `ThemePreference`, `ViewportBuilder`, `ViewportCommand`, `ViewportEvent` and `ViewportId`.
 
 ## Declared Axes of Change
 
@@ -92,7 +95,7 @@ Extend along these seams without modifying unrelated core logic:
 2. **Diff/view options & `delta` flags** via `settings::Settings` → `app/preferences` → `delgui_core::delta::Options` (+ `fingerprint()` and exhaustive `docs.rs` guards).
 3. **Keyboard actions** declared once in `keys::bindings()`, handled in `App::handle_keys`, guarded exhaustively in `docs.rs` and `keys` tests.
 4. **Syntax-detection rules** via `RULES` in `delgui_core::language`, gated by prose false-positive tests.
-5. **Platform adapters** behind `#[cfg(...)]` in `menu.rs`, `hotkey/linux.rs`, and Unix helpers in `process.rs`.
+5. **Platform adapters** behind `#[cfg(...)]` in `menu.rs`, `pointer.rs`, `hotkey/linux.rs`, and Unix helpers in `process.rs`.
 6. **Extracting cohesive UI/state pieces out of `app.rs`** into focused `app/*` submodules.
 
 ## Non-Extension Points (Keep Concrete)

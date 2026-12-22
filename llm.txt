@@ -2,7 +2,7 @@
 
 > delgui compares and merges text on macOS and Linux using the installed Git and delta binaries.
 
-Run `delgui`, paste two versions, then choose **Compare**. Choose **Combine…** to take selected changes into a result you can copy or save. The app also compares files, follows saves, captures clipboard text and integrates with Git.
+Run `delgui` and paste two versions to see the differences. Choose **Combine…** to take selected changes into a result you can copy or save. The app also compares files, follows saves, captures clipboard text and integrates with Git.
 
 ## Guidance
 

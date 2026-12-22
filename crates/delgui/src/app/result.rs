@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 
 use delgui_core::merge::{self, Hunk};
 
-use super::{DocumentId, MAX_PANEL_BYTES, Panel, UNDO_BYTES, UNDO_DEPTH};
+use super::{DocumentId, MAX_PANEL_BYTES, Panel, TextStamp, UNDO_BYTES, UNDO_DEPTH};
 
 /// Why a difference was not written into the result.
 #[derive(Debug, PartialEq, Eq)]
@@ -31,8 +31,13 @@ impl Take {
 #[derive(Default)]
 pub(super) struct ResultState {
     pub(super) building: bool,
-    seed: Option<String>,
+    /// The text it was started from.
+    seed: Option<TextStamp>,
+    /// Someone typed or edited that text here, so the result can be the last to hold it.
+    seed_made_here: bool,
     matches_seed: bool,
+    /// The text that **Copy** put on the clipboard, until the result changes.
+    copied: Option<TextStamp>,
     undo: VecDeque<Take>,
     redo: Vec<Take>,
     undo_bytes: usize,
@@ -40,11 +45,12 @@ pub(super) struct ResultState {
 }
 
 impl ResultState {
-    pub(super) fn start(&mut self, panel: &mut Panel, text: String, language: Option<String>, git: bool) {
+    pub(super) fn start(&mut self, panel: &mut Panel, text: String, language: Option<String>, made_here: bool) {
         *self = Self {
             building: true,
-            seed: git.then(|| text.clone()),
-            matches_seed: git,
+            seed: Some(TextStamp::of(&text)),
+            seed_made_here: made_here,
+            matches_seed: true,
             ..Self::default()
         };
         panel.replace(text);
@@ -54,7 +60,26 @@ impl ResultState {
     }
 
     pub(super) fn changed(&mut self, panel: &Panel) {
-        self.matches_seed = self.seed.as_deref() == Some(panel.text.as_str());
+        self.matches_seed = self.seed.is_some_and(|seed| seed.matches(&panel.text));
+        // For good, even if the next change brings the copied text back.
+        self.copied = self.copied.filter(|copied| copied.matches(&panel.text));
+    }
+
+    /// **Copy** put all of the text on the clipboard.
+    pub(super) fn copied(&mut self, panel: &Panel) {
+        self.copied = Some(TextStamp::of(&panel.text));
+    }
+
+    /// Whether the result holds work that is nowhere else, which is what closing the
+    /// window asks about: a difference was taken or something typed, and the result
+    /// was neither saved nor copied as a whole since.
+    ///
+    /// This is the one place that knows about both. A save counts while the file still
+    /// holds it, and Copy until the result changes. A merge for Git is asked about by
+    /// a stricter rule, `App::unsaved_panels`.
+    pub(super) fn only_here(&self, panel: &Panel) -> bool {
+        let saved = panel.saved_to.as_deref().is_some_and(|path| panel.saved_at(path));
+        (self.seed_made_here || !self.matches_seed) && self.copied.is_none() && !saved
     }
 
     pub(super) fn untouched(&self) -> bool {
@@ -62,7 +87,7 @@ impl ResultState {
     }
 
     pub(super) fn needs_confirmation(&self, panel: &Panel) -> bool {
-        panel.saved_to.is_none() && self.undo.is_empty() && self.seed.as_deref() == Some(&panel.text)
+        panel.saved_to.is_none() && self.undo.is_empty() && self.seed.is_some_and(|seed| seed.matches(&panel.text))
     }
 
     pub(super) fn replace_text(&mut self, panel: &mut Panel, text: String) {
@@ -114,7 +139,6 @@ impl ResultState {
         !self.undo.is_empty()
     }
 
-    #[cfg(test)]
     pub(super) fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }

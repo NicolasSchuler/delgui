@@ -235,6 +235,11 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   `settings.rs` because the persisted format is a GUI concern, and `Whitespace` lives in core with
   a `#[serde(remote)]` mirror beside it, so core keeps no serde dependency. "Whole file" uses
   `MAX_PANEL_BYTES` lines, enough even for a panel filled with newlines.
+- **winit does not say where a drag is.** Its macOS and X11 code sends `HoveredFile` and `DroppedFile`
+  with a path only, and AppKit sends no pointer events during a drag. Taken for a pointer outside
+  the panels, that would refuse every drop. `pointer` asks AppKit for the position. Without one,
+  `App::drop_targets` fills panels in a fixed order and the diff area says which. winit has no drag
+  and drop on Wayland, so nothing in the window invites to one there (`desktop::takes_drops`).
 - **Keep paths literal.** `cli::parse` reads OS strings. Use `--` before difftool paths.
   The four operands after `--mergetool` are literal even when one is named `--version`.
 - **Git may launch the app to resolve a conflict.** `--mergetool BASE LOCAL REMOTE MERGED` binds
@@ -252,6 +257,12 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   `MergeSession` keeps expected bytes when a result restarts. A disk recovery copy and a
   result export are separate operations. Only replacing Git's destination entry resolves it.
   Hard links and symlinks to input files remain protected.
+- **Save through a link, except to Git's target.** `atomic_write` replaces the directory entry it is
+  given. Given a link, it would put a file in the link's place and leave the file it leads to as it
+  is. `save_destination` therefore follows links first, also one whose file does not exist yet, and
+  the temporary file is written next to the real one. Git looks at the entry `MERGED` itself, so a
+  link there is still replaced. A copy saved to a link that leads to `MERGED` replaces that link and
+  never reaches Git's file.
 - **A close request is decided in `App::logic`, not only in `ui`.** For a minimized or covered
   window eframe runs `logic` alone (`update_logic_only`), closes unless that sent `CancelClose`,
   and never replays the request to the next drawn frame — so a guard living only in `ui` lost
@@ -260,6 +271,12 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   same-frame edit still counts), and is not gated on visibility because eframe's `LogicOnly`
   passes skip `ui` for a window that never reports being hidden; only raising the window is.
   `a_close_request_while_the_window_is_hidden_is_held_and_brings_it_back` pins it.
+- **Closing asks about work, the other questions about text.** `App::unsaved_panels` holds a close
+  only for what was made in the window. `Panel::made_here` knows a text that one paste or one file
+  brought, also when undo returns to it. `ResultState::only_here` is the one place that knows whether
+  a result was saved or copied since its last change. Clear, Remove and Replace ask about any text
+  without a file (`panel_has_unsaved_content`), because one click loses it and the window goes on. A
+  merge for Git keeps that stricter rule for closing as well.
 - **Keep macOS Quit on the window close path.** `menu::install` creates the
   `NSApplication` subclass before clipboard or window setup. It intercepts
   `terminate:` and leaves the delegate to winit. `raw_input_hook` consumes

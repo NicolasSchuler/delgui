@@ -406,7 +406,6 @@ fn watch_rerender_replaces_the_gui_snapshot_and_copyable_patch() {
     app.panels[0].replace("before\n".into());
     app.panels[1].bind(path.clone()).unwrap();
     app.panels[1].watch = true;
-    app.compared = true;
     let delta = app.delta.clone();
     render_test_pair(&mut app, &delta);
     let ctx = egui::Context::default();
@@ -557,6 +556,42 @@ fn a_link_to_git_is_an_export_but_a_link_to_an_input_is_protected() {
     assert!(matches!(failed, SaveOutcome::Refused(_)));
     assert!(app.panels[app.reference].dirty);
     assert_eq!(std::fs::read(target).unwrap(), b"conflict");
+}
+
+/// Git compares and restores the entry it named, so that is what a save replaces.
+#[cfg(unix)]
+#[test]
+fn a_git_target_that_is_a_link_is_replaced_and_a_copy_never_reaches_it() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let (elsewhere, linked) = (dir.path().join("elsewhere"), dir.path().join("linked"));
+    std::fs::write(&elsewhere, "conflict").unwrap();
+    symlink(&elsewhere, &linked).unwrap();
+    let inputs = ["base", "local", "remote"].map(|name| dir.path().join(name));
+    inputs.iter().for_each(|path| std::fs::write(path, "input").unwrap());
+    let (mut app, _) = test_mergetool_app(&inputs, linked.clone());
+    app.write_result(app.reference, "first".into(), &egui::Context::default());
+    assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
+    assert!(!linked.is_symlink());
+    assert_eq!(std::fs::read(&linked).unwrap(), b"first");
+    assert_eq!(std::fs::read(&elsewhere).unwrap(), b"conflict");
+
+    // Also while Git's file is missing, and through a second link.
+    std::fs::remove_file(&linked).unwrap();
+    let (near, far) = (dir.path().join("near"), dir.path().join("far"));
+    symlink("linked", &near).unwrap();
+    symlink("near", &far).unwrap();
+    assert_eq!(app.save_result_to(app.reference, far.clone(), SaveAction::Export), SaveOutcome::Saved);
+    assert_eq!(std::fs::read(&far).unwrap(), b"first");
+    assert!(!far.is_symlink() && near.is_symlink() && !linked.exists());
+
+    // A copy of what is on the disk follows any other link.
+    std::fs::write(&linked, "external").unwrap();
+    let (kept, link) = (dir.path().join("kept"), dir.path().join("kept-link"));
+    symlink("kept", &link).unwrap();
+    app.mergetool.as_ref().unwrap().preserve_disk_copy(&link).unwrap();
+    assert!(link.is_symlink());
+    assert_eq!(std::fs::read(&kept).unwrap(), b"external");
 }
 
 #[test]

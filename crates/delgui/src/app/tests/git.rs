@@ -55,7 +55,7 @@ fn missing_git_input_cannot_seed_or_save_a_result() {
         let (mut app, resolved) = test_mergetool_app(&files, merged.clone());
         assert!(app.mergetool_load_failed);
         message(&mut app, &format!("Could not read {}", files[missing].display()));
-        assert!(!app.compared, "a partial Git triple must not auto-render");
+        assert!(!app.compares(), "a partial Git triple must not auto-render");
         assert!(app.result_panel().is_none(), "missing input {missing} seeded a result");
         assert!(matches!(app.save_result(SaveAction::Save), SaveOutcome::Refused(_)));
         assert!(!resolved.load(Ordering::Relaxed));
@@ -627,5 +627,5 @@ fn compare_does_nothing_when_gits_inputs_did_not_load() {
     let mut app = test_app();
     app.mergetool_load_failed = true;
     app.compare_now(&ctx);
-    assert!(app.renders.in_flight().is_none() && !app.compared);
+    assert!(app.renders.in_flight().is_none() && !app.compares());
 }

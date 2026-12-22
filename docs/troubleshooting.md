@@ -4,7 +4,7 @@
 
 - **Can’t start?** Check [your PATH](install.md#check-that-it-works), [delta](#delta-was-not-found-on-path)
   or [Git](#git-was-not-found-on-path).
-- **No diff?** Check [the first comparison](#i-pasted-into-both-panels-and-nothing-happened),
+- **No diff?** Check [whether a panel is still empty](#the-diff-area-says-add-the-other-version),
   [large inputs](#a-large-pair-does-not-compare-by-itself) or [a paused file](watching.md#why-did-following-stop).
 - **Unexpected colours?** Check the [language](#pasted-text-is-not-highlighted),
   [font](#characters-show-as-boxes-or-the-columns-do-not-line-up) or [delta configuration](#my-delta-settings-do-not-apply).
@@ -96,13 +96,11 @@ content and answers `prose` when it is unsure. Click the chip in the panel's hea
 **⋯** menu, and type an extension such as `rs`, or load the text from a file with the right
 extension. [The language chip](appearance.md#the-language-chip) has the details.
 
-## I pasted into both panels and nothing happened
+## The diff area says Add the other version
 
-The diff area says **Ready to compare** and "Choose Compare to see the differences between these
-panels." A fresh window waits to be asked once, so half a paste is never compared: press
-**Compare** (<kbd>⌘Enter</kbd> or <kbd>Ctrl+Enter</kbd>). From then on the diff follows your typing a moment after you
-pause. For small inputs, [pasting into a fresh panel](clipboard.md#paste-without-replacing-a-selection),
-opening a file or dropping one compares straight away.
+One of the two panels in the comparison is still empty. The message names it, and **Paste** and
+**Open…** fill it. The diff then appears by itself. To see one text against an empty panel, press
+**Compare** (<kbd>⌘Enter</kbd> or <kbd>Ctrl+Enter</kbd>).
 
 ## A large pair does not compare by itself
 
@@ -115,6 +113,12 @@ edit until you press **Compare** again.
 A panel over 4 MB is refused, with a message such as "Could not read export.csv: it is 5.2 MB.
 delgui stops at 4 MB so the GUI stays responsive." Compare smaller pieces instead.
 [Limits](reference.md#limits) has the exact numbers.
+
+## A dropped file opens in another panel, or not at all
+
+On Linux with X11, delgui cannot tell which panel you are pointing at. It follows
+[an order of its own](comparing.md#adding-loading-and-removing-panels) and shows it before you let
+go. On Wayland, it cannot take dropped files. Choose **⋯ → Open…** in the panel you want instead.
 
 ## The capture shortcut does nothing
 

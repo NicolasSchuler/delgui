@@ -59,7 +59,6 @@ fn a_line_that_is_cut_off_is_counted_and_one_column_shows_its_end() {
     app.preferences.settings.inherit_gitconfig = false;
     app.panels[0].text = "first\nlast\n".into();
     app.panels[1].text = format!("first\n{}tail\nlast\n", "word ".repeat(1_100));
-    app.compared = true;
     let ctx = diff_test_context(&app);
     ctx.enable_accesskit();
     app_ui_test_pass(&mut app, &ctx, Vec::new()); // settles the column count
@@ -125,7 +124,6 @@ fn identical_then_edit_does_not_report_no_differences_from_stale_cache() {
     let mut app = test_app();
     app.panels[0].text = "same\n".into();
     app.panels[1].text = "same\n".into();
-    app.compared = true;
     app.renders.cache.insert(
         app.shown,
         Cached {
@@ -152,7 +150,6 @@ fn identical_then_edit_does_not_report_no_differences_from_stale_cache() {
 #[test]
 fn empty_previews_explain_equality_filters_and_staleness() {
     let mut app = test_app();
-    app.compared = true;
     for (left, right, whitespace, message) in [
         ("", "", Whitespace::Exact, "Both panels are empty"),
         ("same\n", "same\n", Whitespace::Exact, "are identical — 1 line."),
@@ -160,6 +157,7 @@ fn empty_previews_explain_equality_filters_and_staleness() {
     ] {
         app.panels[0].replace(left.into());
         app.panels[1].replace(right.into());
+        ask_for_the_pair(&mut app);
         app.preferences.settings.whitespace = whitespace;
         let mut cached = rendered_for(app.current_key());
         cached.lines = Vec::new().into();
@@ -253,7 +251,6 @@ fn explicit_compare_retries_an_exact_failed_render_once() {
     let mut app = test_app();
     app.panels[0].text = "left\n".into();
     app.panels[1].text = "right\n".into();
-    app.compared = true;
     let key = app.current_key();
     app.renders.fail(key.clone(), "delta exited with status 2".into());
 
@@ -277,7 +274,6 @@ fn a_result_overtaken_by_an_edit_is_dropped_before_it_is_drawn() {
     let mut app = test_app();
     app.panels[0].text = "left\n".into();
     app.panels[1].text = "right\n".into();
-    app.compared = true;
     let overtaken = app.current_key();
     app.panels[1].text = "right, edited\n".into();
     app.touch_edit(1);
@@ -314,6 +310,7 @@ const JOB_IS_STUCK: Duration = Duration::from_secs(20);
 #[test]
 fn a_replaced_job_cannot_answer_for_the_one_that_took_its_place() {
     let mut app = test_app();
+    ask_for_the_pair(&mut app);
     let key = app.current_key();
     let with_patch = |patch: &[u8]| Cached { patch: patch.into(), ..rendered_for(key.clone()) };
 
@@ -348,7 +345,6 @@ fn a_comparison_that_dies_is_a_failed_one_and_the_next_can_start() {
     let mut app = test_app();
     app.panels[0].text = "left\n".into();
     app.panels[1].text = "right\n".into();
-    app.compared = true;
     let key = app.current_key();
     app.renders.run(&ctx, key.clone(), |_| panic!("planted by the test"));
 
@@ -374,7 +370,6 @@ fn a_failure_of_the_current_panels_is_still_attributed() {
     let mut app = test_app();
     app.panels[0].text = "left\n".into();
     app.panels[1].text = "right\n".into();
-    app.compared = true;
     let current = app.current_key();
     app.renders.complete(&current, Err("delta exited with status 2".into()));
     app.poll();
@@ -394,7 +389,6 @@ fn an_overtaken_result_is_kept_when_nothing_will_replace_it() {
     let line = "a line of text to compare\n";
     app.panels[0].text = line.repeat(AUTO_RENDER_BYTES / (2 * line.len()) + 1);
     app.panels[1].text = format!("{}tail\n", app.panels[0].text);
-    app.compared = true;
     assert!(!app.auto_renders());
     let asked_for = app.current_key();
     app.panels[1].text.push_str("typed\n");
@@ -425,7 +419,6 @@ fn a_render_overtaken_by_an_edit_is_abandoned_for_the_current_one() {
     let mut app = test_app();
     app.panels[0].text = "left\n".into();
     app.panels[1].text = "right\n".into();
-    app.compared = true;
     let key = app.current_key();
     let running = app.renders.simulate_running(key.clone(), Duration::ZERO);
     app.panels[1].text = "right, edited\n".into();
@@ -493,17 +486,16 @@ fn a_comparison_starts_as_soon_as_the_documented_wait_is_over() {
         ("resizing", "a word\n", 1000.0, Vec::new(), RESIZE_DEBOUNCE),
     ] {
         let mut app = test_app();
-        for panel in &mut app.panels {
-            panel.replace(text.into());
-        }
         let ctx = diff_test_context(&app);
         for n in 0..3 {
             frame_at(&mut app, &ctx, f64::from(n) * FRAME, 1240.0, Vec::new());
         }
         // Up to date, and without a worker that could wake the window.
+        for panel in &mut app.panels {
+            panel.text = text.into();
+        }
         let key = app.current_key();
         app.renders.cache.insert(app.shown, rendered_for(key));
-        app.compared = true;
 
         let changed = 1.0;
         frame_at(&mut app, &ctx, changed, width, events);
@@ -560,7 +552,6 @@ fn large_pair(took: Duration) -> App {
     for panel in &mut app.panels {
         panel.replace("a line of text to compare\n".repeat(AUTO_RENDER_BYTES / 26));
     }
-    app.compared = true;
     assert!(!app.auto_renders(), "how long it takes was not known yet");
     finish(&mut app, took);
     app
@@ -673,7 +664,6 @@ fn a_large_pair_stays_known_through_a_reload_and_a_swap_but_not_with_another_tex
     let mut app = test_app();
     app.panels[0].replace(text.clone());
     app.panels[1].bind(path.clone()).unwrap();
-    app.compared = true;
     finish(&mut app, Duration::from_millis(40));
     assert!(app.auto_renders());
 
@@ -728,7 +718,6 @@ fn a_warning_from_a_successful_render_is_shown_once() {
     app.preferences.settings.syntax_theme = Some("no-such-theme".into());
     app.panels[0].text = "let greeting = \"hi\";\n".into();
     app.panels[1].text = "let greeting = \"hello\";\n".into();
-    app.compared = true;
     let render = |app: &App| render_job(
         &delta, &app.panels[0].snapshot(), &app.panels[1].snapshot(),
         &app.effective_options(), app.current_key(), false, &Cancel::default(),
@@ -769,7 +758,6 @@ fn a_warning_from_a_successful_render_is_shown_once() {
 fn replaced_fonts_drop_shaped_rows_and_measurements_once_they_are_live() {
     let mut app = test_app();
     cache_long_diff(&mut app, 40, Vec::new());
-    app.compared = true;
     let ctx = diff_test_context(&app);
     ctx.enable_accesskit();
     for _ in 0..3 {
@@ -801,6 +789,7 @@ fn replaced_fonts_drop_shaped_rows_and_measurements_once_they_are_live() {
 #[test]
 fn opening_find_again_selects_the_query_so_typing_replaces_it() {
     let mut app = test_app();
+    ask_for_the_pair(&mut app);
     app.renders.cache.insert(app.shown, Cached {
         patch: Box::default(),
         key: app.current_key(),
@@ -948,7 +937,6 @@ fn large_diff_frame_cost() {
     app.panels[1].text = right;
     app.panels[0].edited = true;
     app.panels[1].edited = true;
-    app.compared = true;
     app.columns = 160;
     if merging {
         app.start_result(Some(0));

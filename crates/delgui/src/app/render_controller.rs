@@ -42,10 +42,10 @@ impl RenderKey {
 
 /// Two panels' contents, whichever of them is the baseline.
 #[derive(PartialEq, Eq, Hash)]
-struct SourcePair(SourceId, SourceId);
+pub(super) struct SourcePair(SourceId, SourceId);
 
 impl SourcePair {
-    fn of(a: DocumentId, b: DocumentId) -> Self {
+    pub(super) fn of(a: DocumentId, b: DocumentId) -> Self {
         let (a, b) = (a.source(), b.source());
         Self(a.min(b), a.max(b))
     }

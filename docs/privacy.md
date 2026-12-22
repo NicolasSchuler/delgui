@@ -27,10 +27,20 @@ history. Avoid putting private text in a saved ignore pattern. See the
 ## Before closing the window
 
 **Save or copy anything you want to keep.** There is no session recovery for panel text.
-delgui asks before discarding unsaved work.
+delgui asks before closing if you would lose work you did here:
 
-During a [Git merge](git.md#resolve-conflicts-with-git-mergetool), quitting unresolved can
-cause Git to restore a backup over the working file.
+- text you typed or edited in a panel
+- a result you changed and have neither saved nor copied since
+
+It does not ask about text you only pasted or opened. For a result, **Copy** counts until you
+change the result again. Copying a part of it does not count. On Linux, copied text can
+disappear with the window unless your desktop runs a clipboard manager.
+
+**Clear panel**, **Remove panel** and opening a file over a panel ask about pasted text too.
+
+During a [Git merge](git.md#resolve-conflicts-with-git-mergetool), delgui also asks about pasted
+text, and about the merge until you save it to Git’s target. Quitting unresolved can cause Git to
+restore a backup over the working file.
 
 ## Clipboard and diagnostics
 

@@ -10,9 +10,9 @@ The last review ran in November 2026; its reports and screenshots are archived a
 
 The [December follow-up](../coverage-and-performance-plan.md#native-validation) exercised native macOS and virtual Linux desktops. Keep these checks for the next desktop pass.
 
-- **Quitting with unsaved work.** A hidden macOS window returned after an external termination request. A minimised Git session displayed the prompt on ⌘Q. Repeat with a fully covered window and with **Quit** selected directly from the Dock. On X11 choose **Close** from the taskbar. Check that **Keep working** preserves the text and **Discard and quit** then closes the app.
+- **Quitting with unsaved work.** A hidden macOS window returned after an external termination request. A minimised Git session displayed the prompt on ⌘Q. Repeat with a fully covered window and with **Quit** selected directly from the Dock. On X11 choose **Close** from the taskbar. Type something into a panel first, because pasted text closes without a question. Check that **Keep working** preserves the text and **Discard and quit** then closes the app.
 - **Returning a merge to Git.** Start `git mergetool` on a disposable conflict, take a change and quit. On macOS **Quit unresolved** returned 1 and kept all three conflict stages. **Save to Git target and quit** returned 0 and staged exactly the saved bytes. Under X11 **Save disk copy…** preserved an external edit through Git's rollback. Repeat from the Dock before tagging. Check logout only in a disposable login session.
-- **The app for Finder.** CI builds and verifies the bundle that `just app` makes, but nobody has opened it yet. Start it from Finder and from the Dock. Check the icon, that delgui finds delta and Git without a terminal, and that **Quit** in the Dock menu asks about unsaved text.
+- **The app for Finder.** CI builds and verifies the bundle that `just app` makes, but nobody has opened it yet. Start it from Finder and from the Dock. Check the icon, that delgui finds delta and Git without a terminal, and that **Quit** in the Dock menu asks about text you typed.
 - Low: a panel paste or the paste-into-new-panel shortcut that arrives in the same frame as a close request is dropped, because `logic` opens the unsaved-content prompt before `ui` handles keys and paste events, and nothing lands under a prompt. The clipboard still holds the text, so pasting again after **Keep working** recovers it.
 - Paste into a fresh panel (`⌘⇧V`) after the egui-winit 0.36.2 update: with text selected in A it should fill B, and with B occupied it should create C. This was the first review's highest-impact finding and is the first thing to try by hand.
 - Regression tests cover the "found delta 0.17.0" wording, "1 available panel slot", the disabled **Undo** reason, where **Save as…** and **Export copy…** start, a close request that arrives in the same frame as **Keep working**, and a click inside the language chip's menu no longer closing it. These still need a visual check.
@@ -25,7 +25,7 @@ These need a person at the keyboard, or permission to take over the screen, and 
 
 1. Ordinary `⌘V` into a panel editor, and what a paste leaves behind in [compare-confidential-text](compare-confidential-text.md).
 2. The global capture shortcut (`⌘⇧D`) pressed while another application is in front.
-3. Dragging one or several files from Finder onto a panel, with the hover outline and the "too many files" notice.
+3. Dragging one or several files from Finder onto a panel. The outline should follow the pointer, the files should open where it was, also with the interface zoomed and on a second display, and too many files should raise a notice. The position comes from `pointer.rs`, which no test can reach.
 4. Choosing a file in the native Open dialog, and navigating a Save or Export dialog to another folder.
 5. Whether keyboard focus is visibly outlined, and the Tab order.
 6. Every tooltip.

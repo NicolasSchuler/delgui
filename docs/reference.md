@@ -30,9 +30,9 @@ Open the shortcut list with `⌘/` on macOS, `Ctrl+/` on Linux or the **?** butt
 
 | Action | macOS | Linux |
 | --- | --- | --- |
-| **Open a file in the candidate on screen.** Select an input tab first if you’re building a result. | <kbd>`⌘O`</kbd> | <kbd>`Ctrl+O`</kbd> |
-| **Close the window.** Asks before discarding unsaved work. | <kbd>`⌘W`</kbd> | <kbd>`Ctrl+W`</kbd> |
-| **Quit.** Asks before discarding unsaved work. | <kbd>`⌘Q`</kbd> | <kbd>`Ctrl+Q`</kbd> |
+| **Open a file.** Fills an empty panel first, or replaces the candidate. Select an input tab first if you’re building a result. | <kbd>`⌘O`</kbd> | <kbd>`Ctrl+O`</kbd> |
+| **Close the window.** Asks first if you would lose [work you did here](privacy.md#before-closing-the-window). | <kbd>`⌘W`</kbd> | <kbd>`Ctrl+W`</kbd> |
+| **Quit.** Asks first if you would lose [work you did here](privacy.md#before-closing-the-window). | <kbd>`⌘Q`</kbd> | <kbd>`Ctrl+Q`</kbd> |
 
 ### Compare
 
@@ -52,7 +52,7 @@ Open the shortcut list with `⌘/` on macOS, `Ctrl+/` on Linux or the **?** butt
 | Action | macOS | Linux |
 | --- | --- | --- |
 | **Add a panel.** Adds an empty panel up to the [limit](#limits). | <kbd>`⌘N`</kbd> | <kbd>`Ctrl+N`</kbd> |
-| **Remove the candidate on screen.** Asks first if it holds unsaved text. | <kbd>`⌘⇧W`</kbd> | <kbd>`Ctrl+Shift+W`</kbd> |
+| **Remove or clear the candidate on screen.** With two panels left, empties it instead. Asks first if it holds unsaved text. | <kbd>`⌘⇧W`</kbd> | <kbd>`Ctrl+Shift+W`</kbd> |
 | **Paste into a fresh panel.** Uses the first empty panel or adds one. Keeps your selection intact. | <kbd>`⌘⇧V`</kbd> | <kbd>`Ctrl+Shift+V`</kbd> |
 | **Show that panel's diff.** The number matches the panel’s letter. | <kbd>`⌘1…6`</kbd> | <kbd>`Ctrl+1…6`</kbd> |
 
@@ -83,7 +83,7 @@ Extra Shift or Alt modifiers are accepted for `/` and `\`, which some keyboard l
 
 | gesture | what it does |
 | --- | --- |
-| drop | load files into the panels you drop them on |
+| drop | open files in the panels |
 | click A, B, … | make that panel the baseline the others are compared against |
 | ⋯ | open, reload, follow on disk, clear, remove |
 | `Combine…` | build a result you can take differences into |

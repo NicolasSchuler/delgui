@@ -605,6 +605,7 @@ impl App {
                     }
                     None => self.nothing_yet(ui, ctx, &t),
                 }
+                self.note_pill(ui, ctx, &t);
             });
         if copy_empty && let Some(patch) = self.clipboard_diff() {
             ctx.copy_text(patch);
@@ -710,37 +711,28 @@ impl App {
         } else {
             format!("Out of date — {} to re-render", keys::compare_label())
         };
-        let bounds = ui.min_rect().intersect(ui.clip_rect()).shrink(8.0);
-        if bounds.height() < ui.text_style_height(&TextStyle::Small) + 12.0
-            || bounds.width() < 40.0
+        ui::pill(ui, t, "stale", egui::Align2::RIGHT_TOP, &text);
+    }
+
+    /// A line at the lower end of the diff: where dragged files will go if the
+    /// pointer cannot tell, or why the last shortcut did nothing.
+    fn note_pill(&self, ui: &mut egui::Ui, ctx: &egui::Context, t: &Tokens) {
+        let note = if let Some(Drag { caption, .. }) = self.drag(ctx) {
+            caption
+        } else if let Some((why, since)) = &self.key_note
+            && let rest = FLASH.as_secs_f64() - (self.now - since)
+            && rest > 0.0
         {
-            return;
+            ctx.request_repaint_after(Duration::from_secs_f64(rest));
+            Some(why.clone())
+        } else {
+            None
+        };
+        let Some(note) = note else { return };
+        // At the bottom, because the top right corner says when the diff is out of date.
+        if let Some(label) = ui::pill(ui, t, "note", egui::Align2::CENTER_BOTTOM, &note) {
+            ui::announce(&label, &note, Tone::Info);
         }
-        // This overlays the diff without advancing its layout. A foreground
-        // Area escaped the diff's clip when a failure banner left little room,
-        // drawing the stale state over the result editor below it.
-        let mut overlay = ui.new_child(
-            egui::UiBuilder::new()
-                .id_salt("stale")
-                .max_rect(bounds)
-                .layout(Layout::right_to_left(Align::Min)),
-        );
-        overlay.set_clip_rect(bounds);
-        Frame::new()
-            .fill(t.surface_overlay)
-            .stroke(Stroke::new(1.0, t.border_strong))
-            .corner_radius(radius::CHIP)
-            .inner_margin(Margin::symmetric(10, 5))
-            .show(&mut overlay, |ui| {
-                // Not selectable: it is drawn after the diff, and the diff's
-                // copy mount relies on nothing selectable coming after it --
-                // see `render::PreparedLayout::mount_plan`.
-                ui.add(
-                    egui::Label::new(ui::small(text).color(t.text_secondary))
-                        .truncate()
-                        .selectable(false),
-                );
-            });
     }
 
     pub(super) fn no_difference(&self, ui: &mut egui::Ui, t: &Tokens) {
@@ -811,6 +803,23 @@ impl App {
         }
     }
 
+    /// One panel of the pair is filled, and `other` is the one to fill now.
+    fn ask_for_the_other_version(&mut self, ui: &mut egui::Ui, t: &Tokens, other: usize) {
+        // The shortcut only where it would fill the same panel.
+        let next = self.panels.iter().position(Panel::is_empty);
+        let shortcut = if next == Some(other) { keys::paste_panel_label() } else { "" };
+        let body = format!("Panel {} is still empty.", title(other));
+        match ui::next_step(ui, t, "Add the other version", &body, &[("Paste", shortcut), ("Open…", "")]) {
+            Some(0) => {
+                if let Some(text) = self.text_to_paste(desktop::clipboard_text()) {
+                    self.fill_panel(other, text);
+                }
+            }
+            Some(_) => self.choose_file_for_panel(other),
+            None => {}
+        }
+    }
+
     pub(super) fn nothing_yet(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, t: &Tokens) {
         if self.mergetool_load_failed {
             let close = ("Close window", keys::close_label());
@@ -834,18 +843,22 @@ impl App {
             );
             return;
         }
-        let (a, b) = self.pair();
-        if !self.panels[a].is_empty() || !self.panels[b].is_empty() {
-            if self.renders.in_flight().is_some() {
+        if self.compares() {
+            if self.renders.in_flight().is_some() || self.auto_renders() {
                 ui::empty_state(ui, t, "Comparing…", "Preparing the differences between these panels.", &[]);
             } else {
-                let body = if self.auto_renders() {
-                    "Choose Compare to see the differences between these panels."
-                } else {
-                    "Automatic comparison is paused for large inputs. Choose Compare to see the differences."
-                };
+                let body = "Automatic comparison is paused for large inputs. Choose Compare to see the differences.";
                 ui::empty_state(ui, t, "Ready to compare", body, &[(keys::compare_label(), "compare")]);
             }
+            return;
+        }
+        let (a, b) = self.pair();
+        if let Some(other) = match (self.panels[a].is_empty(), self.panels[b].is_empty()) {
+            (true, false) => Some(a),
+            (false, true) => Some(b),
+            _ => None,
+        } {
+            self.ask_for_the_other_version(ui, t, other);
             return;
         }
         let open_help = ui::getting_started(
@@ -855,8 +868,13 @@ impl App {
             // Where "drop a file onto a panel" now lives. It was a row in the
             // list below, keyed on the word `paste` -- set in the chord style,
             // so a verb was drawn as a key you could press.
-            "Put text in two panels, or drop a file onto one, and delgui will diff \
-             them with the real delta binary.",
+            if desktop::takes_drops() {
+                "Put text in two panels, or drop a file onto one, and delgui will diff \
+                 them with the real delta binary."
+            } else {
+                "Put text in two panels, or open a file from a panel's ⋯ menu, and delgui \
+                 will diff them with the real delta binary."
+            },
             &[
                 (keys::paste_panel_label(), "paste into a new panel"),
                 (keys::compare_label(), "compare"),

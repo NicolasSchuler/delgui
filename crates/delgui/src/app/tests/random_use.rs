@@ -111,7 +111,9 @@ fn use_at_random(seed: u64, steps: usize) {
                 let files: Vec<PathBuf> = (0..=random.below(3))
                     .map(|_| if random.below(6) == 0 { binary.clone() } else { pick(&mut random) })
                     .collect();
-                drop_at(&mut window, Some(at), &files);
+                // Not every desktop says where files are dropped.
+                let at = (random.below(3) > 0).then_some(at);
+                drop_at(&mut window, at, &files);
                 format!("drop {} files at {at:?}", files.len())
             }
             18 => {

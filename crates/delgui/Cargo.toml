@@ -32,10 +32,11 @@ ron = "0.12"
 tempfile = "3"
 global-hotkey = "0.10"
 
-# Already used by winit. Route application Quit to the window's close guard.
+# Already used by winit. Route application Quit to the window's close guard, and
+# find the pointer during a drag.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSView", "NSWindow"] }
 
 # Only for the offscreen screenshots in `src/app/showcase.rs`, which
 # `scripts/showcase.sh` runs. `eframe` drives the real `App` and `wgpu` draws it

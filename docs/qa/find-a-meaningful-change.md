@@ -30,7 +30,7 @@ notify = owner
 
 ## Walkthrough
 
-1. Choose **Compare**. Use **Next difference** and **Previous difference** to walk all three differences. Identify the old and new retry limit and the two lines where only spacing changed.
+1. The diff should already be there. Use **Next difference** and **Previous difference** to walk all three differences. Identify the old and new retry limit and the two lines where only spacing changed.
 2. Open Find with `⌘F` on macOS or `Ctrl+F` on Linux. Search for `retry_delay`. Expect **No matches** because the unchanged delay is outside the rendered changes. Switch **Show** to **Whole file** and repeat the search. The delay should now be findable. Search for `retry_` and use the find bar's **Next** and **Previous** to visit the limit and the delay. Press Escape to return to the comparison.
 3. Restore **Differences only**, then set **Whitespace** to **Ignore all**. Expect one difference, `retry_limit=3` becoming `retry_limit=5`. Look next to the difference count for the explanation of what is being ignored.
 4. In B, change the limit back to `3` and pause. Read the identical-pair message, including its whitespace qualification. Switch to **Exact**. The two spacing changes should reappear while the retry limit stays at 3 in both inputs.

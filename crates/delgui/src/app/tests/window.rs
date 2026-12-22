@@ -142,6 +142,13 @@ pub(super) fn type_into(window: &mut Window, editor: &str, typed: &str) {
     window.step();
 }
 
+/// Click into the editor whose name starts with `editor` and paste.
+pub(super) fn paste_into(window: &mut Window, editor: &str, pasted: &str) {
+    click(window, editor);
+    window.event(egui::Event::Paste(pasted.into()));
+    settle(window);
+}
+
 /// Press the copy button called exactly `name`, and what it put on the clipboard.
 pub(super) fn copied(window: &mut Window, name: &str) -> String {
     window.get_all_by(|node| node.label().as_deref() == Some(name)).next()
@@ -194,8 +201,21 @@ pub(super) fn drop_at(window: &mut Window, at: Option<egui::Pos2>, files: &[Path
         None => window.remove_cursor(),
     }
     window.step();
+    // As egui does it: a drop ends the drag.
+    window.input_mut().hovered_files.clear();
     window.input_mut().dropped_files =
         files.iter().map(|path| Arc::new(Dropped(path.clone())) as egui::DroppedFileHandle).collect();
+}
+
+/// Drag this many files over the window, or none any more. As in [`drop_at`], the
+/// pointer can be anywhere.
+pub(super) fn drag_over(window: &mut Window, at: Option<egui::Pos2>, files: usize) {
+    match at {
+        Some(at) => window.hover_at(at),
+        None => window.remove_cursor(),
+    }
+    window.input_mut().hovered_files = vec![egui::HoveredFile::default(); files];
+    settle(window);
 }
 
 pub(super) fn file(dir: &Path, name: &str, contents: &str) -> PathBuf {

@@ -125,6 +125,7 @@ fn refining_find_targets_the_current_query_and_keeps_navigation_working() {
             _ => format!("row {i}\n"),
         })
         .collect::<String>();
+    ask_for_the_pair(&mut app);
     app.renders.cache.insert(app.shown, Cached {
         patch: Box::default(),
         key: app.current_key(),
@@ -181,6 +182,7 @@ fn find_reuses_matches_until_the_layout_or_query_changes() {
     app.show_find = true;
     app.find_query = "target".into();
     let key = app.current_key();
+    ask_for_the_pair(&mut app);
     app.renders.cache.insert(app.shown, Cached {
         patch: Box::default(),
         key, lines: ansi::parse(b"target\nother\ntarget\n").into(),
@@ -208,6 +210,7 @@ fn find_feedback_is_a_polite_accessibility_status() {
     let mut app = test_app();
     app.show_find = true;
     app.find_query = "absent".into();
+    ask_for_the_pair(&mut app);
     app.renders.cache.insert(app.shown, Cached {
         patch: Box::default(),
         key: app.current_key(), lines: ansi::parse(b"present\n").into(),

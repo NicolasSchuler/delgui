@@ -440,6 +440,11 @@ impl App {
             .map(|&i| format!("{} · {}", title(i), self.panel_label(i)))
             .collect::<Vec<_>>()
             .join(", ");
+        let clear = match action {
+            DestructiveAction::Clear(i) if self.panels[*i].result => "Clear the result?".to_owned(),
+            DestructiveAction::Clear(i) => format!("Clear panel {}?", title(*i)),
+            _ => String::new(),
+        };
         let (heading, verb, explanation) = match action {
             DestructiveAction::LoadFiles(loads) => (
                 "Replace unsaved panel contents?",
@@ -456,7 +461,7 @@ impl App {
                 "Reloading from disk will replace the edits currently in this panel.",
             ),
             DestructiveAction::Clear(_) => (
-                "Clear unsaved panel contents?",
+                clear.as_str(),
                 "Clear panel",
                 "Clearing removes text that has not been saved anywhere.",
             ),
@@ -517,8 +522,8 @@ impl App {
     }
 
     /// Decide a close request without drawing anything, and say whether it was
-    /// held: it is while any panel holds work that exists only in this process,
-    /// or Git's merge is not saved. `quit_guard` draws the prompt.
+    /// held: it is while closing would lose work made in this window (see
+    /// `unsaved_panels`), or Git's merge is not saved. `quit_guard` draws the prompt.
     ///
     /// Separate from drawing because eframe skips `ui` for a minimized or
     /// covered window and decides the request on what `logic` sent alone
@@ -569,13 +574,13 @@ impl App {
             self.hold_close_request(ctx);
         }
         let modal_id = egui::Id::new("quit-guard");
-        let unsaved = self.unsaved_panels();
-        // As `hold_close_request` decides it.
-        let merge_unresolved = self.merge_unresolved() && !self.mergetool_load_failed;
         let Some(Dialog::Quit { target_changed, refused }) = &self.dialog else {
             self.restore_pending_modal_focus(ctx);
             return;
         };
+        let unsaved = self.unsaved_panels();
+        // As `hold_close_request` decides it.
+        let merge_unresolved = self.merge_unresolved() && !self.mergetool_load_failed;
         if unsaved.is_empty() && !merge_unresolved {
             self.dialog = None;
             self.leave_modal_focus(ctx, modal_id);
@@ -668,12 +673,11 @@ impl App {
                 }
             } else {
                 ui.label(
-                    RichText::new(format!(
-                        "{} panel{} contain{} text or edits that exist only in delgui.",
-                        unsaved.len(),
-                        if unsaved.len() == 1 { "" } else { "s" },
-                        if unsaved.len() == 1 { "s" } else { "" },
-                    ))
+                    RichText::new(if self.mergetool.is_some() {
+                        "Closing the window loses text or edits that exist only in delgui:"
+                    } else {
+                        "Closing the window loses what you typed or changed:"
+                    })
                     .color(t.text_secondary),
                 );
             }
@@ -777,7 +781,8 @@ impl App {
             // row ended in "compared ag" at the overlay's right edge and the
             // capture notice under the list lost the end of its line.
             const GAP: f32 = 24.0;
-            let rows = keys::help_rows();
+            let mut rows = keys::help_rows();
+            rows.retain(|row| row.label != "drop" || desktop::takes_drops());
             let chord = |label: &str| {
                 ui::chord(label).color(t.text_primary).background_color(t.surface)
             };

@@ -17,8 +17,8 @@
 //! places parsed lines by arithmetic and shapes only the rows near the
 //! viewport, [`theme`], [`fonts`] and [`ui`] are how it looks, [`keys`] is the
 //! single keymap, [`settings`] is what survives a restart, [`desktop`] asks for
-//! files and the clipboard, and [`hotkey`] and `menu` handle the system-wide
-//! paste shortcut and macOS Quit requests.
+//! files, the clipboard and a drag's position, which `pointer` finds on macOS, and
+//! [`hotkey`] and `menu` handle the system-wide paste shortcut and macOS Quit requests.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
@@ -34,6 +34,8 @@ mod hotkey;
 mod keys;
 #[cfg(target_os = "macos")]
 mod menu;
+#[cfg(all(target_os = "macos", not(test)))]
+mod pointer;
 mod render;
 mod settings;
 mod theme;
@@ -94,8 +96,8 @@ Needs delta {major}.{minor} or newer and Git {git_major}.{git_minor} or newer (w
 PATH, then where Homebrew, MacPorts and Cargo install them. Rendering is done by the real
 delta binary, so your [delta] gitconfig applies.
 
-Drop a file onto a panel to load it there. In the app, {help} or the ? button
-lists every keyboard shortcut.
+Drop files on the window to open them (not on Wayland). In the app, {help} or the
+? button lists every keyboard shortcut.
 
 As git's diff and merge tool:
 

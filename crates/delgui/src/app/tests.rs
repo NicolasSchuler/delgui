@@ -1,6 +1,7 @@
 //! Shared fixtures for headless window, document and comparison tests.
 
 mod accessibility;
+mod closing;
 mod columns;
 mod comparison;
 mod dialogs;
@@ -8,6 +9,7 @@ mod editor;
 mod following;
 mod font_list;
 mod git;
+mod inputs;
 mod interaction;
 mod journeys;
 mod layout;
@@ -204,8 +206,15 @@ fn render_test_pair(app: &mut App, delta: &Delta) {
     app.renders.cache.insert(app.shown, cached);
 }
 
+/// As after Compare: the pair on screen is compared, even with its panels empty.
+fn ask_for_the_pair(app: &mut App) {
+    let (a, b) = app.pair();
+    app.asked = Some(SourcePair::of(app.panels[a].id(), app.panels[b].id()));
+}
+
 /// `rows` numbered rows, rendered and cached for the shown pair.
 fn cache_long_diff(app: &mut App, rows: usize, hunks: Vec<(Hunk, Range<usize>)>) {
+    ask_for_the_pair(app);
     let text = (0..rows).map(|i| format!("row {i}\n")).collect::<String>();
     app.renders.cache.insert(app.shown, Cached {
         patch: Box::default(),
@@ -320,7 +329,6 @@ fn merging_app(base: &str, cand: &str, hunks: Vec<(Hunk, Range<usize>)>) -> App 
     app.reference = 2;
     app.shown = 1;
     app.result.building = true;
-    app.compared = true;
     let key = app.current_key();
     app.renders.cache.insert(
         1,

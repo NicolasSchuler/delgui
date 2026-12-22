@@ -36,10 +36,10 @@ use delgui_core::{Input, Line, delta::Cancel, merge};
 use egui::{Align, Color32, Frame, Key, Layout, Margin, RichText, Stroke, TextStyle, Vec2};
 
 use dialogs::Dialog;
-use document::{DocumentId, Panel, Reload};
+use document::{DocumentId, Panel, Reload, TextStamp};
 use files::{
     ReadFailure, SavedFileStamp, atomic_write, matches_snapshot, paths_refer_to_same_file,
-    read_panel_text, same_entry, saved_file_stamp,
+    read_panel_text, same_entry, save_destination, saved_file_stamp,
 };
 use follow::Following;
 use font_list::FontList;
@@ -48,7 +48,7 @@ use messages::{About, Message, Messages, Remedy};
 use navigation::Navigation;
 use preferences::{Languages, Preferences, render_context};
 pub(crate) use preferences::{Catalogs, render_options};
-use render_controller::{Cached, RenderController, RenderKey, comparison_mode};
+use render_controller::{Cached, RenderController, RenderKey, SourcePair, comparison_mode};
 #[cfg(test)]
 use render_controller::{describe_render_failure, render_job};
 use result::{NotTaken, ResultState};
@@ -185,6 +185,10 @@ const VIEW_OVERRIDES_GITCONFIG: &str =
 /// the two controls that need a free slot give the same reason for lacking one.
 const PANELS_FULL: &str = "All six panels are in use";
 
+/// Why a drop without a position has nowhere to go: the panels are full, and the
+/// one on screen is the result, which no file may replace.
+const NO_PANEL_CHOSEN: &str = "All six panels are in use. Select the tab of the one to replace, then drop again.";
+
 /// Why Wrap is disabled in one column: delta wraps side by side only.
 const ONE_COLUMN_NEVER_WRAPS: &str =
     "Wrap works side by side only. In one column, scroll sideways to read a long line.";
@@ -301,13 +305,39 @@ fn features_gone_notice(gone: &[&String]) -> Option<String> {
     }
 }
 
-/// What a drop says when it holds more files than there are panels after the
-/// one it landed on.
-fn drop_too_large_notice(files: usize, slots: usize) -> String {
+/// Files over the window that have not been dropped yet.
+struct Drag {
+    /// The panels they would go into.
+    targets: Vec<usize>,
+    /// The same in words, if the pointer has no say in it.
+    caption: Option<String>,
+}
+
+/// Where the pointer is while files are dragged or dropped, if anything says so.
+fn drag_position(ctx: &egui::Context) -> Option<egui::Pos2> {
+    let by_desktop = desktop::dragging_at().map(|at| (at.to_vec2() / ctx.zoom_factor()).to_pos2());
+    by_desktop.or_else(|| ctx.input(|i| i.pointer.latest_pos()))
+}
+
+/// What a drop says when it holds more files than there are panels for them.
+/// `aimed` if it had a position, so that another one would help.
+fn drop_too_large_notice(files: usize, slots: usize, aimed: bool) -> String {
     format!(
-        "This drop has {files} files but only {slots} available panel slot{}. Nothing was loaded; drop fewer files or start at an earlier panel.",
+        "This drop has {files} files but only {slots} available panel slot{}. Nothing was loaded; drop fewer files{}.",
         if slots == 1 { "" } else { "s" },
+        if aimed { " or start at an earlier panel" } else { "" },
     )
+}
+
+/// Where a drop would go, for a desktop on which the pointer cannot choose.
+fn drop_caption(files: usize, targets: &[usize]) -> String {
+    let letters: Vec<String> = targets.iter().map(|i| title(*i).to_string()).collect();
+    match letters.as_slice() {
+        [] => NO_PANEL_CHOSEN.to_owned(),
+        _ if letters.len() < files => format!("There is room for {} of these {files} files", letters.len()),
+        [first @ .., last] if !first.is_empty() => format!("Drop to open in panels {} and {last}", first.join(", ")),
+        one => format!("Drop to open in panel {}", one.concat()),
+    }
 }
 
 /// A notify backend error can name the watched file, its sibling, or the
@@ -476,9 +506,9 @@ pub struct App {
     /// Rects of the panels, recorded during layout so a dropped file can be
     /// routed to whichever one it landed on.
     panel_rects: Vec<egui::Rect>,
-    /// True once the user has asked for a diff at least once. Until then the
-    /// app shows guidance instead of running delta over two empty buffers.
-    compared: bool,
+    /// The pair that Compare was last pressed for. It is compared even while one
+    /// of its panels is empty, see [`Self::compares`].
+    asked: Option<SourcePair>,
     /// Bumped when rendering configuration or panel topology changes. Individual
     /// content changes use `Panel::revision`, so an unrelated panel does not
     /// invalidate the pair on screen.
@@ -542,6 +572,9 @@ pub struct App {
     flash: Option<(String, Instant)>,
     /// Separate from `flash` so "Diff copied" never appears in the result band.
     diff_flash: Option<Instant>,
+    /// Why the shortcut just pressed did nothing, for a moment and over the diff. A
+    /// button without a use is disabled and says so when pointed at. A key cannot.
+    key_note: Option<(String, f64)>,
     last_window_title: Option<String>,
     /// Where the preferences are kept, and this session's own view of them as
     /// of its last save -- or as loaded, before the first. Together they are
@@ -665,11 +698,6 @@ impl App {
             messages.report(About::Open(panels[0].id()), Tone::Error, text, None);
         }
         let mergetool = mergetool.map(MergeSession::open);
-        // An explicitly opened empty file is still an input. Only untouched
-        // paste slots wait for the first comparison request -- and a side that
-        // is not text has nothing to compare at all.
-        let compared = !mergetool_load_failed
-            && panels.iter().take(2).all(|p| !p.is_empty() && p.not_text.is_none());
         let installed = (settings.font_set(DEFAULT_TAB_WIDTH), settings.ui_pt, settings.mono_pt);
         if paste_skipped {
             let text = "The clipboard held no text, so --paste was skipped.";
@@ -726,7 +754,7 @@ impl App {
             hotkey,
             pending_panel_pastes: Vec::new(),
             panel_rects: Vec::new(),
-            compared,
+            asked: None,
             revision: 0,
             result: ResultState::default(),
             baseline_before_result: None,
@@ -751,6 +779,7 @@ impl App {
             above_diff: 0.0,
             flash: None,
             diff_flash: None,
+            key_note: None,
             last_window_title: None,
             settings_file,
             last_saved,
@@ -932,7 +961,8 @@ impl App {
     /// edit queued behind seconds of delta whose output `poll` then discarded.
     fn schedule(&mut self, ctx: &egui::Context) {
         self.normalize();
-        if !self.compared {
+        if !self.compares() {
+            self.renders.requested = false;
             return;
         }
         let key = self.current_key();
@@ -991,7 +1021,7 @@ impl App {
         // transient delta error cannot spin. Compare is the explicit retry
         // path, so it must be allowed to try that same key exactly once.
         self.renders.forget_failure();
-        self.compared = true;
+        self.asked = Some(SourcePair::of(self.panels[reference].id(), self.panels[shown].id()));
         self.pending_edit = None;
         self.renders.requested = true;
         self.schedule(ctx);
@@ -1010,7 +1040,9 @@ impl App {
     fn shown_diff(&self) -> Option<&Cached> {
         let (reference, shown) = self.pair();
         self.renders.cache.get(&shown).filter(|cached| {
-            cached.key.reference == reference
+            // What a panel held before it was emptied is no diff of the pair.
+            self.compares()
+                && cached.key.reference == reference
                 && cached.key.shown == shown
                 && cached.key.baseline.0 == self.panels[reference].id()
                 && cached.key.candidate.0 == self.panels[shown].id()
@@ -1060,6 +1092,20 @@ impl App {
         [reference, shown].into_iter().find_map(|i| self.panels[i].not_text.as_deref())
     }
 
+    /// Whether there is a pair to compare: both panels hold something, however it
+    /// got there. A file with nothing in it counts, and so does an empty result. An
+    /// empty panel is still waiting for its text, unless Compare was pressed.
+    fn compares(&self) -> bool {
+        let (a, b) = self.pair();
+        let (a, b) = (&self.panels[a], &self.panels[b]);
+        // Without all of its files, two of Git's are not the conflict. A file opened
+        // by hand can still be compared.
+        if self.mergetool_load_failed && a.version_of.is_some() && b.version_of.is_some() {
+            return false;
+        }
+        (!a.is_empty() && !b.is_empty()) || self.asked == Some(SourcePair::of(a.id(), b.id()))
+    }
+
     /// Whether the pair on screen is compared again without being asked.
     fn auto_renders(&self) -> bool {
         let (a, b) = self.pair();
@@ -1104,6 +1150,9 @@ impl App {
 
     // ---- panel management ------------------------------------------------
 
+    /// Whether a panel holds a text that has no file with the same contents. Clear,
+    /// Remove and Replace ask about any of it, because one click loses the text and
+    /// the window goes on.
     fn panel_has_unsaved_content(&self, i: usize) -> bool {
         self.panels.get(i).is_some_and(|panel| {
             if panel.result {
@@ -1117,9 +1166,21 @@ impl App {
         })
     }
 
+    /// The panels that closing the window asks about: those with work made in it. A
+    /// text that was only pasted or opened closes with the window. In a merge for
+    /// Git, any unsaved text counts.
     fn unsaved_panels(&self) -> Vec<usize> {
         (0..self.panels.len())
-            .filter(|&i| self.panel_has_unsaved_content(i))
+            .filter(|&i| {
+                let panel = &self.panels[i];
+                if self.mergetool.is_some() {
+                    self.panel_has_unsaved_content(i)
+                } else if panel.result {
+                    self.result.only_here(panel)
+                } else {
+                    panel.made_here()
+                }
+            })
             .collect()
     }
 
@@ -1237,16 +1298,7 @@ impl App {
     }
 
     fn paste_into_new_panel(&mut self, text: Option<String>) {
-        let Some(text) = text else {
-            let text = "The clipboard holds no text. delgui compares text; images and files \
-                        have to be dropped onto a panel instead.";
-            self.messages.report(About::Paste, Tone::Warning, text, None);
-            return;
-        };
-        if text.len() > MAX_PANEL_BYTES {
-            self.messages.too_large();
-            return;
-        }
+        let Some(text) = self.text_to_paste(text) else { return };
         let slot = match self.panels.iter().position(Panel::is_empty) {
             Some(i) => i,
             None if self.panels.len() < MAX_PANELS => {
@@ -1263,6 +1315,29 @@ impl App {
                 return;
             }
         };
+        self.fill_panel(slot, text);
+    }
+
+    /// What a panel can hold of the clipboard's text, or a message why it cannot.
+    fn text_to_paste(&mut self, text: Option<String>) -> Option<String> {
+        if text.is_none() {
+            let text = if desktop::takes_drops() {
+                "The clipboard holds no text. To open a file, drop it onto a panel or choose \
+                 Open… in the panel's ⋯ menu."
+            } else {
+                "The clipboard holds no text. To open a file, choose Open… in a panel's ⋯ menu."
+            };
+            self.messages.report(About::Paste, Tone::Warning, text, None);
+        }
+        let text = text?;
+        if text.len() > MAX_PANEL_BYTES {
+            self.messages.too_large();
+            return None;
+        }
+        Some(text)
+    }
+
+    fn fill_panel(&mut self, slot: usize, text: String) {
         self.panels[slot].replace(text);
         self.touch_panel(slot);
         self.messages.settle(&About::Paste);
@@ -1271,7 +1346,6 @@ impl App {
         }
         self.focused = slot;
         self.focus_panel = Some(slot);
-        self.compared = true;
     }
 
     // ---- building a result -----------------------------------------------
@@ -1298,13 +1372,12 @@ impl App {
                 return;
             }
         };
-        let (text, language) = match seed {
-            Some(i) => (self.panels[i].text.clone(), self.panels[i].language.clone()),
-            None => (String::new(), None),
+        let (text, language, made_here) = match seed.map(|i| &self.panels[i]) {
+            Some(panel) => (panel.text.clone(), panel.language.clone(), panel.made_here()),
+            None => (String::new(), None, false),
         };
-        self.result.start(&mut self.panels[slot], text, language, self.mergetool.is_some());
+        self.result.start(&mut self.panels[slot], text, language, made_here);
         self.touch_panel(slot);
-        self.compared = true;
         self.make_result_baseline(slot);
         if let Some(i) = (0..self.panels.len())
             .find(|&i| i != slot && self.panels[i].text != self.panels[slot].text)
@@ -1398,6 +1471,17 @@ impl App {
         self.pending_edit = None;
     }
 
+    /// Someone typed, pasted or deleted in an input panel.
+    fn panel_edited(&mut self, i: usize, ctx: &egui::Context) {
+        self.panels[i].edited_by_hand();
+        let text = &self.panels[i].text;
+        let is_all = |event: &egui::Event| matches!(event, egui::Event::Paste(pasted) if pasted == text);
+        if ctx.input(|input| input.events.iter().any(is_all)) {
+            self.panels[i].came_by_paste();
+        }
+        self.touch_edit(i);
+    }
+
     fn result_edited(&mut self, i: usize) {
         self.result.typed(&mut self.panels[i]);
         self.touch_edit(i);
@@ -1445,6 +1529,7 @@ impl App {
     fn copy_result(&mut self, ctx: &egui::Context) {
         let Some(i) = self.result_panel() else { return };
         ctx.copy_text(self.panels[i].text.clone());
+        self.result.copied(&self.panels[i]);
         self.flash = Some(("Copied".into(), Instant::now()));
     }
 
@@ -1529,12 +1614,18 @@ impl App {
         let export_only = self.mergetool.as_ref().is_some_and(|tool| !same_entry(&path, &tool.merged));
         let document = self.panels[i].id();
         let about = if export_only { About::Export(document) } else { About::Save(document) };
+        // The path stays the one that was chosen, for the next save and for
+        // everything the window says about it. Only the bytes go to this file.
+        let file = match save_destination(&path, self.mergetool.as_ref().map(|tool| tool.merged.as_path())) {
+            Ok(file) => file,
+            Err(e) => return self.refuse_save(about, format!("Could not write {}: {e}.", path.display())),
+        };
         // Saving over an input would leave that panel showing text the file no
         // longer holds, and take the difference it was there to show with it.
         if let Some(j) = self.panels.iter().position(|p| {
             p.path
                 .as_ref()
-                .is_some_and(|input| paths_refer_to_same_file(input, &path))
+                .is_some_and(|input| [&path, &file].iter().any(|to| paths_refer_to_same_file(input, to)))
         }) {
             return self.refuse_save(about, format!(
                 "{} is open in panel {}. Saving over it would replace what you are comparing \
@@ -1547,7 +1638,7 @@ impl App {
             return self.refuse_save(about, refusal);
         }
 
-        match atomic_write(&path, self.panels[i].text.as_bytes()) {
+        match atomic_write(&file, self.panels[i].text.as_bytes()) {
             Ok(()) => {
                 if export_only {
                     self.flash = Some((
@@ -1570,7 +1661,10 @@ impl App {
             }
             // Reported for the same reason a failed read is: a save that
             // silently did not happen is worse than no save button at all.
-            Err(e) => self.refuse_save(about, format!("Could not write {}: {e}", path.display())),
+            Err(e) => {
+                let link = if file == path { String::new() } else { format!(", a link to {}", file.display()) };
+                self.refuse_save(about, format!("Could not write {}{link}: {e}", path.display()))
+            }
         }
     }
 
@@ -1686,7 +1780,6 @@ impl App {
                 self.renders.cache.remove(&i);
                 self.touch_panel(i);
                 self.messages.settle(&About::Placing);
-                self.compared = true;
                 self.focused = i;
                 self.focus_panel = Some(i);
                 if i != self.reference {
@@ -1695,6 +1788,13 @@ impl App {
             }
             Err(e) => self.messages.report(About::Open(self.panels[i].id()), Tone::Error, e, None),
         }
+    }
+
+    /// Where a file goes that is opened by shortcut: into the panel you are in if it
+    /// is empty, or else the first empty one. A full window replaces the candidate.
+    fn panel_for_opening(&self) -> usize {
+        let empty = |i: &usize| self.panels.get(*i).is_some_and(Panel::is_empty);
+        Some(self.focused).filter(empty).or_else(|| (0..self.panels.len()).find(empty)).unwrap_or(self.shown)
     }
 
     fn choose_file_for_panel(&mut self, i: usize) {
@@ -1794,22 +1894,38 @@ impl App {
         }
     }
 
-    /// Panels a drop would land in, in order. Empty means the pointer is not
-    /// over a panel, and the drop is refused rather than guessed at.
-    fn drop_targets(&self, ctx: &egui::Context, count: usize) -> Vec<usize> {
-        let pos = ctx.input(|i| i.pointer.latest_pos());
-        let Some(first) = pos.and_then(|p| self.panel_rects.iter().position(|r| r.contains(p)))
-        else {
-            return Vec::new();
-        };
+    /// Panels a drop would land in, in order. Empty means that there is none, and
+    /// the drop is refused rather than guessed at.
+    ///
+    /// Not every desktop says where the pointer is (`at`). Then empty panels are
+    /// filled first and new ones added for the rest. The candidate makes room only
+    /// if no panel is empty or the window is full, and the baseline never does.
+    /// Several files dropped on an empty pair fill it from A wherever they land:
+    /// from B on, there would be no baseline.
+    fn drop_targets(&self, at: Option<egui::Pos2>, count: usize) -> Vec<usize> {
+        let empty = |i: &usize| self.panels.get(*i).is_some_and(Panel::is_empty);
         // The result is skipped rather than counted: its rect is `NOTHING` so a
         // drop cannot start on it, but a run of files dropped on an earlier
         // panel would otherwise spill into it and overwrite the merge.
-        (first..)
-            .take_while(|i| *i < MAX_PANELS.max(self.panels.len()))
-            .filter(|i| self.panels.get(*i).is_none_or(|p| !p.result))
-            .take(count)
-            .collect()
+        let input = |i: &usize| self.panels.get(*i).is_none_or(|p| !p.result);
+        let mut targets: Vec<usize> = match at {
+            Some(at) if count == 1 || !empty(&0) || !empty(&1) => {
+                let Some(first) = self.panel_rects.iter().position(|r| r.contains(at)) else { return Vec::new() };
+                (first..MAX_PANELS.max(self.panels.len())).filter(input).collect()
+            }
+            _ => {
+                let new = self.panels.len()..MAX_PANELS;
+                let free: Vec<usize> = (0..self.panels.len()).filter(empty).collect();
+                let candidate = Some(self.shown).filter(|i| input(i) && !empty(i));
+                if free.is_empty() {
+                    candidate.into_iter().chain(new).collect()
+                } else {
+                    free.into_iter().chain(new).chain(candidate).collect()
+                }
+            }
+        };
+        targets.truncate(count);
+        targets
     }
 
     /// Route dropped files to the panels they landed on, spilling into the
@@ -1828,13 +1944,15 @@ impl App {
         if files.is_empty() {
             return;
         }
-        let targets = self.drop_targets(ctx, files.len());
+        let at = drag_position(ctx);
+        let targets = self.drop_targets(at, files.len());
         if targets.is_empty() {
-            self.messages.report(About::Placing, Tone::Warning, "Drop files onto a panel to load them.", None);
+            let text = if at.is_some() { "Drop files onto a panel to load them." } else { NO_PANEL_CHOSEN };
+            self.messages.report(About::Placing, Tone::Warning, text, None);
             return;
         }
         if targets.len() < files.len() {
-            let text = drop_too_large_notice(files.len(), targets.len());
+            let text = drop_too_large_notice(files.len(), targets.len(), at.is_some());
             self.messages.report(About::Placing, Tone::Warning, text, None);
             return;
         }
@@ -1927,6 +2045,61 @@ impl App {
         self.navigation.move_change(count, direction);
     }
 
+    /// Why a shortcut would do nothing now, as the window says it. `None` if it does
+    /// something, or if the reason is on screen already.
+    fn why_nothing_happens(&self, action: Action, typing: bool) -> Option<String> {
+        let name = |i: usize| match self.panels.get(i) {
+            Some(panel) if panel.result => "The result".to_owned(),
+            _ => format!("Panel {}", title(i)),
+        };
+        let (reference, shown) = self.pair();
+        let holds_nothing = |i: usize| {
+            let panel = &self.panels[i];
+            panel.is_empty() || (panel.result && panel.text.is_empty())
+        };
+        let still_comparing = self.renders.in_flight().is_some() || self.pending_edit.is_some();
+        let why = match action {
+            Action::Compare if self.panels[reference].is_empty() && self.panels[shown].is_empty() => {
+                "Both panels are empty".into()
+            }
+            Action::AddPanel if self.panels.len() >= MAX_PANELS => PANELS_FULL.into(),
+            Action::RemovePanel if self.panels.len() <= 2 && holds_nothing(shown) => {
+                format!("{} is already empty", name(shown))
+            }
+            Action::ShowDiff(i) if i >= self.panels.len() => {
+                format!("There is no panel {} yet. Add one with + Panel.", title(i))
+            }
+            Action::ShowDiff(i) if i == reference => {
+                format!("{} is the baseline. The others are compared with it.", name(i))
+            }
+            Action::SwapSides if self.merging() => {
+                "The result is the baseline while you build it. Choose Stop building to swap.".into()
+            }
+            Action::ToggleWrap if !self.preferences.settings.side_by_side => ONE_COLUMN_NEVER_WRAPS.into(),
+            Action::TakeCurrentDifference if !self.merging() => {
+                "Differences are taken into a result. Choose Combine… to start one.".into()
+            }
+            Action::TakeCurrentDifference if self.is_fresh() => match self.shown_diff() {
+                Some(diff) if diff.hunks.is_empty() && diff.problem.is_none() => {
+                    format!("There is nothing left to take from panel {}", title(shown))
+                }
+                _ => return None,
+            },
+            Action::TakeCurrentDifference if still_comparing => "Still comparing. Try again in a moment.".into(),
+            Action::TakeCurrentDifference if self.shown_diff().is_some() => {
+                "The diff is out of date. Choose Compare first.".into()
+            }
+            // In an editor these two belong to the text.
+            Action::UndoTake if !typing && !self.result.can_undo() => match self.result_panel() {
+                Some(_) => self.result.undo_unavailable_reason().into(),
+                None => "Nothing to undo".into(),
+            },
+            Action::RedoTake if !typing && !self.result.can_redo() => "Nothing to redo".into(),
+            _ => return None,
+        };
+        Some(why)
+    }
+
     fn handle_keys(&mut self, ctx: &egui::Context, actions: Vec<Action>) {
         let pastes = std::mem::take(&mut self.pending_panel_pastes);
         if self.modal_active() {
@@ -1940,8 +2113,12 @@ impl App {
             if self.modal_active() {
                 break;
             }
+            self.key_note = self.why_nothing_happens(action, typing).map(|why| (why, self.now));
+            if self.key_note.is_some() {
+                continue;
+            }
             match action {
-                Action::OpenFile => self.choose_file_for_panel(self.shown),
+                Action::OpenFile => self.choose_file_for_panel(self.panel_for_opening()),
                 // One window, so quitting and closing it are the same request.
                 // Both go through `close_requested`, which is the only thing
                 // `quit_guard` can hook -- see the note on the ⌘Q binding.
@@ -1950,16 +2127,14 @@ impl App {
                 }
                 Action::Compare => self.compare_now(ctx),
                 Action::AddPanel => self.add_panel(),
-                Action::RemovePanel => {
-                    let victim = self.shown;
-                    self.request_destructive(DestructiveAction::Remove(victim));
-                }
+                // A comparison keeps its two panels, so only the text can go.
+                Action::RemovePanel => self.request_destructive(if self.panels.len() > 2 {
+                    DestructiveAction::Remove(self.shown)
+                } else {
+                    DestructiveAction::Clear(self.shown)
+                }),
                 Action::PasteIntoNewPanel => self.paste_into_new_panel(desktop::clipboard_text()),
-                Action::ShowDiff(i) => {
-                    if i < self.panels.len() && i != self.reference {
-                        self.show_candidate(i);
-                    }
-                }
+                Action::ShowDiff(i) => self.show_candidate(i),
                 Action::MakeReference => {
                     let shown = self.shown;
                     self.set_reference(shown);
@@ -1967,8 +2142,6 @@ impl App {
                 Action::SwapSides => self.swap_sides(),
                 Action::ToggleSideBySide => self.flip_view(|settings| &mut settings.side_by_side),
                 Action::ToggleLineNumbers => self.flip_view(|settings| &mut settings.line_numbers),
-                // Disabled along with its button in one column.
-                Action::ToggleWrap if !self.preferences.settings.side_by_side => {}
                 Action::ToggleWrap => self.flip_view(|settings| &mut settings.wrap),
                 Action::ToggleSettings => self.set_settings_open(!self.show_settings, ctx),
                 Action::ToggleHelp => self.toggle_help(),
@@ -2000,7 +2173,7 @@ impl App {
                 }
                 Action::TakeCurrentDifference => {
                     let hunk_count = self.shown_diff().map_or(0, |cached| cached.hunks.len());
-                    if self.merging() && self.is_fresh() && hunk_count > 0 {
+                    if hunk_count > 0 {
                         self.take_hunk(self.navigation.hunk_cursor.min(hunk_count - 1), ctx);
                     }
                 }
@@ -2414,26 +2587,35 @@ impl App {
 
     // ---- settings --------------------------------------------------------
 
+    /// What is being dragged over the window, if a drop would be accepted now.
+    fn drag(&self, ctx: &egui::Context) -> Option<Drag> {
+        let files = ctx.input(|i| i.raw.hovered_files.len());
+        if files == 0 || self.modal_active() {
+            return None;
+        }
+        let at = drag_position(ctx);
+        let targets = self.drop_targets(at, files);
+        // Said as well as outlined: a panel that is yet to be added has no outline.
+        let caption = at.is_none().then(|| drop_caption(files, &targets));
+        Some(Drag { targets, caption })
+    }
+
     /// Outline every panel a drop would land in -- all of them, not just the
     /// one under the cursor, since dropping three files writes three panels.
     fn draw_drop_hint(&self, ctx: &egui::Context, ui: &egui::Ui) {
-        if self.modal_active() {
-            return;
-        }
-        let hovering = ctx.input(|i| i.raw.hovered_files.len());
-        if hovering == 0 {
-            return;
-        }
+        let Some(Drag { targets, caption }) = self.drag(ctx) else { return };
         let t = Tokens::of(ctx.theme());
-        for i in self.drop_targets(ctx, hovering) {
-            if let Some(rect) = self.panel_rects.get(i) {
-                ui.painter().rect_stroke(
-                    *rect,
-                    radius::CARD,
-                    Stroke::new(2.0, t.accent_hover),
-                    egui::StrokeKind::Inside,
-                );
-            }
+        for rect in targets.iter().filter_map(|i| self.panel_rects.get(*i)) {
+            ui.painter().rect_stroke(
+                *rect,
+                radius::CARD,
+                Stroke::new(2.0, t.accent_hover),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if caption.is_none() {
+            // A drag can move on without an event for the window.
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
 

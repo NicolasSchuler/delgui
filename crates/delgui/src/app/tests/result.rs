@@ -1,4 +1,6 @@
-use super::window::{click, file, open, plain, texts};
+use egui::Modifiers;
+
+use super::window::{click, file, open, plain, press, says, texts};
 use super::*;
 
 #[test]
@@ -252,7 +254,7 @@ fn a_dirty_empty_result_is_still_unsaved() {
     let result = app.result_panel().unwrap();
     app.panels[result].dirty = true;
     assert!(app.panels[result].text.is_empty());
-    assert!(app.unsaved_panels().contains(&result));
+    assert!(app.panel_has_unsaved_content(result));
 }
 
 #[test]
@@ -363,7 +365,7 @@ fn an_externally_replaced_result_is_not_reported_saved_and_guards_close() {
     let result = app.result_panel().unwrap();
     app.panels[result].saved_to = Some(path.clone());
     app.panels[result].text = "delgui result\n".into();
-    app.panels[result].dirty = true;
+    app.result_edited(result);
     assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
 
     std::fs::write(&path, "external replacement\n").unwrap();
@@ -411,7 +413,7 @@ fn a_deleted_result_destination_is_unsaved_and_guards_close() {
     let result = app.result_panel().unwrap();
     app.panels[result].saved_to = Some(path.clone());
     app.panels[result].text = "only in delgui now\n".into();
-    app.panels[result].dirty = true;
+    app.result_edited(result);
     assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
 
     std::fs::remove_file(&path).unwrap();
@@ -475,6 +477,105 @@ fn saving_over_a_hard_link_to_an_input_is_refused() {
     assert!(matches!(app.save_result(SaveAction::Save), SaveOutcome::Refused(_)));
     assert_eq!(std::fs::read_to_string(&input).unwrap(), "input\n");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn saving_to_a_link_writes_the_file_it_leads_to_and_keeps_the_link() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let files = vec![file(dir.path(), "a.txt", "one\ntwo\n"), file(dir.path(), "b.txt", "ONE\ntwo\n")];
+    let (real, links) = (dir.path().join("notes.txt"), dir.path().join("links"));
+    std::fs::create_dir(&links).unwrap();
+    symlink(&real, links.join("absolute")).unwrap();
+    symlink("../notes.txt", links.join("relative")).unwrap();
+    symlink("relative", links.join("chained")).unwrap();
+    for name in ["absolute", "relative", "chained"] {
+        for exists in [true, false] {
+            let case = format!("{name}, exists: {exists}");
+            if exists {
+                std::fs::write(&real, "old\n").unwrap();
+                std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+            } else {
+                std::fs::remove_file(&real).unwrap();
+            }
+            let link = links.join(name);
+            let target = link.read_link().unwrap();
+            let launch = Launch { files: files.clone(), combine: true, ..Launch::default() };
+            let mut window = open(plain(), launch);
+            desktop::answers::next_path(&link);
+            press(&mut window, Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
+            assert_eq!(std::fs::read_to_string(&real).ok().as_deref(), Some("one\ntwo\n"), "{case}");
+            assert!(says(&window, &link.display().to_string()), "{case}: the window does not name the file that was chosen");
+
+            // The next save knows the path, and it still is a link.
+            click(&mut window, "Use B's version at line 1");
+            press(&mut window, Modifiers::COMMAND, Key::S);
+            assert_eq!(std::fs::read_to_string(&real).unwrap(), "ONE\ntwo\n", "{case}");
+            assert_eq!(link.read_link().ok(), Some(target), "{case}: the link was replaced");
+            if exists {
+                assert_eq!(real.metadata().unwrap().permissions().mode() & 0o777, 0o640, "{case}");
+            }
+            let left = |dir: &Path| std::fs::read_dir(dir).unwrap().count();
+            assert_eq!((left(dir.path()), left(&links)), (4, 3), "{case}: something was left behind");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_that_leads_back_to_itself_cannot_be_saved_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = vec![file(dir.path(), "a.txt", "one\n"), file(dir.path(), "b.txt", "two\n")];
+    let link = dir.path().join("circle");
+    std::os::unix::fs::symlink("circle", &link).unwrap();
+    let mut window = open(plain(), Launch { files, combine: true, ..Launch::default() });
+    desktop::answers::next_path(&link);
+    press(&mut window, Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
+    let reason = format!("Could not write {}: it is a link that leads back to itself.", link.display());
+    assert!(says(&window, &reason), "{:?}", said(window.state_mut()));
+    assert!(link.is_symlink());
+}
+
+/// The reason is about the file behind the link, which nobody has named so far.
+#[cfg(unix)]
+#[test]
+fn a_link_into_a_missing_folder_is_reported_with_the_file_it_leads_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = vec![file(dir.path(), "a.txt", "one\n"), file(dir.path(), "b.txt", "two\n")];
+    let (link, behind) = (dir.path().join("link"), dir.path().join("missing/notes.txt"));
+    std::os::unix::fs::symlink("missing/notes.txt", &link).unwrap();
+    let mut window = open(plain(), Launch { files, combine: true, ..Launch::default() });
+    desktop::answers::next_path(&link);
+    press(&mut window, Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
+    let reason = format!("Could not write {}, a link to {}: ", link.display(), behind.display());
+    assert!(says(&window, &reason), "{:?}", said(window.state_mut()));
+    assert!(link.is_symlink() && !behind.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_to_an_input_is_refused_like_the_input_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (file(dir.path(), "a.txt", "one\n"), file(dir.path(), "b.txt", "two\n"));
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&b, &link).unwrap();
+    for opened in [&b, &link] {
+        let files = vec![a.clone(), opened.clone()];
+        let mut window = open(plain(), Launch { files, combine: true, ..Launch::default() });
+        // Also while the input is missing: the save would create it with other text.
+        for contents in [Some("two\n"), None] {
+            if contents.is_none() {
+                std::fs::remove_file(&b).unwrap();
+            }
+            desktop::answers::next_path(&link);
+            press(&mut window, Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
+            message(window.state_mut(), &format!("{} is open in panel B", link.display()));
+            assert_eq!(std::fs::read_to_string(&b).ok().as_deref(), contents);
+            assert!(link.is_symlink());
+        }
+        std::fs::write(&b, "two\n").unwrap();
+    }
 }
 
 #[test]

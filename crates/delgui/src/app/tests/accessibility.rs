@@ -10,8 +10,14 @@ fn window_with(bytes: usize, reader: bool) -> (App, egui::Context, egui::Rect) {
     if !reader {
         ctx.disable_accesskit();
     }
-    for _ in 0..3 {
+    // The two are compared at once, and what that shows changes the window.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut at_rest = 0;
+    while at_rest < 3 {
+        assert!(Instant::now() < deadline, "the comparison never ended");
         drawn_frame(&mut app, &ctx, screen_input(screen));
+        at_rest = if app.renders.in_flight().is_some() { 0 } else { at_rest + 1 };
+        std::thread::sleep(Duration::from_millis(1));
     }
     (app, ctx, screen)
 }

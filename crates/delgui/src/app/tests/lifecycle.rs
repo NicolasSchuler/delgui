@@ -4,7 +4,7 @@ use super::*;
 #[test]
 fn application_quit_reaches_the_close_guard_once_even_while_minimized() {
     let mut app = test_app();
-    app.panels[0].replace("unsaved".into());
+    app.panels[0].text = "unsaved".into();
     let (ctx, screen) = modal_test_context();
     let mut frame = eframe::Frame::_new_kittest();
     crate::menu::connect(&ctx);
@@ -229,7 +229,7 @@ fn answering_a_held_hidden_close_closes_the_window() {
                     let result = app.result_panel().unwrap();
                     assert_eq!(app.save_result_to(result, saved.clone(), SaveAction::SaveAs), SaveOutcome::Saved);
                     app.panels[result].text = "edited after saving\n".into();
-                    app.panels[result].dirty = true;
+                    app.result_edited(result);
                     (app, None)
                 }
                 _ => {

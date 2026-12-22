@@ -2,7 +2,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
@@ -130,6 +130,32 @@ pub(super) fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
         }
     }
     false
+}
+
+/// The file that saving to `path` has to replace: the one its symbolic links lead
+/// to, even if nothing is there yet. Replacing the link instead would leave that
+/// file with its old text.
+///
+/// `merged` is the file Git waits for, and an exception. Saving to it replaces the
+/// entry itself, link or not. So does an export to a link that leads there: a copy
+/// must not reach Git's file.
+///
+/// # Errors
+///
+/// Fails if the links lead in a circle.
+pub(super) fn save_destination(path: &Path, merged: Option<&Path>) -> io::Result<PathBuf> {
+    // As many as Linux follows.
+    const LINKS: usize = 40;
+    let mut file = path.to_owned();
+    for _ in 0..=LINKS {
+        if merged.is_some_and(|merged| same_entry(&file, merged) || paths_refer_to_same_file(&file, merged)) {
+            return Ok(path.to_owned());
+        }
+        let Ok(target) = file.read_link() else { return Ok(file) };
+        // A relative one starts from the folder of its link.
+        file = file.parent().unwrap_or(Path::new("")).join(target);
+    }
+    Err(io::Error::other("it is a link that leads back to itself"))
 }
 
 static SAVE_NONCE: AtomicU64 = AtomicU64::new(0);
