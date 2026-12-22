@@ -3,9 +3,9 @@
 **New to delgui?** [Install the app](install.md), then [compare two pieces of text](guide.md).
 The example includes both snippets.
 
-> Run `delgui --version` to check your build. These pages cover **0.3.1** (and `main`).
-> Still on 0.2.0? See [what’s different](install.md#which-instructions-match-my-version)
-> and the [0.2.0 reference](https://github.com/NicolasSchuler/delgui/blob/v0.2.0/docs/reference.md).
+> These pages describe the delgui they come with. The online manual follows `main`, which
+> can be ahead of your copy. `delgui --version` prints your version, and
+> [the tag of that version](https://github.com/NicolasSchuler/delgui/tags) holds its pages.
 
 ## Compare text and files
 

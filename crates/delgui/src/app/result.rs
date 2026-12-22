@@ -3,9 +3,18 @@
 
 use std::collections::VecDeque;
 
-use delgui_core::merge::{self, Hunk};
+use delgui_core::merge::{self, Hunk, Side};
 
-use super::{DocumentId, MAX_PANEL_BYTES, Panel, UNDO_BYTES, UNDO_DEPTH, panel_limit_notice};
+use super::{DocumentId, MAX_PANEL_BYTES, Panel, TextStamp, UNDO_BYTES, UNDO_DEPTH};
+
+/// Why a difference was not written into the result.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum NotTaken {
+    /// It no longer describes what the panels hold.
+    Outdated,
+    /// The result would be larger than a panel may be.
+    TooLarge,
+}
 
 struct Take {
     document: DocumentId,
@@ -19,11 +28,38 @@ impl Take {
     }
 }
 
+/// What a result was started from.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Start {
+    #[default]
+    Nothing,
+    /// This version of a panel. What a take does is told by it for as long as
+    /// a panel still holds that version.
+    Panel(DocumentId, u64),
+    /// What Git merges by itself.
+    Merge,
+}
+
+/// What a result begins with, which is nothing by default.
+#[derive(Default)]
+pub(super) struct Beginning {
+    pub(super) text: String,
+    pub(super) language: Option<String>,
+    pub(super) start: Start,
+    /// Someone typed or edited that text here, so the result can be the last to hold it.
+    pub(super) made_here: bool,
+}
+
 #[derive(Default)]
 pub(super) struct ResultState {
     pub(super) building: bool,
-    seed: Option<String>,
+    pub(super) start: Start,
+    /// The text it was started from.
+    seed: Option<TextStamp>,
+    seed_made_here: bool,
     matches_seed: bool,
+    /// The text that **Copy** put on the clipboard, until the result changes.
+    copied: Option<TextStamp>,
     undo: VecDeque<Take>,
     redo: Vec<Take>,
     undo_bytes: usize,
@@ -31,11 +67,14 @@ pub(super) struct ResultState {
 }
 
 impl ResultState {
-    pub(super) fn start(&mut self, panel: &mut Panel, text: String, language: Option<String>, git: bool) {
+    pub(super) fn start(&mut self, panel: &mut Panel, beginning: Beginning) {
+        let Beginning { text, language, start, made_here } = beginning;
         *self = Self {
             building: true,
-            seed: git.then(|| text.clone()),
-            matches_seed: git,
+            start,
+            seed: Some(TextStamp::of(&text)),
+            seed_made_here: made_here,
+            matches_seed: true,
             ..Self::default()
         };
         panel.replace(text);
@@ -44,16 +83,50 @@ impl ResultState {
         panel.language = language;
     }
 
+    /// Another panel was read again, compared again or edited. If it still has the text
+    /// that the result was started from, or has it back, it is what a take is told by.
+    pub(super) fn recognise(&mut self, panel: &Panel) {
+        if let Start::Panel(id, revision) = &mut self.start
+            && id.source() == panel.id().source()
+            && self.seed.is_some_and(|seed| seed.matches(&panel.text))
+        {
+            (*id, *revision) = panel.version();
+        }
+    }
+
     pub(super) fn changed(&mut self, panel: &Panel) {
-        self.matches_seed = self.seed.as_deref() == Some(panel.text.as_str());
+        self.matches_seed = self.seed.is_some_and(|seed| seed.matches(&panel.text));
+        // For good, even if the next change brings the copied text back.
+        self.copied = self.copied.filter(|copied| copied.matches(&panel.text));
     }
 
-    pub(super) fn untouched(&self) -> bool {
-        self.matches_seed && self.undo.is_empty()
+    /// **Copy** put all of the text on the clipboard.
+    pub(super) fn copied(&mut self, panel: &Panel) {
+        self.copied = Some(TextStamp::of(&panel.text));
     }
 
-    pub(super) fn needs_confirmation(&self, panel: &Panel) -> bool {
-        panel.saved_to.is_none() && self.undo.is_empty() && self.seed.as_deref() == Some(&panel.text)
+    /// Another clipboard write happened inside delgui: withdraw the safety
+    /// credit for the result unless the clipboard still holds the same text.
+    pub(super) fn clipboard_replaced(&mut self, copied: Option<TextStamp>) {
+        if self.copied.is_some() && self.copied != copied {
+            self.copied = None;
+        }
+    }
+
+    /// Whether the result holds work that no file has: a difference was taken or something
+    /// typed, and it was not saved since. A save counts while the file still holds it.
+    pub(super) fn made_here(&self, panel: &Panel) -> bool {
+        let saved = panel.saved_to.as_deref().is_some_and(|path| panel.saved_at(path));
+        // After a save, going back to the beginning is a change: the file has another version.
+        let as_started = self.matches_seed && !self.seed_made_here && panel.saved_to.is_none();
+        !as_started && !saved
+    }
+
+    /// Whether that work is nowhere else, which is what closing the window asks about.
+    /// Copy counts until the result changes. A merge for Git is asked about by a
+    /// stricter rule, `App::unsaved_panels`.
+    pub(super) fn only_here(&self, panel: &Panel) -> bool {
+        self.made_here(panel) && self.copied.is_none()
     }
 
     pub(super) fn replace_text(&mut self, panel: &mut Panel, text: String) {
@@ -63,7 +136,7 @@ impl ResultState {
 
     fn mark_dirty(panel: &mut Panel) {
         panel.resniff();
-        panel.dirty = true;
+        panel.dirty = panel.saved_snapshot.as_deref() != Some(panel.text.as_str());
         panel.edited = panel.path.is_some();
     }
 
@@ -84,14 +157,19 @@ impl ResultState {
         self.cleared_by_edit = false;
     }
 
-    pub(super) fn take(&mut self, panel: &Panel, candidate: &Panel, hunk: &Hunk) -> Result<String, String> {
-        let Some(text) = merge::take(&panel.text, &candidate.text, hunk) else {
-            return Err(
-                "That difference no longer describes what these panels hold. Comparing again brings the list up to date.".into()
-            );
-        };
+    pub(super) fn take(&mut self, panel: &Panel, candidate: &Panel, hunk: &Hunk) -> Result<String, NotTaken> {
+        self.record(panel, merge::take(&panel.text, &candidate.text, hunk))
+    }
+
+    /// Take several differences in one step.
+    pub(super) fn take_all(&mut self, panel: &Panel, candidate: &Panel, hunks: &[Hunk]) -> Result<String, NotTaken> {
+        self.record(panel, merge::take_all(&panel.text, &[Side { text: &candidate.text, hunks }]))
+    }
+
+    fn record(&mut self, panel: &Panel, taken: Option<String>) -> Result<String, NotTaken> {
+        let text = taken.ok_or(NotTaken::Outdated)?;
         if text.len() > MAX_PANEL_BYTES {
-            return Err(panel_limit_notice());
+            return Err(NotTaken::TooLarge);
         }
         let entry = Take { document: panel.id(), before: panel.text.clone(), after: text.clone() };
         self.undo_bytes += entry.bytes();
@@ -109,7 +187,6 @@ impl ResultState {
         !self.undo.is_empty()
     }
 
-    #[cfg(test)]
     pub(super) fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }

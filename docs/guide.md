@@ -26,18 +26,18 @@ retries=5
 log_level=info
 ```
 
-Click **Compare**. The timeout increases from 30 to 45 seconds. The retry limit also changes,
-from 2 to 5. Depending on your settings, Git may group both changes into a single block.
+The diff appears as soon as both panels hold text. The timeout increases from 30 to 45 seconds and
+the retry limit from 2 to 5. The differences are close together, so the counter reads **1 of 1** and
+**2 differences in 1 block**.
 
 ## Keep only the longer timeout
 
-1. Click **Combine…** and choose **A** as your starting point.
-2. Select **B** if needed. If the timeout has its own **Use B's version** button, click it.
-   If one button covers both changes, edit `timeout_seconds` to `45` in the result instead.
-   Some Git settings can group the changes in delgui 0.2.0.
+1. Click **Combine…** and choose **A · Pasted text** as your starting point. Each change now
+   has its own **Use B's version** button.
+2. Click the button above `timeout_seconds`.
 3. Check the result. It should contain `timeout_seconds=45` and `retries=2`.
 
-> **One difference left?** That’s expected. The result still differs from B because you kept
+> **One change left?** That’s expected. The result still differs from B because you kept
 > A’s retry limit. You can finish with a difference still on screen.
 
 <a href="images/tutorial-light.png" title="Open the screenshot at full size"><picture>
@@ -51,7 +51,7 @@ In the **result** panel, choose **Copy** for the clipboard or **Save…** to cre
 ## A five-minute tour
 
 To try the same controls on files, [open the two example Rust files](comparing.md#try-the-example-files).
-You’ll see how to step through four changes, find a name and swap the two sides.
+You’ll see how to step through four differences, find a name and swap the two sides.
 
 ## Where next?
 

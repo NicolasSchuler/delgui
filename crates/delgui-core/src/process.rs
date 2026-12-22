@@ -5,7 +5,6 @@
 
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -37,6 +36,15 @@ pub const PROCESS_LIMITS: ProcessLimits = ProcessLimits {
 /// Eight seconds a megabyte gives that patch about 70 s, over twice the worst
 /// time seen, while a 50 KB patch gets 15.4 s where it had 15 (research.md §20).
 pub const TIMEOUT_PER_MEGABYTE: Duration = Duration::from_secs(8);
+
+/// How often a run is started before its complaint about a pipe is believed.
+///
+/// On macOS, asking for the status of `/dev/fd/N` fails with EBADF while another
+/// process asks about the same number, although the pipe is open. Git believes
+/// that answer and gives up before it reads anything, so starting over loses
+/// nothing. Next to six processes that did nothing but ask, one run in five
+/// failed (research.md §13); five in a row is one in 3,000.
+const PIPE_ATTEMPTS: usize = 5;
 
 const INITIAL_POLL_INTERVAL: Duration = Duration::from_micros(250);
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -107,7 +115,7 @@ impl ProcessLimits {
     /// ```
     pub fn for_input(self, bytes: u64) -> Self {
         Self {
-            timeout: self.timeout + TIMEOUT_PER_MEGABYTE.mul_f64(bytes as f64 / 1e6),
+            timeout: self.timeout.saturating_add(TIMEOUT_PER_MEGABYTE.mul_f64(bytes as f64 / 1e6)),
             ..self
         }
     }
@@ -141,64 +149,40 @@ impl From<std::io::Error> for RunError {
     }
 }
 
-/// One side of a comparison.
-pub enum Input {
-    /// A real path. delta infers syntax from the right-hand filename.
-    Path(PathBuf),
-    /// An in-memory snapshot, handed to Git as a `/dev/fd/N` pipe.
-    Buffer(Vec<u8>),
-}
+/// One side of a comparison: a snapshot of its bytes, which Git reads through a
+/// `/dev/fd/N` pipe.
+///
+/// There is deliberately no way to name a file instead. Git would read it when
+/// the diff runs, by when it can hold something else, and would first send it
+/// through any filter command that a repository configures for it.
+pub struct Input(Vec<u8>);
 
 /// The pipes standing in for temp files, held together so their lifetimes are
 /// obvious: the read ends must outlive `spawn`, the write ends must outlive it
 /// by longer still, since they are what feeds the child.
 #[derive(Default)]
-struct Pipes {
+struct Pipes<'a> {
     readers: Vec<std::io::PipeReader>,
-    writers: Vec<(std::io::PipeWriter, Vec<u8>)>,
+    writers: Vec<(std::io::PipeWriter, &'a [u8])>,
 }
 
 impl Input {
-    /// The bytes Git will compare, when they are in memory.
-    ///
-    /// Merge mode requires both sides to be buffers, so that the line ranges it
-    /// splices provably describe the same text that was diffed -- a `Path` side
-    /// is re-read by git at diff time and can have changed since.
-    pub fn as_bytes(&self) -> Option<&[u8]> {
-        match self {
-            Self::Buffer(bytes) => Some(bytes),
-            Self::Path(_) => None,
-        }
+    /// A side that holds exactly these bytes.
+    pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
+        Self(bytes.into())
     }
 
-    /// How many bytes this side holds, for sizing the timeout. A path that
-    /// cannot be read counts as empty and leaves the floor: the diff is about to
-    /// fail on it anyway, and say why.
-    pub(crate) fn size(&self) -> u64 {
-        match self {
-            Self::Buffer(bytes) => bytes.len() as u64,
-            Self::Path(p) => std::fs::metadata(p).map_or(0, |m| m.len()),
-        }
+    /// The bytes Git compares.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
     }
 
-    fn as_argument(&self, pipes: &mut Pipes) -> std::io::Result<PathBuf> {
-        match self {
-            // Even after the option terminator, Git reads "-" from stdin.
-            Self::Path(p) if p.as_os_str() == "-" => Ok(PathBuf::from("./-")),
-            Self::Path(p) => Ok(p.clone()),
-            Self::Buffer(bytes) => {
-                let (reader, writer) = std::io::pipe()?;
-                let fd = reader.as_raw_fd();
-                // Rust marks its file descriptors close-on-exec; clear that so
-                // the fd survives into Git at the same number we name here.
-                if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                pipes.readers.push(reader);
-                pipes.writers.push((writer, bytes.clone()));
-                Ok(PathBuf::from(format!("/dev/fd/{fd}")))
-            }
-        }
+    fn as_argument<'a>(&'a self, pipes: &mut Pipes<'a>) -> std::io::Result<(String, i32)> {
+        let (reader, writer) = std::io::pipe()?;
+        let fd = reader.as_raw_fd();
+        pipes.readers.push(reader);
+        pipes.writers.push((writer, &self.0));
+        Ok((format!("/dev/fd/{fd}"), fd))
     }
 }
 
@@ -219,51 +203,122 @@ pub(crate) fn run_with_stdin(
     limits: ProcessLimits,
     cancel: &Cancel,
 ) -> Result<Captured, RunError> {
+    if cancel.is_cancelled() {
+        return Err(RunError::Cancelled);
+    }
     prepare_command(&mut cmd, Stdio::piped());
     let mut child = cmd.spawn()?;
     // A child can start writing before it consumes all of its input. Pump
     // concurrently and close stdin at the end of the write to signal EOF.
-    let mut stdin = child.stdin.take().expect("stdin was piped");
-    let bytes = input.to_vec();
-    let pump = std::thread::spawn(move || stdin.write_all(&bytes));
-    capture_child(child, vec![pump], Vec::new(), program, limits, Some(cancel))
+    let stdin = child.stdin.take().expect("stdin was piped");
+    capture_child(child, vec![(Box::new(stdin) as Box<dyn Write + Send>, input)], Vec::new(), program, limits, Some(cancel))
 }
 
 /// Run a command over two inputs given as arguments, keeping the pipe discipline
 /// the `/dev/fd` trick depends on.
+///
+/// `command` builds it without the two, and is called again for every one of the
+/// [`PIPE_ATTEMPTS`]. Only a run that could not look at its pipes is repeated.
 pub(crate) fn over_two_inputs(
-    mut cmd: Command,
+    command: impl Fn() -> Command,
     left: &Input,
     right: &Input,
     program: &'static str,
     limits: ProcessLimits,
-    cancel: Option<&Cancel>,
+    cancel: &Cancel,
 ) -> Result<Captured, RunError> {
-    let mut pipes = Pipes::default();
-    let left_arg = left.as_argument(&mut pipes)?;
-    let right_arg = right.as_argument(&mut pipes)?;
-    cmd.arg(left_arg).arg(right_arg);
+    let deadline = Instant::now().checked_add(limits.timeout);
+    let mut attempt = 1;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(RunError::Cancelled);
+        }
+        let remaining = match deadline {
+            Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
+                Some(left) if !left.is_zero() => left,
+                _ => return Err(RunError::TimedOut { program, after: limits.timeout }),
+            },
+            None => limits.timeout,
+        };
+        let mut pipes = Pipes::default();
+        let (left_arg, left_fd) = left.as_argument(&mut pipes)?;
+        let (right_arg, right_fd) = right.as_argument(&mut pipes)?;
+        let operands = [left_arg, right_arg];
+        let mut cmd = command();
+        cmd.args(&operands);
 
-    prepare_command(&mut cmd, Stdio::null());
-    let child = cmd.spawn()?;
+        prepare_command(&mut cmd, Stdio::null());
+        // Rust marks its pipe descriptors close-on-exec in the parent, so no
+        // unrelated child started concurrently can inherit them. Clear
+        // FD_CLOEXEC only in this child right before exec so `/dev/fd/N`
+        // survives at the exact numbers named in `operands`.
+        #[cfg(unix)]
+        // SAFETY: `pre_exec` runs between `fork` and `exec`; `fcntl` is
+        // async-signal-safe, touches no heap memory, and only clears FD_CLOEXEC
+        // on the two pipe read ends created for this child.
+        unsafe {
+            cmd.pre_exec(move || {
+                for fd in [left_fd, right_fd] {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn()?;
 
-    // Feed every in-memory panel concurrently: a pipe holds ~64 KiB, so
-    // writing them in sequence would deadlock on anything larger.
-    let pumps: Vec<_> = pipes
-        .writers
-        .into_iter()
-        .map(|(mut w, buf)| std::thread::spawn(move || w.write_all(&buf)))
-        .collect();
+        // Feed both panels concurrently: a pipe holds ~64 KiB, so
+        // writing them in sequence would deadlock on anything larger.
+        let pumps: Vec<(Box<dyn Write + Send>, &[u8])> = pipes
+            .writers
+            .into_iter()
+            .map(|(w, buf)| (Box::new(w) as Box<dyn Write + Send>, buf))
+            .collect();
 
-    // `/dev/fd/N` is resolved by name by the child at whatever moment it gets
-    // round to it. The descriptor has to still be ours for the whole run, or a
-    // concurrent render can be handed the number in the meantime.
-    //
-    // Dropped, though, and not leaked as this once did. Leaking cost two
-    // descriptors per render, and the GUI renders per keystroke -- a few
-    // minutes of typing reached the 256-descriptor ceiling a Finder-launched
-    // process gets, and everything failed from there on.
-    capture_child(child, pumps, pipes.readers, program, limits, cancel)
+        // `/dev/fd/N` is resolved by name by the child at whatever moment it gets
+        // round to it. The descriptor has to still be ours for the whole run, or a
+        // concurrent render can be handed the number in the meantime.
+        //
+        // Dropped, though, and not leaked as this once did. Leaking cost two
+        // descriptors per render, and the GUI renders per keystroke -- a few
+        // minutes of typing reached the 256-descriptor ceiling a Finder-launched
+        // process gets, and everything failed from there on.
+        let attempt_limits = ProcessLimits { timeout: remaining, ..limits };
+        let out = match capture_child(child, pumps, pipes.readers, program, attempt_limits, Some(cancel)) {
+            Ok(out) => out,
+            Err(RunError::TimedOut { program, .. }) => {
+                return Err(RunError::TimedOut { program, after: limits.timeout });
+            }
+            Err(error) => return Err(error),
+        };
+        if attempt == PIPE_ATTEMPTS || !gave_up_on_a_pipe(&out, &operands) {
+            return Ok(out);
+        }
+        attempt += 1;
+    }
+}
+
+/// Whether a child stopped because it could not look at one of its pipes.
+///
+/// Git treats that like a missing file: exit 1, no patch, and a complaint that
+/// names the path. The words around the path are Git's to change or translate.
+fn gave_up_on_a_pipe(out: &Captured, operands: &[String]) -> bool {
+    out.status.code() == Some(1)
+        && out.stdout.is_empty()
+        && operands.iter().any(|path| mentions_pipe(&out.stderr, path.as_bytes()))
+}
+
+fn mentions_pipe(stderr: &[u8], path: &[u8]) -> bool {
+    let mut rest = stderr;
+    while let Some(pos) = memchr::memmem::find(rest, path) {
+        let after = pos + path.len();
+        if !rest.get(after).is_some_and(u8::is_ascii_digit) {
+            return true;
+        }
+        rest = &rest[after..];
+    }
+    false
 }
 
 fn prepare_command(cmd: &mut Command, stdin: Stdio) {
@@ -312,7 +367,7 @@ fn read_bounded<R: Read>(
 
 fn capture_child(
     mut child: Child,
-    pumps: Vec<std::thread::JoinHandle<std::io::Result<()>>>,
+    pump_inputs: Vec<(Box<dyn Write + Send>, &[u8])>,
     inherited_readers: Vec<std::io::PipeReader>,
     program: &'static str,
     limits: ProcessLimits,
@@ -326,146 +381,177 @@ fn capture_child(
     let stderr_signal = Arc::clone(&signal);
     let stdout_wakeup = Arc::clone(&wakeup);
     let stderr_wakeup = Arc::clone(&wakeup);
-    // Stdout normally carries a patch or ANSI diff; stderr is empty unless a
-    // child complains, so avoid pre-allocating 64 KiB for it on every spawn.
-    let stdout_reader = std::thread::spawn(move || {
-        read_bounded(stdout, limits.stdout_bytes, 4 * 1024, stdout_signal, 1, stdout_wakeup)
-    });
-    let stderr_reader = std::thread::spawn(move || {
-        read_bounded(stderr, limits.stderr_bytes, 0, stderr_signal, 2, stderr_wakeup)
-    });
-
-    let started = Instant::now();
-    let mut poll_interval = INITIAL_POLL_INTERVAL;
-    let mut timed_out = false;
-    let mut cancelled = false;
-    let mut poll_error = None;
-    let status = loop {
-        let seen = *wakeup.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if signal.load(Ordering::Acquire) != 0 {
-            terminate_child(&mut child);
-            break None;
-        }
-        // Killed exactly as a timeout is, so everything below -- dropping the
-        // read ends, joining the pumps -- runs the same way. A pump blocked on a
-        // full pipe is released once no process holds a read end: the group is
-        // dead and ours are dropped next. A render spawned concurrently can
-        // have inherited one, since a `/dev/fd` read end is deliberately not
-        // close-on-exec; that holds the pump only until that child exits.
-        if cancel.is_some_and(Cancel::is_cancelled) {
-            cancelled = true;
-            terminate_child(&mut child);
-            break None;
-        }
-        if seen == 2 {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) => {}
+    std::thread::scope(|scope| {
+        let mut pumps = Vec::with_capacity(pump_inputs.len());
+        for (mut writer, bytes) in pump_inputs {
+            match std::thread::Builder::new().spawn_scoped(scope, move || writer.write_all(bytes)) {
+                Ok(handle) => pumps.push(handle),
                 Err(error) => {
-                    poll_error = Some(error);
+                    drop(inherited_readers);
                     terminate_child(&mut child);
-                    break None;
+                    return Err(RunError::Io(error));
                 }
             }
         }
-        let elapsed = started.elapsed();
-        if elapsed >= limits.timeout {
-            timed_out = true;
-            terminate_child(&mut child);
-            break None;
-        }
-        // Wake immediately when stdout or stderr closes (or hits its byte cap)
-        // instead of paying a 10 ms sleep floor on a 2 ms `git diff`; back off
-        // to 10 ms while a long render is quiet.
-        let wait = poll_interval.min(limits.timeout - elapsed);
-        let guard = wakeup.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if *guard == seen {
-            let (guard, _) = wakeup
-                .1
-                .wait_timeout(guard, wait)
-                .unwrap_or_else(PoisonError::into_inner);
-            if *guard != seen {
-                poll_interval = INITIAL_POLL_INTERVAL;
+        // Stdout normally carries a patch or ANSI diff; stderr is empty unless a
+        // child complains, so avoid pre-allocating 64 KiB for it on every spawn.
+        let stdout_reader = match std::thread::Builder::new().spawn_scoped(scope, move || {
+            read_bounded(stdout, limits.stdout_bytes, 4 * 1024, stdout_signal, 1, stdout_wakeup)
+        }) {
+            Ok(handle) => handle,
+            Err(error) => {
+                drop(inherited_readers);
+                terminate_child(&mut child);
+                return Err(RunError::Io(error));
+            }
+        };
+        let stderr_reader = match std::thread::Builder::new().spawn_scoped(scope, move || {
+            read_bounded(stderr, limits.stderr_bytes, 0, stderr_signal, 2, stderr_wakeup)
+        }) {
+            Ok(handle) => handle,
+            Err(error) => {
+                drop(inherited_readers);
+                terminate_child(&mut child);
+                return Err(RunError::Io(error));
+            }
+        };
+
+        let started = Instant::now();
+        let mut poll_interval = INITIAL_POLL_INTERVAL;
+        let mut timed_out = false;
+        let mut cancelled = false;
+        let mut poll_error = None;
+        let status = loop {
+            let seen = *wakeup.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if signal.load(Ordering::Acquire) != 0 {
+                terminate_child(&mut child);
+                break None;
+            }
+            // Killed exactly as a timeout is, so everything below -- dropping the
+            // read ends, joining the pumps -- runs the same way. Because the read
+            // ends stay close-on-exec in the parent, no unrelated child holds them,
+            // and closing ours unblocks every pump immediately.
+            if cancel.is_some_and(Cancel::is_cancelled) {
+                cancelled = true;
+                terminate_child(&mut child);
+                break None;
+            }
+            if seen == 2 {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Some(status),
+                    Ok(None) => {}
+                    Err(error) => {
+                        poll_error = Some(error);
+                        terminate_child(&mut child);
+                        break None;
+                    }
+                }
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= limits.timeout {
+                timed_out = true;
+                terminate_child(&mut child);
+                break None;
+            }
+            // Wake immediately when stdout or stderr closes (or hits its byte cap)
+            // instead of paying a 10 ms sleep floor on a 2 ms `git diff`; back off
+            // to 10 ms while a long render is quiet.
+            let wait = poll_interval.min(limits.timeout - elapsed);
+            let guard = wakeup.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if *guard == seen {
+                let (guard, _) = wakeup
+                    .1
+                    .wait_timeout(guard, wait)
+                    .unwrap_or_else(PoisonError::into_inner);
+                if *guard != seen {
+                    poll_interval = INITIAL_POLL_INTERVAL;
+                } else {
+                    poll_interval = (poll_interval * 2).min(PROCESS_POLL_INTERVAL);
+                }
             } else {
-                poll_interval = (poll_interval * 2).min(PROCESS_POLL_INTERVAL);
+                poll_interval = INITIAL_POLL_INTERVAL;
             }
-        } else {
-            poll_interval = INITIAL_POLL_INTERVAL;
-        }
-    };
+        };
 
-    // The parent-held read ends must survive until the child exits, but must be
-    // closed before joining writers or an early-exiting child can leave those
-    // writers blocked forever.
-    drop(inherited_readers);
-    let mut input_error = None;
-    for pump in pumps {
-        match pump.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) if input_error.is_none() => input_error = Some(error),
-            Err(_) if input_error.is_none() => {
-                input_error = Some(std::io::Error::other("input pump thread panicked"));
+        // The parent-held read ends must survive until the child exits, but must be
+        // closed before joining writers or an early-exiting child can leave those
+        // writers blocked forever.
+        drop(inherited_readers);
+        let mut input_error = None;
+        for pump in pumps {
+            match pump.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) if input_error.is_none() => input_error = Some(error),
+                Err(_) if input_error.is_none() => {
+                    input_error = Some(std::io::Error::other("input pump thread panicked"));
+                }
+                Ok(Err(_)) | Err(_) => {}
             }
-            Ok(Err(_)) | Err(_) => {}
         }
-    }
 
-    let stdout = stdout_reader
-        .join()
-        .map_err(|_| RunError::Io(std::io::Error::other("stdout reader thread panicked")))?;
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| RunError::Io(std::io::Error::other("stderr reader thread panicked")))?;
+        let stdout = stdout_reader
+            .join()
+            .map_err(|_| RunError::Io(std::io::Error::other("stdout reader thread panicked")))?;
+        let stderr = stderr_reader
+            .join()
+            .map_err(|_| RunError::Io(std::io::Error::other("stderr reader thread panicked")))?;
 
-    if cancelled {
-        return Err(RunError::Cancelled);
-    }
-    if timed_out {
-        return Err(RunError::TimedOut {
-            program,
-            after: limits.timeout,
-        });
-    }
-    if let Some(error) = poll_error {
-        return Err(RunError::Io(error));
-    }
-    let stdout = match stdout {
-        StreamRead::Data(output) => output,
-        StreamRead::TooLarge => {
-            return Err(RunError::OutputTooLarge {
+        if cancelled {
+            return Err(RunError::Cancelled);
+        }
+        if timed_out {
+            return Err(RunError::TimedOut {
                 program,
-                stream: "stdout",
-                limit: limits.stdout_bytes,
+                after: limits.timeout,
             });
         }
-        StreamRead::Io(error) => return Err(RunError::Io(error)),
-    };
-    let stderr = match stderr {
-        StreamRead::Data(output) => output,
-        StreamRead::TooLarge => {
-            return Err(RunError::OutputTooLarge {
-                program,
-                stream: "stderr",
-                limit: limits.stderr_bytes,
-            });
+        if let Some(error) = poll_error {
+            return Err(RunError::Io(error));
         }
-        StreamRead::Io(error) => return Err(RunError::Io(error)),
-    };
-    Ok(Captured {
-        status: status.expect("child status is present after a normal exit"),
-        stdout,
-        stderr,
-        input_error,
+        let stdout = match stdout {
+            StreamRead::Data(output) => output,
+            StreamRead::TooLarge => {
+                return Err(RunError::OutputTooLarge {
+                    program,
+                    stream: "stdout",
+                    limit: limits.stdout_bytes,
+                });
+            }
+            StreamRead::Io(error) => return Err(RunError::Io(error)),
+        };
+        let stderr = match stderr {
+            StreamRead::Data(output) => output,
+            StreamRead::TooLarge => {
+                return Err(RunError::OutputTooLarge {
+                    program,
+                    stream: "stderr",
+                    limit: limits.stderr_bytes,
+                });
+            }
+            StreamRead::Io(error) => return Err(RunError::Io(error)),
+        };
+        Ok(Captured {
+            status: status.expect("child status is present after a normal exit"),
+            stdout,
+            stderr,
+            input_error,
+        })
     })
 }
 
 fn terminate_child(child: &mut Child) {
+    // Every child is placed in its own process group by `prepare_command`,
+    // so terminate helpers it may have launched as well as the immediate
+    // process. A negative pid addresses that group; guard against pid <= 0 so
+    // we can never signal our own process group or every process.
     #[cfg(unix)]
-    unsafe {
-        // Every child is placed in its own process group by `prepare_command`,
-        // so terminate helpers it may have launched as well as the immediate
-        // process. A negative pid addresses that group.
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    if let Ok(pid) = libc::pid_t::try_from(child.id()) && pid > 0 {
+        // SAFETY: `kill` touches no memory of ours. Under normal `SIGCHLD`
+        // handling `child` has not been waited for yet, so its pid/pgid still
+        // identifies only this process group.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -474,6 +560,7 @@ fn terminate_child(child: &mut Child) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     fn test_limits(timeout: Duration, stdout_bytes: usize) -> ProcessLimits {
         ProcessLimits {
@@ -481,6 +568,97 @@ mod tests {
             stdout_bytes,
             stderr_bytes: 1024,
         }
+    }
+
+    fn shell(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script, "sh"]);
+        command
+    }
+
+    /// Run `script` over two inputs, with their pipes as `$1` and `$2`, and
+    /// count its starts. `before` hears the number of each start, `$START`.
+    fn over_two_pipes(
+        script: &str, cancel: &Cancel, before: impl Fn(usize),
+    ) -> (Result<Captured, RunError>, usize) {
+        let starts = Cell::new(0);
+        let command = || {
+            starts.set(starts.get() + 1);
+            before(starts.get());
+            let mut command = shell(script);
+            command.env("START", starts.get().to_string());
+            command
+        };
+        let limits = test_limits(Duration::from_secs(10), 1024);
+        let out = over_two_inputs(command, &Input::new("left\n"), &Input::new("right\n"), "test child", limits, cancel);
+        (out, starts.get())
+    }
+
+    /// What Git does on macOS while another process looks at the same number in
+    /// `/dev/fd`: it names the pipe and exits 1 without having read anything.
+    #[test]
+    fn a_run_that_could_not_look_at_its_pipes_starts_over() {
+        let script = r#"[ "$START" = 3 ] && exec cat "$1" "$2"; echo "Fehler: Could not access '$2'" >&2; exit 1"#;
+        let (out, starts) = over_two_pipes(script, &Cancel::default(), |_| ());
+        let Ok(out) = out else { panic!("the third start succeeds") };
+        assert_eq!((out.stdout.as_slice(), starts), (b"left\nright\n".as_slice(), 3));
+    }
+
+    #[test]
+    fn a_pipe_that_stays_out_of_reach_is_reported_after_a_few_starts() {
+        let script = r#"echo "error: Could not access '$1' at start $START" >&2; exit 1"#;
+        let (out, starts) = over_two_pipes(script, &Cancel::default(), |_| ());
+        let Ok(out) = out else { panic!("the child itself never failed to run") };
+        assert_eq!((out.status.code(), starts), (Some(1), PIPE_ATTEMPTS));
+        assert!(String::from_utf8(out.stderr).unwrap().contains(&format!("at start {PIPE_ATTEMPTS}")));
+    }
+
+    #[test]
+    fn every_other_outcome_is_reported_after_one_start() {
+        for script in [
+            r#"echo "error: Could not access '/some/file'" >&2; exit 1"#,
+            r#"echo "fatal: could not open '$1' for reading" >&2; exit 128"#,
+            r#"echo "a patch"; echo "warning: about '$1'" >&2; exit 1"#,
+            r#"echo "warning: about '$1'" >&2"#,
+            "exit 1",
+        ] {
+            let (out, starts) = over_two_pipes(script, &Cancel::default(), |_| ());
+            assert!(out.is_ok() && starts == 1, "{starts} starts of {script}");
+        }
+    }
+
+    #[test]
+    fn a_withdrawn_run_is_not_started_again() {
+        let script = r#"echo "error: Could not access '$1'" >&2; exit 1"#;
+        let cancel = Cancel::default();
+        let (out, starts) = over_two_pipes(script, &cancel, |start| if start == 2 { cancel.cancel() });
+        assert!(matches!(out, Err(RunError::Cancelled)) && starts == 2, "{starts} starts");
+        let (out, starts) = over_two_pipes(script, &cancel, |_| ());
+        assert!(matches!(out, Err(RunError::Cancelled)) && starts == 0, "{starts} starts");
+    }
+
+    #[test]
+    fn output_may_fill_its_limit_but_not_pass_it() {
+        let limits = test_limits(Duration::from_secs(5), 8);
+        assert!(run_simple_command(shell("printf 12345678"), "test child", limits).is_ok());
+        let error = run_simple_command(shell("printf 123456789"), "test child", limits);
+        assert!(matches!(error, Err(RunError::OutputTooLarge { stream: "stdout", limit: 8, .. })));
+    }
+
+    #[test]
+    fn a_flood_of_complaints_is_stopped_like_a_flood_of_output() {
+        let limits = test_limits(Duration::from_secs(5), 1024);
+        let error = run_simple_command(shell("head -c 4096 /dev/zero >&2"), "test child", limits);
+        assert!(matches!(error, Err(RunError::OutputTooLarge { stream: "stderr", limit: 1024, .. })));
+    }
+
+    /// More than a pipe holds, so the write itself fails. The callers must hear
+    /// of it: the child has answered for only part of the input.
+    #[test]
+    fn input_that_a_successful_child_never_read_is_reported() {
+        let limits = test_limits(Duration::from_secs(5), 1024);
+        let out = run_with_stdin(shell("exit 0"), &vec![b'x'; 1_000_000], "test child", limits, &Cancel::default());
+        assert!(out.is_ok_and(|out| out.status.success() && out.input_error.is_some()));
     }
 
     #[test]
@@ -557,17 +735,15 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(25));
                 raise.cancel();
             });
-            let mut command = Command::new("sh");
-            command.args(["-c", "sleep 30"]);
-            let big = || Input::Buffer(vec![b'x'; 1_000_000]);
+            let big = || Input::new(vec![b'x'; 1_000_000]);
             let started = Instant::now();
             let result = over_two_inputs(
-                command,
+                || shell("sleep 30"),
                 &big(),
                 &big(),
                 "test child",
                 test_limits(Duration::from_secs(60), 1024),
-                Some(&cancel),
+                &cancel,
             );
             canceller.join().unwrap();
             assert!(matches!(result, Err(RunError::Cancelled)), "not reported as cancelled");

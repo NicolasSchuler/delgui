@@ -1,3 +1,6 @@
+use egui::Modifiers;
+
+use super::window::{click, file, open, plain, press, says, texts};
 use super::*;
 
 #[test]
@@ -91,7 +94,7 @@ fn a_take_that_no_longer_fits_is_refused_rather_than_guessed() {
     let mut app = merging_app("a\n", "b\n", vec![(hunk(4..6, 0..1), 0..1)]);
     app.take_hunk(0, &ctx);
     assert_eq!(app.panels[2].text, "a\n");
-    assert!(app.notice.is_some(), "and says so");
+    message(&mut app, "Compare again before taking");
 }
 
 #[test]
@@ -145,7 +148,7 @@ fn a_diverged_redo_keeps_newer_edits_and_clears_the_remaining_history() {
     assert_eq!(app.panels[2].text, "newer\n");
     assert!(app.panels[2].dirty);
     assert!(!app.result.can_undo() && !app.result.can_redo());
-    assert!(app.notice.as_deref().is_some_and(|s| s.contains("newer edits")));
+    message(&mut app, "newer edits");
 }
 
 #[test]
@@ -194,7 +197,7 @@ fn an_oversized_take_leaves_the_result_clean_and_the_previous_take_undoable() {
 
     app.take_hunk(0, &ctx);
 
-    assert_eq!(app.notice, Some(panel_limit_notice()));
+    assert_eq!(said(&mut app), [panel_limit_notice()]);
     assert_eq!(app.current_key(), key);
     assert_eq!(app.panels[2].text, full);
     assert!(!app.panels[2].dirty);
@@ -214,11 +217,7 @@ fn a_diverged_undo_entry_preserves_newer_text() {
 
     assert_eq!(app.panels[2].text, "newer\n");
     assert!(!app.result.can_undo() && !app.result.can_redo());
-    assert!(
-        app.notice
-            .as_deref()
-            .is_some_and(|n| n.contains("newer edits"))
-    );
+    message(&mut app, "newer edits");
 }
 
 /// `--paste`, the global hotkey and dropped files all fill the first empty
@@ -255,7 +254,7 @@ fn a_dirty_empty_result_is_still_unsaved() {
     let result = app.result_panel().unwrap();
     app.panels[result].dirty = true;
     assert!(app.panels[result].text.is_empty());
-    assert!(app.unsaved_panels().contains(&result));
+    assert!(app.panel_has_unsaved_content(result));
 }
 
 #[test]
@@ -267,8 +266,7 @@ fn destructive_requests_leave_unsaved_text_in_place_until_confirmed() {
     app.request_destructive(DestructiveAction::Clear(2));
 
     assert_eq!(app.panels[2].text, "pasted work\n");
-    assert!(matches!(app.destructive, Some(DestructiveAction::Clear(2))));
-    let action = app.destructive.take().unwrap();
+    let Some(Dialog::Discard { action: action @ DestructiveAction::Clear(2), .. }) = app.dialog.take() else { panic!("not asked") };
     app.apply_destructive(action);
     assert!(app.panels[2].text.is_empty());
 }
@@ -310,8 +308,8 @@ fn saving_over_an_input_panel_is_refused() {
     let mut app = merging_app("result\n", "input\n", Vec::new());
     app.panels[1].path = Some(path.clone());
     app.panels[2].saved_to = Some(path.clone());
-    app.save_result(SaveAction::Save);
-    assert!(app.error.is_some());
+    assert!(matches!(app.save_result(SaveAction::Save), SaveOutcome::Refused(_)));
+    message(&mut app, "is open in panel B");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "input\n");
     let _ = std::fs::remove_file(&path);
 }
@@ -330,7 +328,7 @@ fn a_plain_save_refuses_to_overwrite_an_external_change() {
     app.panels[result].text = "first save\n".into();
     app.panels[result].dirty = true;
 
-    assert!(app.save_result(SaveAction::Save));
+    assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
     assert_eq!(
         app.panels[result].saved_snapshot.as_deref(),
         Some("first save\n")
@@ -340,7 +338,7 @@ fn a_plain_save_refuses_to_overwrite_an_external_change() {
     app.panels[result].text = "later delgui edit\n".into();
     app.panels[result].dirty = true;
 
-    assert!(!app.save_result(SaveAction::Save));
+    assert!(matches!(app.save_result(SaveAction::Save), SaveOutcome::Refused(_)));
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         "external change\n"
@@ -350,9 +348,8 @@ fn a_plain_save_refuses_to_overwrite_an_external_change() {
         app.panels[result].saved_snapshot.as_deref(),
         Some("first save\n")
     );
-    let error = app.error.as_deref().expect("conflict explanation");
-    assert!(error.contains(&path.display().to_string()));
-    assert!(error.contains("changed outside delgui"));
+    let refusal = message(&mut app, "changed outside delgui");
+    assert!(refusal.text.contains(&path.display().to_string()), "{refusal:?}");
 
     std::fs::remove_dir_all(dir).ok();
 }
@@ -368,8 +365,8 @@ fn an_externally_replaced_result_is_not_reported_saved_and_guards_close() {
     let result = app.result_panel().unwrap();
     app.panels[result].saved_to = Some(path.clone());
     app.panels[result].text = "delgui result\n".into();
-    app.panels[result].dirty = true;
-    assert!(app.save_result(SaveAction::Save));
+    app.result_edited(result);
+    assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
 
     std::fs::write(&path, "external replacement\n").unwrap();
 
@@ -378,7 +375,7 @@ fn an_externally_replaced_result_is_not_reported_saved_and_guards_close() {
         app.result_identity_view(result).state,
         "saved file missing or changed"
     );
-    assert!(!app.save_result(SaveAction::Save));
+    assert!(matches!(app.save_result(SaveAction::Save), SaveOutcome::Refused(_)));
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         "external replacement\n"
@@ -394,7 +391,7 @@ fn an_externally_replaced_result_is_not_reported_saved_and_guards_close() {
         .events
         .push(egui::ViewportEvent::Close);
     let mut output = ctx.run_ui(input, |ctx| app.quit_guard(ctx));
-    assert!(app.quit_guard);
+    assert!(asks_to_quit(&app));
     assert!(
         output.viewport_output[&egui::ViewportId::ROOT]
             .commands
@@ -416,8 +413,8 @@ fn a_deleted_result_destination_is_unsaved_and_guards_close() {
     let result = app.result_panel().unwrap();
     app.panels[result].saved_to = Some(path.clone());
     app.panels[result].text = "only in delgui now\n".into();
-    app.panels[result].dirty = true;
-    assert!(app.save_result(SaveAction::Save));
+    app.result_edited(result);
+    assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
 
     std::fs::remove_file(&path).unwrap();
 
@@ -436,7 +433,7 @@ fn a_deleted_result_destination_is_unsaved_and_guards_close() {
         .events
         .push(egui::ViewportEvent::Close);
     let mut output = ctx.run_ui(input, |ctx| app.quit_guard(ctx));
-    assert!(app.quit_guard);
+    assert!(asks_to_quit(&app));
     assert!(
         output.viewport_output[&egui::ViewportId::ROOT]
             .commands
@@ -459,7 +456,7 @@ fn saving_over_an_input_is_refused_through_a_path_alias() {
     app.panels[1].path = Some(alias);
     app.panels[2].saved_to = Some(path.clone());
 
-    assert!(!app.save_result(SaveAction::Save));
+    assert!(matches!(app.save_result(SaveAction::Save), SaveOutcome::Refused(_)));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "input\n");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -477,9 +474,108 @@ fn saving_over_a_hard_link_to_an_input_is_refused() {
     app.panels[1].path = Some(input.clone());
     app.panels[2].saved_to = Some(alias);
 
-    assert!(!app.save_result(SaveAction::Save));
+    assert!(matches!(app.save_result(SaveAction::Save), SaveOutcome::Refused(_)));
     assert_eq!(std::fs::read_to_string(&input).unwrap(), "input\n");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn saving_to_a_link_writes_the_file_it_leads_to_and_keeps_the_link() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let files = vec![file(dir.path(), "a.txt", "one\ntwo\n"), file(dir.path(), "b.txt", "ONE\ntwo\n")];
+    let (real, links) = (dir.path().join("notes.txt"), dir.path().join("links"));
+    std::fs::create_dir(&links).unwrap();
+    symlink(&real, links.join("absolute")).unwrap();
+    symlink("../notes.txt", links.join("relative")).unwrap();
+    symlink("relative", links.join("chained")).unwrap();
+    for name in ["absolute", "relative", "chained"] {
+        for exists in [true, false] {
+            let case = format!("{name}, exists: {exists}");
+            if exists {
+                std::fs::write(&real, "old\n").unwrap();
+                std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+            } else {
+                std::fs::remove_file(&real).unwrap();
+            }
+            let link = links.join(name);
+            let target = link.read_link().unwrap();
+            let launch = Launch { files: files.clone(), combine: true, ..Launch::default() };
+            let mut window = open(plain(), launch);
+            desktop::answers::next_path(&link);
+            press(&mut window, Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
+            assert_eq!(std::fs::read_to_string(&real).ok().as_deref(), Some("one\ntwo\n"), "{case}");
+            assert!(says(&window, &link.display().to_string()), "{case}: the window does not name the file that was chosen");
+
+            // The next save knows the path, and it still is a link.
+            click(&mut window, "Use B's version at line 1");
+            press(&mut window, Modifiers::COMMAND, Key::S);
+            assert_eq!(std::fs::read_to_string(&real).unwrap(), "ONE\ntwo\n", "{case}");
+            assert_eq!(link.read_link().ok(), Some(target), "{case}: the link was replaced");
+            if exists {
+                assert_eq!(real.metadata().unwrap().permissions().mode() & 0o777, 0o640, "{case}");
+            }
+            let left = |dir: &Path| std::fs::read_dir(dir).unwrap().count();
+            assert_eq!((left(dir.path()), left(&links)), (4, 3), "{case}: something was left behind");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_that_leads_back_to_itself_cannot_be_saved_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = vec![file(dir.path(), "a.txt", "one\n"), file(dir.path(), "b.txt", "two\n")];
+    let link = dir.path().join("circle");
+    std::os::unix::fs::symlink("circle", &link).unwrap();
+    let mut window = open(plain(), Launch { files, combine: true, ..Launch::default() });
+    desktop::answers::next_path(&link);
+    press(&mut window, Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
+    let reason = format!("Could not write {}: it is a link that leads back to itself.", link.display());
+    assert!(says(&window, &reason), "{:?}", said(window.state_mut()));
+    assert!(link.is_symlink());
+}
+
+/// The reason is about the file behind the link, which nobody has named so far.
+#[cfg(unix)]
+#[test]
+fn a_link_into_a_missing_folder_is_reported_with_the_file_it_leads_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = vec![file(dir.path(), "a.txt", "one\n"), file(dir.path(), "b.txt", "two\n")];
+    let (link, behind) = (dir.path().join("link"), dir.path().join("missing/notes.txt"));
+    std::os::unix::fs::symlink("missing/notes.txt", &link).unwrap();
+    let mut window = open(plain(), Launch { files, combine: true, ..Launch::default() });
+    desktop::answers::next_path(&link);
+    press(&mut window, Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
+    let reason = format!("Could not write {}, a link to {}: ", link.display(), behind.display());
+    assert!(says(&window, &reason), "{:?}", said(window.state_mut()));
+    assert!(link.is_symlink() && !behind.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_to_an_input_is_refused_like_the_input_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (file(dir.path(), "a.txt", "one\n"), file(dir.path(), "b.txt", "two\n"));
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&b, &link).unwrap();
+    for opened in [&b, &link] {
+        let files = vec![a.clone(), opened.clone()];
+        let mut window = open(plain(), Launch { files, combine: true, ..Launch::default() });
+        // Also while the input is missing: the save would create it with other text.
+        for contents in [Some("two\n"), None] {
+            if contents.is_none() {
+                std::fs::remove_file(&b).unwrap();
+            }
+            desktop::answers::next_path(&link);
+            press(&mut window, Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
+            message(window.state_mut(), &format!("{} is open in panel B", link.display()));
+            assert_eq!(std::fs::read_to_string(&b).ok().as_deref(), contents);
+            assert!(link.is_symlink());
+        }
+        std::fs::write(&b, "two\n").unwrap();
+    }
 }
 
 #[test]
@@ -492,7 +588,7 @@ fn an_empty_result_can_be_saved_atomically() {
     app.panels[result].dirty = true;
     app.panels[result].saved_to = Some(path.clone());
 
-    assert!(app.save_result(SaveAction::Save));
+    assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
     assert_eq!(std::fs::read(&path).unwrap(), b"");
     assert!(!app.panels[result].dirty);
     let parent = path.parent().unwrap();
@@ -565,7 +661,7 @@ fn a_take_over_a_real_render_lands_on_the_candidates_lines() {
     let delta = Delta::discover().expect("this test requires `delta` on PATH");
     let ctx = egui::Context::default();
     let mut app = test_app_with_launch(delta, Settings::default(), Launch::default());
-    app.preferences.opts.inherit_gitconfig = false;
+    app.preferences.settings.inherit_gitconfig = false;
     app.panels[0].text = "fn one() {}\nfn two() {}\nfn three() {}\n".into();
     app.panels[1].text = "fn one() {}\nfn TWO() {}\nfn three() {}\n".into();
     app.start_result(Some(0));
@@ -640,6 +736,34 @@ fn disabled_undo_says_when_an_edit_cleared_the_take_history() {
     assert_eq!(app.result.undo_unavailable_reason(), "Editing the result cleared the take history");
     app.start_result(None);
     assert_eq!(app.result.undo_unavailable_reason(), "Nothing taken yet");
+}
+
+/// What was taken belongs to a text that is gone, so Undo has nothing to offer.
+#[test]
+fn clearing_a_result_ends_its_take_history() {
+    let ctx = egui::Context::default();
+    let mut app = merging_app("a\nb\n", "a\nB\n", vec![(hunk(1..2, 1..2), 0..1)]);
+    app.take_hunk(0, &ctx);
+    app.clear_panel(2);
+    assert!(!app.result.can_undo() && !app.result.can_redo());
+    assert_eq!(app.result.undo_unavailable_reason(), "Nothing taken yet");
+}
+
+/// Another text can have the same words, and is not the one that the take changed.
+#[test]
+fn a_take_is_undone_and_redone_only_in_the_text_it_was_made_in() {
+    let ctx = egui::Context::default();
+    for undone in [false, true] {
+        let mut app = merging_app("a\n", "b\n", vec![(hunk(0..1, 0..1), 0..1)]);
+        app.take_hunk(0, &ctx);
+        if undone {
+            app.undo_take(&ctx);
+        }
+        let same = app.panels[2].text.clone();
+        app.panels[2].replace(same);
+        let answer = if undone { app.result.redo(&app.panels[2]) } else { app.result.undo(&app.panels[2]) };
+        assert!(answer.is_err(), "{answer:?}, undone before: {undone}");
+    }
 }
 
 /// "Save as…" suggested `<candidate>.merged.<ext>` again for a result that
@@ -720,4 +844,38 @@ fn removing_the_result_restores_the_baseline_it_displaced() {
     let result = app.result_panel().unwrap();
     app.remove_panel(result);
     assert_eq!(app.panels[app.reference].text, "draft 1\n");
+}
+
+#[test]
+fn a_new_take_ends_the_redo_history() {
+    let ctx = egui::Context::default();
+    let mut app = merging_app("a\nb\nc\n", "A\nB\nc\n", vec![(hunk(0..1, 0..1), 0..1)]);
+    app.take_hunk(0, &ctx);
+    app.undo_take(&ctx);
+    assert!(app.result.can_redo());
+    app.result.take(&app.panels[2], &app.panels[1], &hunk(1..2, 1..2)).unwrap();
+    assert!(!app.result.can_redo());
+}
+
+#[test]
+fn a_result_started_from_a_panel_counts_as_unsaved() {
+    let mut app = test_app();
+    app.panels[0].text = "a\n".into();
+    app.start_result(Some(0));
+    let result = app.result_panel().unwrap();
+    assert!(app.unsaved_panels().contains(&result));
+}
+
+#[test]
+fn a_save_says_where_the_result_went_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = ["a.txt", "b.txt"].map(|name| file(dir.path(), name, name)).to_vec();
+    let mut window = open(plain(), Launch { files, combine: true, ..Launch::default() });
+    let saved = dir.path().join("final.txt");
+    desktop::answers::next_path(&saved);
+    click(&mut window, "Save…");
+    let folder = dir.path().file_name().unwrap().to_str().unwrap();
+    let said: Vec<_> = texts(&window).into_iter().map(|text| text.says).filter(|text| text.contains(folder) || text == "saved").collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said.iter().any(|text| text == "saved") && said.iter().any(|text| *text == saved.display().to_string()), "{said:?}");
 }

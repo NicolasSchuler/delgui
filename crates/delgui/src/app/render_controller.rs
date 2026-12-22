@@ -1,17 +1,21 @@
 //! Single-flight scheduling, cancellation and comparison cache.
 //! A displayable result can outlive an edit. Only an exact key authorizes a take.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use delgui_core::comparison::{self, Mode};
+use delgui_core::comparison::{self, HunksError, Mode};
 use delgui_core::delta::{Cancel, Delta, DeltaError, Input, Options};
-use delgui_core::{Hunk, Line};
+use delgui_core::fit::Fit;
+use delgui_core::{Hunk, Line, ansi};
 
-use super::{ABANDON_AFTER, Context, DocumentId, Panel, title};
+use super::document::SourceId;
+use super::effects::{Effects, Original};
+use super::versions::both;
+use super::{ABANDON_AFTER, Context, DocumentId, Panel, QUICK_COMPARISON};
 
 /// Identifies a rendered diff cheaply enough to rebuild every frame.
 ///
@@ -27,9 +31,36 @@ pub(super) struct RenderKey {
     pub(super) shown: usize,
     pub(super) baseline: (DocumentId, u64),
     pub(super) candidate: (DocumentId, u64),
+    /// What the differences are measured against, while there is something to take.
+    pub(super) original: Option<OriginalId>,
     /// Find searches the last rendered context while a replacement is in flight.
     pub(super) context: Context,
     pub(super) args: Vec<String>,
+}
+
+/// Which [`Original`] a comparison was asked for with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum OriginalId {
+    /// Git's ancestor. The merge keeps it as it was, so it needs no version.
+    Ancestor,
+    Panel(DocumentId, u64),
+}
+
+impl RenderKey {
+    fn sources(&self) -> SourcePair {
+        SourcePair::of(self.baseline.0, self.candidate.0)
+    }
+}
+
+/// Two panels' contents, whichever of them is the baseline.
+#[derive(PartialEq, Eq, Hash)]
+pub(super) struct SourcePair(SourceId, SourceId);
+
+impl SourcePair {
+    pub(super) fn of(a: DocumentId, b: DocumentId) -> Self {
+        let (a, b) = (a.source(), b.source());
+        Self(a.min(b), a.max(b))
+    }
 }
 
 pub(super) struct Cached {
@@ -51,15 +82,31 @@ pub(super) struct Cached {
     /// `hunks.len()` whenever context joins two of them into one hunk -- and at
     /// whole-file context that is all of them.
     pub(super) changes: usize,
+    /// What taking each difference does. `None` if nothing can be taken, or if
+    /// it is not known what the result was started from.
+    pub(super) effects: Option<Effects>,
+    /// How long lines were drawn, and how many changed ones are cut off.
+    pub(super) fit: Fit,
     /// The column count delta laid this out against. The window's current width
     /// is not the same thing while a re-render is in flight, and padding the
     /// `ESC[K` fill to the wrong one is visible as a ragged right edge.
     pub(super) columns: usize,
+    /// Exact rendering options that produced this diff, so Find over a stale
+    /// cached diff still uses the tab width, layout mode and wrap marks that
+    /// were actually rendered.
+    pub(super) options: Options,
+    /// How long Git and delta took. Measured by the worker, because a window
+    /// that is covered may look at the result much later.
+    pub(super) took: Duration,
 }
 
-pub(super) enum Job {
-    Done(Cached, Duration),
-    Failed(RenderKey, String, Duration),
+impl Cached {
+    /// True when delta printed neither text nor a background fill.
+    ///
+    /// The comparison's patch determines equality independently of the rendering.
+    pub(super) fn is_blank(&self) -> bool {
+        ansi::body(&self.lines).is_empty()
+    }
 }
 
 pub(super) fn comparison_mode(merging: bool) -> Mode {
@@ -76,6 +123,7 @@ pub(super) fn render_job(
     merging: bool,
     cancel: &Cancel,
 ) -> Result<Cached, DeltaError> {
+    let started = Instant::now();
     let comparison = comparison::compare(delta, left, right, opts, comparison_mode(merging), cancel)?;
     let (hunks, problem) = match comparison.hunks {
         Ok(hunks) => (hunks, None),
@@ -86,18 +134,62 @@ pub(super) fn render_job(
         patch: comparison.patch,
         lines: comparison.lines,
         columns: usize::from(opts.width),
+        options: opts.clone(),
         hunks,
         problem,
         warnings: comparison.warnings,
         changes: comparison.changes,
+        effects: None,
+        fit: comparison.fit,
+        took: started.elapsed(),
     })
 }
 
-/// What the banner says when a render fails.
+/// What a comparison is for.
+pub(super) enum Purpose {
+    Reading,
+    /// Taking differences into the result on the left. What that does is known
+    /// only together with the text the result was started from.
+    Taking(Option<Original>),
+}
+
+/// [`render_job`] for a result and a candidate, and what each take does.
+///
+/// Without an answer to the second the first is not worth showing: a button
+/// that puts the original text back would look like one that takes a change.
+pub(super) fn take_job(
+    delta: &Delta,
+    result: &Input,
+    candidate: &Input,
+    opts: &Options,
+    key: RenderKey,
+    original: &Original,
+    cancel: &Cancel,
+) -> Result<Cached, DeltaError> {
+    fn text(input: &Input) -> &str {
+        std::str::from_utf8(input.as_bytes()).expect("panels hold text")
+    }
+    let started = Instant::now();
+    let (left, right) = (text(result), text(candidate));
+    let (measured, cached) = both(
+        || original.measure(delta, left, right, opts, cancel),
+        || render_job(delta, result, candidate, opts, key, true, cancel),
+    );
+    let mut cached = cached?;
+    cached.effects = match measured {
+        Ok(measured) => Some(original.effects(&measured, left, right, cached.hunks.iter().map(|(hunk, _)| hunk))),
+        Err(HunksError::Git(error)) => return Err(error),
+        Err(HunksError::Unverified) => None,
+    };
+    cached.took = started.elapsed();
+    Ok(cached)
+}
+
+/// Why a comparison failed, as the window says it.
 ///
 /// A timeout is the one failure the user can do something about from inside
 /// the app, so it says what. delta's time follows the patch, and context is
-/// most of a patch that differs sparsely: "Changes only" took two 4 MB panels
+/// most of a patch that differs sparsely: "Differences only" took two 4 MB panels
 /// with 5% of lines changed from 3.2 s at whole-file context to 0.4 s, and a
 /// pair with two thirds changed from 4.2 s to 2.7 s (research.md §20).
 pub(super) fn describe_render_failure(error: &DeltaError) -> String {
@@ -111,36 +203,47 @@ pub(super) fn describe_render_failure(error: &DeltaError) -> String {
     }
 }
 
+/// How a job ended: the diff, or why there is none plus worker-measured duration.
+type Outcome = Result<Cached, (String, Duration)>;
+
 struct Running {
     key: RenderKey,
     cancel: Cancel,
     started: Instant,
+    /// This job's own way back. What a replaced job still sends arrives
+    /// nowhere, and a channel closed without an answer says that the job died.
+    done: Receiver<Outcome>,
 }
 
 impl Running {
-    fn new(key: RenderKey) -> Self {
-        Self { key, cancel: Cancel::default(), started: Instant::now() }
+    fn new(key: RenderKey, done: Receiver<Outcome>) -> Self {
+        Self { key, cancel: Cancel::default(), started: Instant::now(), done }
     }
 }
 
-pub(super) enum Update {
-    Display { panel: usize, warnings: Vec<String>, problem: Option<String> },
-    Error(String),
+/// Draws a frame once a job is over, however it ended.
+struct Wake(egui::Context);
+
+impl Drop for Wake {
+    fn drop(&mut self) {
+        self.0.request_repaint();
+    }
 }
 
 pub(super) struct RenderController {
     pub(super) cache: HashMap<usize, Cached>,
     running: Option<Running>,
-    pub(super) failed: Option<RenderKey>,
+    /// The comparison that failed last, and why. Remembered by its key, or the
+    /// next frame would start the same one again.
+    failed: Option<(RenderKey, String)>,
     pub(super) requested: bool,
-    tx: Sender<(Cancel, Job)>,
-    rx: Receiver<(Cancel, Job)>,
+    /// The pairs whose last comparison took less than [`QUICK_COMPARISON`].
+    quick: HashSet<SourcePair>,
 }
 
 impl RenderController {
     pub(super) fn new() -> Self {
-        let (tx, rx) = channel();
-        Self { cache: HashMap::new(), running: None, failed: None, requested: false, tx, rx }
+        Self { cache: HashMap::new(), running: None, failed: None, requested: false, quick: HashSet::new() }
     }
 
     pub(super) fn in_flight(&self) -> Option<&RenderKey> {
@@ -154,10 +257,31 @@ impl RenderController {
             panels.get(key.reference).is_some_and(|p| p.id() == key.baseline.0)
                 && panels.get(key.shown).is_some_and(|p| p.id() == key.candidate.0)
         });
+        let held = |source| panels.iter().any(|panel| panel.id().source() == source);
+        self.quick.retain(|SourcePair(a, b)| held(*a) && held(*b));
+    }
+
+    /// Whether the last comparison of these two, in either direction, was quick.
+    pub(super) fn was_quick(&self, a: DocumentId, b: DocumentId) -> bool {
+        self.quick.contains(&SourcePair::of(a, b))
     }
 
     pub(super) fn current(&self, key: &RenderKey) -> Option<&Cached> {
         self.cache.get(&key.shown).filter(|cached| cached.key == *key)
+    }
+
+    /// Why the comparison `key` asks for failed, if it is the one that did.
+    pub(super) fn failure(&self, key: &RenderKey) -> Option<&str> {
+        self.failed.as_ref().filter(|(failed, _)| failed == key).map(|(_, reason)| reason.as_str())
+    }
+
+    pub(super) fn fail(&mut self, key: RenderKey, reason: String) {
+        self.failed = Some((key, reason));
+    }
+
+    /// Let the comparison that failed be started again.
+    pub(super) fn forget_failure(&mut self) {
+        self.failed = None;
     }
 
     /// Keep a manual request pending until the old worker is eligible for
@@ -174,7 +298,7 @@ impl RenderController {
                 return false;
             }
         }
-        if self.current(key).is_some() || self.failed.as_ref() == Some(key) {
+        if self.current(key).is_some() || self.failure(key).is_some() {
             self.requested = false;
             return false;
         }
@@ -188,89 +312,108 @@ impl RenderController {
         panels: &[Panel],
         delta: Delta,
         opts: Options,
-        merging: bool,
+        purpose: Purpose,
     ) {
-        // Only abandon a worker once we have its replacement. A stale input
-        // or a failed reload may make it impossible to launch a new job.
-        if let Some(active) = self.running.take() {
-            active.cancel.cancel();
-            eprintln!("delgui: abandoned a render after {} ms", active.started.elapsed().as_millis());
-        }
-        let (reference, shown) = (key.reference, key.shown);
-        let left = panels[reference].snapshot();
-        let right = panels[shown].snapshot();
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        let running = Running::new(key.clone());
-        let cancel = running.cancel.clone();
-        eprintln!(
-            "delgui: rendering panel {} against {} ({} bytes, {} columns)",
-            title(shown), title(reference), panels[reference].text.len() + panels[shown].text.len(), opts.width,
-        );
-        self.running = Some(running);
-        self.requested = false;
-        std::thread::spawn(move || {
-            let started = Instant::now();
-            let job = match render_job(&delta, &left, &right, &opts, key.clone(), merging, &cancel) {
-                Ok(cached) => Job::Done(cached, started.elapsed()),
-                Err(DeltaError::Cancelled) => return,
-                Err(error) => Job::Failed(key, describe_render_failure(&error), started.elapsed()),
-            };
-            let _ = tx.send((cancel, job));
-            ctx.request_repaint();
+        let left = panels[key.reference].snapshot();
+        let right = panels[key.shown].snapshot();
+        let asked_for = key.clone();
+        self.run(ctx, key, move |cancel| match &purpose {
+            Purpose::Taking(Some(original)) => take_job(&delta, &left, &right, &opts, asked_for, original, cancel),
+            Purpose::Taking(None) => render_job(&delta, &left, &right, &opts, asked_for, true, cancel),
+            Purpose::Reading => render_job(&delta, &left, &right, &opts, asked_for, false, cancel),
         });
     }
 
-    pub(super) fn poll(&mut self, current: &RenderKey, automatic: bool) -> Option<Update> {
-        while let Ok((cancel, job)) = self.rx.try_recv() {
-            // A worker might have finished immediately before cancellation.
-            // Never let its queued completion release another job's slot.
-            if cancel.is_cancelled() {
-                continue;
-            }
-            let (key, elapsed) = match &job {
-                Job::Done(cached, elapsed) => (&cached.key, *elapsed),
-                Job::Failed(key, _, elapsed) => (key, *elapsed),
-            };
-            if self.in_flight() == Some(key) {
-                self.running = None;
-            }
-            // A large manual comparison may be the last one until Compare.
-            // Keep it as stale only for the same two documents. Never replace
-            // a current comparison or report a failure from an obsolete job.
-            if key != current && (
-                automatic || self.running.is_some() || self.requested || self.current(current).is_some()
-                || key.reference != current.reference || key.shown != current.shown
-                || key.baseline.0 != current.baseline.0 || key.candidate.0 != current.candidate.0
-                || matches!(job, Job::Failed(..))
-            ) {
-                eprintln!("delgui: discarded a render that took {} ms", elapsed.as_millis());
-                continue;
-            }
-            return Some(match job {
-                Job::Done(mut cached, elapsed) => {
-                    let panel = cached.key.shown;
-                    eprintln!(
-                        "delgui: render completed in {} ms ({} rows, {} differences)",
-                        elapsed.as_millis(), cached.lines.len(), cached.hunks.len(),
-                    );
-                    let warnings = std::mem::take(&mut cached.warnings);
-                    let problem = cached.problem.clone();
-                    self.cache.insert(panel, cached);
-                    Update::Display { panel, warnings, problem }
-                }
-                Job::Failed(key, error, elapsed) => {
-                    self.failed = Some(key);
-                    eprintln!("delgui: render failed after {} ms, keeping the previous diff", elapsed.as_millis());
-                    Update::Error(error)
-                }
-            });
+    /// Give the one slot to `work`, on a thread of its own.
+    pub(super) fn run(
+        &mut self,
+        ctx: &egui::Context,
+        key: RenderKey,
+        work: impl FnOnce(&Cancel) -> Result<Cached, DeltaError> + Send + 'static,
+    ) {
+        // Only abandon a worker once we have its replacement: too large an
+        // input may make it impossible to launch a new job.
+        if let Some(active) = self.running.take() {
+            active.cancel.cancel();
+            // It may have become slow, which nobody will find out now. The one
+            // that replaces it runs to its end and tells.
+            self.quick.remove(&active.key.sources());
         }
-        None
+        let (answer, done) = channel();
+        let running = Running::new(key, done);
+        let (cancel, wake) = (running.cancel.clone(), Wake(ctx.clone()));
+        self.running = Some(running);
+        self.failed = None;
+        self.requested = false;
+        std::thread::spawn(move || {
+            // Dropped in reverse, and also when `work` panics: the window has to
+            // look at the channel after it was closed, not before.
+            let _wake = wake;
+            let answer = answer;
+            let started = Instant::now();
+            let outcome = match work(&cancel) {
+                // Replaced, so nobody is listening any more.
+                Err(DeltaError::Cancelled) => return,
+                outcome => outcome.map_err(|error| (describe_render_failure(&error), started.elapsed())),
+            };
+            let _ = answer.send(outcome);
+        });
     }
 
+    /// Take in how the running job ended, and name the panel that has a new diff.
+    /// `small` pairs are compared again by themselves, however long it takes.
+    pub(super) fn poll(&mut self, current: &RenderKey, small: bool) -> Option<usize> {
+        let outcome = match self.running.as_ref()?.done.try_recv() {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty) => return None,
+            // Waiting for a dead job would hold the only slot for good.
+            Err(TryRecvError::Disconnected) => Err((
+                "The comparison stopped before it was finished.".into(),
+                self.running.as_ref().map_or(Duration::ZERO, |r| r.started.elapsed()),
+            )),
+        };
+        let Running { key, .. } = self.running.take()?;
+        match &outcome {
+            Ok(cached) if cached.took < QUICK_COMPARISON => {
+                self.quick.insert(key.sources());
+            }
+            // A refused option says nothing about how long a comparison takes.
+            Err((_, took)) if *took < QUICK_COMPARISON => {}
+            Ok(_) | Err(_) => {
+                self.quick.remove(&key.sources());
+            }
+        }
+        let automatic = small || self.quick.contains(&current.sources());
+        // A large manual comparison may be the last one until Compare.
+        // Keep it as stale only for the same two documents. Never replace
+        // a current comparison or report a failure from an obsolete job.
+        if key != *current && (
+            automatic || self.requested || self.current(current).is_some()
+            || key.reference != current.reference || key.shown != current.shown
+            || key.baseline.0 != current.baseline.0 || key.candidate.0 != current.candidate.0
+            || outcome.is_err()
+        ) {
+            return None;
+        }
+        match outcome {
+            Ok(cached) => {
+                self.cache.insert(key.shown, cached);
+                Some(key.shown)
+            }
+            Err((reason, _)) => {
+                self.fail(key, reason);
+                None
+            }
+        }
+    }
+
+    /// A job that never ends by itself.
     #[cfg(test)]
     pub(super) fn simulate_running(&mut self, key: RenderKey, elapsed: Duration) -> Cancel {
-        let mut running = Running::new(key);
+        let (answer, done) = channel();
+        // Dropping it would say that the job died.
+        std::mem::forget(answer);
+        let mut running = Running::new(key, done);
         running.started -= elapsed;
         let cancel = running.cancel.clone();
         self.running = Some(running);
@@ -287,14 +430,18 @@ impl RenderController {
         self.running.as_ref().unwrap().cancel.clone()
     }
 
+    /// A job for `key` that has just ended like this, in place of any other.
     #[cfg(test)]
-    pub(super) fn complete(&self, job: Job) {
-        self.complete_with_token(Cancel::default(), job);
-    }
-
-    #[cfg(test)]
-    pub(super) fn complete_with_token(&self, cancel: Cancel, job: Job) {
-        self.tx.send((cancel, job)).unwrap();
+    pub(super) fn complete(&mut self, key: &RenderKey, outcome: Result<Cached, String>) {
+        let (answer, done) = channel();
+        let mut running = Running::new(key.clone(), done);
+        // What `simulate_running` said about how long it has been running stays.
+        if let Some(active) = self.running.take().filter(|active| active.key == *key) {
+            running.started = active.started;
+        }
+        let elapsed = running.started.elapsed();
+        answer.send(outcome.map_err(|reason| (reason, elapsed))).unwrap();
+        self.running = Some(running);
     }
 }
 

@@ -79,7 +79,7 @@ impl CaptureTarget {
         // A later UI frame may see a different clipboard. Reserve first so
         // repeated presses against a full queue never wait or read it again.
         // The channel synchronises the snapshots themselves.
-        let Ok(slot) = self.occupied.try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+        let Ok(slot) = self.occupied.try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
             (used < CAPTURE_SLOTS).then_some(used + 1)
         }) else {
             return;
@@ -100,7 +100,7 @@ impl CaptureTarget {
         if self.sender.try_send(capture).is_ok() {
             self.ctx.request_repaint();
         } else {
-            self.occupied.fetch_sub(1, Ordering::Relaxed);
+            self.occupied.fetch_sub(1, Ordering::Release);
         }
     }
 
@@ -109,7 +109,7 @@ impl CaptureTarget {
         // frame draining indefinitely or grow its vector beyond the bound.
         let captures: Vec<_> = receiver.try_iter().collect();
         if !captures.is_empty() {
-            self.occupied.fetch_sub(captures.len(), Ordering::Relaxed);
+            self.occupied.fetch_sub(captures.len(), Ordering::Release);
         }
         captures
     }
@@ -132,7 +132,7 @@ impl Hotkey {
         let window = Arc::downgrade(&target);
         GlobalHotKeyEvent::set_event_handler(Some(move |event| {
             if let Some(target) = window.upgrade() {
-                target.handle(event, crate::clipboard_text);
+                target.handle(event, crate::desktop::clipboard_text);
             }
         }));
 

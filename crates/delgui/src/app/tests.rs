@@ -1,19 +1,42 @@
 //! Shared fixtures for headless window, document and comparison tests.
 
+mod accessibility;
+mod closing;
+mod columns;
 mod comparison;
+mod current;
 mod dialogs;
+mod drawer;
+mod editor;
+mod find;
 mod following;
+mod font_list;
 mod git;
+mod inputs;
 mod interaction;
+mod journeys;
 mod layout;
 mod lifecycle;
+mod look;
+mod manual;
+mod merging;
+mod messages;
 mod navigation;
+mod painter;
 mod panels;
 mod preferences;
+mod random_use;
 mod result;
 mod transitions;
+mod undo;
+mod window;
 
+use super::dialogs::Then;
+use super::merge_session::Unfinished;
+use super::settings_view::shell_quote;
 use super::*;
+use crate::settings::ThemeChoice;
+use delgui_core::delta::{Granularity, IgnoreRules, Whitespace};
 use std::collections::HashMap;
 
 fn test_delta() -> Delta {
@@ -36,15 +59,16 @@ fn test_app() -> App {
     test_app_with_settings(Settings::default())
 }
 
-/// `docs::reference` prints the pipeline `render_options` builds from the
-/// default settings, so a fresh window has to render with exactly that. The
-/// reference once printed core's `Options::default()` instead, a pipeline
+/// `docs::reference` prints the pipeline of a dark window with the default
+/// settings and no gitconfig, so such a window has to render with exactly that.
+/// The reference once printed core's `Options::default()` instead, a pipeline
 /// with side-by-side off that the app never ran.
 #[test]
 fn a_fresh_window_renders_with_the_documented_options() {
-    let settings = Settings::default();
-    let documented = render_options(&preferred_options(&settings), &settings, false);
-    assert_eq!(test_app().effective_options().fingerprint(), documented.fingerprint());
+    let mut app = test_app();
+    app.preferences.appearance = Some(Appearance::Dark);
+    let documented = crate::docs::documented_options(&Settings::default());
+    assert_eq!(app.effective_options().fingerprint(), documented.fingerprint());
 }
 
 /// What each platform reports for a window eframe does not draw: macOS
@@ -70,16 +94,44 @@ fn logic_only_close(
     output.viewport_commands.remove(&egui::ViewportId::ROOT).unwrap_or_default()
 }
 
-/// A drawn frame as eframe runs one (`EpiIntegration::update`): `logic`,
-/// then `ui`, in the same pass.
-fn drawn_frame(app: &mut App, ctx: &egui::Context, input: egui::RawInput) -> egui::FullOutput {
+/// A drawn frame as eframe runs one (`EpiIntegration::update`): the input hook,
+/// `logic`, then `ui`, all three in one pass.
+fn drawn_frame(app: &mut App, ctx: &egui::Context, mut input: egui::RawInput) -> egui::FullOutput {
     let mut frame = eframe::Frame::_new_kittest();
+    eframe::App::raw_input_hook(app, ctx, &mut input);
     let mut output = ctx.run_ui(input, |ui| {
         eframe::App::logic(app, ui.ctx(), &mut frame);
         eframe::App::ui(app, ui, &mut frame);
     });
     output.textures_delta.clear();
     output
+}
+
+/// What the window would say now, the most important first.
+fn said(app: &mut App) -> Vec<String> {
+    app.current_messages().into_iter().map(|message| message.text).collect()
+}
+
+/// The message with `words` in it, or a failed test that lists what is said instead.
+#[track_caller]
+fn message(app: &mut App, words: &str) -> Message {
+    let listed = app.current_messages();
+    listed.iter().find(|message| message.text.contains(words)).cloned()
+        .unwrap_or_else(|| panic!("no message says {words:?}: {listed:#?}"))
+}
+
+fn asks_to_quit(app: &App) -> bool {
+    matches!(app.dialog, Some(Dialog::Quit { .. }))
+}
+
+fn asks_about_unfinished(app: &App) -> bool {
+    matches!(app.dialog, Some(Dialog::SaveUnfinished { .. }))
+}
+
+/// A session for a merge that has nothing to decide, whatever its result holds.
+fn settled_session(tool: MergeTool) -> MergeSession {
+    let nothing = [Panel::empty(), Panel::empty(), Panel::empty()];
+    MergeSession::open(tool, Versions::compare(&test_delta(), &nothing, &Options::default()))
 }
 
 fn modal_test_context() -> (egui::Context, egui::Rect) {
@@ -167,18 +219,29 @@ fn render_test_pair(app: &mut App, delta: &Delta) {
     app.renders.cache.insert(app.shown, cached);
 }
 
+/// As after Compare: the pair on screen is compared, even with its panels empty.
+fn ask_for_the_pair(app: &mut App) {
+    let (a, b) = app.pair();
+    app.asked = Some(SourcePair::of(app.panels[a].id(), app.panels[b].id()));
+}
+
 /// `rows` numbered rows, rendered and cached for the shown pair.
 fn cache_long_diff(app: &mut App, rows: usize, hunks: Vec<(Hunk, Range<usize>)>) {
+    ask_for_the_pair(app);
     let text = (0..rows).map(|i| format!("row {i}\n")).collect::<String>();
     app.renders.cache.insert(app.shown, Cached {
         patch: Box::default(),
         key: app.current_key(),
         lines: ansi::parse(text.as_bytes()).into(),
         columns: app.columns,
+        options: Options::default(),
         hunks,
         problem: None,
         warnings: Vec::new(),
         changes: 0,
+        effects: None,
+        fit: Default::default(),
+        took: Duration::ZERO,
     });
 }
 
@@ -253,11 +316,7 @@ fn app_ui_test_output(
     input.events = events;
     // Separate TextEdit undo snapshots without sleeps.
     input.time = Some(ctx.cumulative_frame_nr() as f64 * 1.1);
-    let mut frame = eframe::Frame::_new_kittest();
-    eframe::App::raw_input_hook(app, ctx, &mut input);
-    let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
-    output.textures_delta.clear();
-    output.platform_output
+    drawn_frame(app, ctx, input).platform_output
 }
 
 fn rendered_for(key: RenderKey) -> Cached {
@@ -269,7 +328,11 @@ fn rendered_for(key: RenderKey) -> Cached {
         problem: None,
         warnings: Vec::new(),
         changes: 0,
+        effects: None,
+        fit: Default::default(),
         columns: 120,
+        options: Options::default(),
+        took: Duration::ZERO,
     }
 }
 
@@ -283,7 +346,6 @@ fn merging_app(base: &str, cand: &str, hunks: Vec<(Hunk, Range<usize>)>) -> App 
     app.reference = 2;
     app.shown = 1;
     app.result.building = true;
-    app.compared = true;
     let key = app.current_key();
     app.renders.cache.insert(
         1,
@@ -292,10 +354,14 @@ fn merging_app(base: &str, cand: &str, hunks: Vec<(Hunk, Range<usize>)>) -> App 
             key,
             lines: Vec::new().into(),
             columns: app.columns,
+            options: Options::default(),
             hunks,
             problem: None,
             warnings: Vec::new(),
             changes: 0,
+            effects: None,
+            fit: Default::default(),
+            took: Duration::ZERO,
         },
     );
     app
@@ -317,14 +383,41 @@ fn close_request(screen: egui::Rect) -> egui::RawInput {
 }
 
 fn labelled_bounds(update: &egui::accesskit::TreeUpdate, label: &str) -> Option<egui::Rect> {
-    update.nodes.iter().find_map(|(_, node)| {
-        let name = node.label().or(node.value())?;
-        let bounds = (name == label || name.starts_with(&format!("{label} "))).then(|| node.bounds())??;
+    let named = |matches: &dyn Fn(&str) -> bool| update.nodes.iter().find_map(|(_, node)| {
+        let bounds = matches(node.label().or(node.value())?).then(|| node.bounds())??;
         Some(egui::Rect::from_min_max(
             egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
             egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
         ))
-    })
+    });
+    // The exact name first, so that a longer one that begins the same way, like
+    // a new row of the shortcut list, is not measured in its place.
+    named(&|name| name == label).or_else(|| named(&|name| name.starts_with(&format!("{label} "))))
+}
+
+/// The control named `label`, as assistive technology sees it.
+fn control(update: &egui::accesskit::TreeUpdate, label: &str) -> (egui::accesskit::NodeId, egui::accesskit::Node) {
+    update.nodes.iter().find(|(_, node)| node.label() == Some(label))
+        .unwrap_or_else(|| panic!("there is no {label:?} in {:?}", node_texts(update))).clone()
+}
+
+/// Click the control named `label` in the next pass of the whole window.
+fn click(app: &mut App, ctx: &egui::Context, label: &str) {
+    let (target_node, _) = control(&app_ui_test_pass(app, ctx, Vec::new()), label);
+    app_ui_test_pass(app, ctx, vec![egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click, target_tree: egui::accesskit::TreeId::ROOT, target_node, data: None,
+    })]);
+}
+
+/// What the settings drawer says, drawn on its own so no fonts are scanned.
+fn settings_texts(app: &mut App) -> Vec<String> {
+    let ctx = diff_test_context(app);
+    let light = app.preferences.appearance == Some(Appearance::Light);
+    ctx.set_theme(if light { egui::Theme::Light } else { egui::Theme::Dark });
+    ctx.enable_accesskit();
+    let mut output = ctx.run_ui(Default::default(), |ui| app.settings_drawer(ui));
+    output.textures_delta.clear();
+    node_texts(&output.platform_output.accesskit_update.unwrap())
 }
 
 fn node_texts(update: &egui::accesskit::TreeUpdate) -> Vec<String> {

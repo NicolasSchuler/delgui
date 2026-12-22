@@ -29,8 +29,8 @@ or [download delgui](docs/install.md#download-a-prebuilt-binary) with
 on your `PATH`. You can compare text outside a Git repository.
 
 1. Run `delgui` from a terminal. Paste the original into **A** and the revision into **B**.
-2. Click **Compare** or press <kbd>⌘Enter</kbd> on macOS or <kbd>Ctrl+Enter</kbd> on Linux.
-3. Use **Copy diff** to share the changes or **Combine…** to build a new version.
+   The diff appears by itself.
+2. Use **Copy diff** to share the changes or **Combine…** to build a new version.
 
 [Try a guided example →](docs/guide.md) · [All guides for this version](docs/README.md)
 

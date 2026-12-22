@@ -10,11 +10,11 @@ use std::sync::{
 use delgui_core::ansi::{self, Color, Line, Style};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Color32, Context, Event, EventFilter, FontId, Galley, Id, Key, Modifiers,
+    epaint, Color32, Context, Event, EventFilter, FontId, Galley, Id, Key, Modifiers,
     Rect, Response, Sense, Stroke, Ui, UiBuilder, Vec2, WidgetInfo, WidgetType,
 };
-use unicode_width::UnicodeWidthStr;
 
+use crate::grid::{self, Cells, Mark, MarkKind};
 use crate::theme::Tokens;
 
 /// Resolve delta's colours against a palette.
@@ -66,25 +66,6 @@ fn xterm256(i: u8, ansi16: &[Color32; 16]) -> Color32 {
             Color32::from_rgb(v, v, v)
         }
     }
-}
-
-/// True when delta printed neither text nor a background fill.
-///
-/// The comparison's patch determines equality independently of the rendering.
-pub fn is_empty(lines: &[Line]) -> bool {
-    ansi::body(lines).is_empty()
-}
-
-/// The visual tail requested by ANSI erase-to-end-of-line (`ESC[K`).
-///
-/// It is metadata rather than spaces in the laid-out text: terminal erase cells
-/// are paint, not file content, and must not turn into trailing whitespace when
-/// the user copies a selection.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct EraseFill {
-    pub row: usize,
-    pub from_column: usize,
-    pub background: Color32,
 }
 
 /// Large enough to keep widget overhead low, small enough that scrolling only
@@ -205,7 +186,43 @@ struct AccessibilityMount {
     revision: u64,
     frame: u64,
     pass: u64,
+    paused: u64,
     drawn: Vec<usize>,
+}
+
+/// Counts passes where `ReaderTree` deliberately paused AccessKit so resuming
+/// does not mistake the gap for an adapter reset and re-seed the whole diff.
+#[derive(Clone, Copy, Default)]
+struct PausedAccessKit {
+    passes: u64,
+    last_pass: Option<u64>,
+}
+
+fn paused_accesskit_key() -> Id {
+    Id::new("delgui-accesskit-paused-passes")
+}
+
+/// Record that this pass deliberately paused AccessKit updates so the next
+/// active pass keeps incremental updates instead of re-seeding every chunk.
+pub fn note_accesskit_paused(ctx: &Context) {
+    if ctx.viewport(|viewport| viewport.this_pass.accesskit_state.is_some()) {
+        return;
+    }
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|data| {
+        let state = data.get_temp_mut_or_default::<PausedAccessKit>(paused_accesskit_key());
+        if state.last_pass != Some(pass) {
+            state.passes = state.passes.saturating_add(1);
+            state.last_pass = Some(pass);
+        }
+    });
+}
+
+fn paused_accesskit_passes(ctx: &Context) -> u64 {
+    ctx.data(|data| {
+        data.get_temp::<PausedAccessKit>(paused_accesskit_key())
+            .map_or(0, |state| state.passes)
+    })
 }
 
 impl MountPlan {
@@ -214,11 +231,12 @@ impl MountPlan {
             .is_some_and(|(first, last)| first <= place && place <= last)
     }
 
-    fn mount(&self, index: usize, id: Id) -> Mount {
+    fn mount(&self, section: usize, index: usize, id: Id) -> Mount {
         if self.ends.holds(id)
             || self.copies(Place {
-                chunk: index,
+                section,
                 rows: true,
+                chunk: index,
             })
         {
             Mount::Anchored
@@ -229,19 +247,20 @@ impl MountPlan {
 
     /// Drawn means the galley is shaped and painted and the chunk is handed to
     /// egui's selection. AccessKit also needs the undrawn chunks registered.
-    fn drawn(&self, index: usize, id: Id) -> bool {
-        self.visible.contains(&index) || self.mount(index, id) == Mount::Anchored
+    fn drawn(&self, section: usize, index: usize, id: Id) -> bool {
+        self.visible.contains(&index) || self.mount(section, index, id) == Mount::Anchored
     }
 
     /// Whether section `index`'s control row is drawn. A culled one is not
     /// there at all, so one that holds a selection end, or lies between the
     /// ends of a selection being copied, is drawn wherever it is.
-    fn control_drawn(&self, index: usize, section: &Section, ui: &Ui) -> bool {
+    fn control_drawn(&self, index: usize, ui: &Ui) -> bool {
         self.controls.contains(&index)
             || self.ends.holds(control_id(ui, index))
             || self.copies(Place {
-                chunk: section.chunks.start,
+                section: index,
                 rows: false,
+                chunk: 0,
             })
     }
 }
@@ -330,13 +349,13 @@ pub fn diff_region(ui: &mut Ui) -> Response {
 
     if response.has_focus() {
         // Without the lock a bare arrow key hands focus to a neighbouring
-        // widget instead of scrolling. Left/Right stay unfiltered because
-        // nothing here handles horizontal scrolling yet.
+        // widget instead of scrolling vertically or horizontally.
         ui.memory_mut(|memory| {
             memory.set_focus_lock_filter(
                 response.id,
                 EventFilter {
                     vertical_arrows: true,
+                    horizontal_arrows: true,
                     ..Default::default()
                 },
             );
@@ -344,25 +363,29 @@ pub fn diff_region(ui: &mut Ui) -> Response {
         let page = ui.clip_rect().height().max(48.0) * 0.9;
         let delta = ui.input_mut(|input| {
             if input.consume_key(Modifiers::NONE, Key::PageDown) {
-                -page
+                Vec2::new(0.0, -page)
             } else if input.consume_key(Modifiers::NONE, Key::PageUp) {
-                page
+                Vec2::new(0.0, page)
             } else if input.consume_key(Modifiers::NONE, Key::ArrowDown) {
-                -32.0
+                Vec2::new(0.0, -32.0)
             } else if input.consume_key(Modifiers::NONE, Key::ArrowUp) {
-                32.0
+                Vec2::new(0.0, 32.0)
+            } else if input.consume_key(Modifiers::NONE, Key::ArrowRight) {
+                Vec2::new(-48.0, 0.0)
+            } else if input.consume_key(Modifiers::NONE, Key::ArrowLeft) {
+                Vec2::new(48.0, 0.0)
             } else if input.consume_key(Modifiers::NONE, Key::End) {
-                -1.0e9
+                Vec2::new(0.0, -1.0e9)
             } else if input.consume_key(Modifiers::NONE, Key::Home) {
-                1.0e9
+                Vec2::new(0.0, 1.0e9)
             } else {
-                0.0
+                Vec2::ZERO
             }
         });
         // No `is_rect_visible` guard: the keyboard target is the viewport, and
         // a viewport is by definition visible.
-        if delta != 0.0 {
-            ui.scroll_with_delta(Vec2::new(0.0, delta));
+        if delta != Vec2::ZERO {
+            ui.scroll_with_delta(delta);
         }
     }
     response
@@ -377,17 +400,29 @@ pub fn diff_region_id() -> Id {
 
 /// Draw the Take button at the start of a hunk control row.
 pub fn take_button(ui: &mut Ui, button: egui::Button<'_>, live: bool) -> Response {
-    // egui registers a tab stop before it clips a button. Check its leading
-    // edge in the horizontal row first, including after a sideways scroll.
-    // Removing FOCUSABLE also surrenders existing focus before Space or Enter
-    // can trigger a button that has just scrolled away.
-    let button = if ui.clip_rect().contains(ui.next_widget_position()) {
+    // egui registers a tab stop before it clips a button. Test the button's
+    // expected rect against the clip rect rather than its single leading point,
+    // so scrolling 1 px sideways does not strip Tab stops from a visible button,
+    // while clipped overscan rows stay out of the Tab order and surrender focus.
+    let clip = ui.clip_rect();
+    let pos = ui.next_widget_position();
+    let size_key = ui.id().with("take-button-size");
+    let expected_size = ui
+        .data(|data| data.get_temp::<Vec2>(size_key))
+        .unwrap_or(ui.spacing().interact_size);
+    let expected = Rect::from_min_size(pos, expected_size.max(Vec2::splat(1.0)));
+    let reachable = expected.bottom() > clip.top()
+        && expected.top() < clip.bottom()
+        && expected.right() > clip.left()
+        && expected.left() < clip.right();
+    let button = if reachable {
         button
     } else {
         button.sense(Sense::click() - Sense::FOCUSABLE)
     };
     let response = ui.add_enabled(live, button);
-    if !ui.clip_rect().contains_rect(response.rect) {
+    ui.data_mut(|data| data.insert_temp(size_key, response.rect.size()));
+    if !clip.contains_rect(response.rect) {
         if response.gained_focus() {
             response.scroll_to_me(None);
         }
@@ -429,13 +464,10 @@ const EDGE_BANDS: u32 = 8;
 
 /// Mark a horizontal scroll edge the diff runs past.
 ///
-/// The scrollbars here float, and deliberately: a solid one takes width away
-/// from the diff, which changes the column count delta laid out against the
-/// moment content overflows and re-runs it for the new number. But floating
-/// means invisible until the pointer goes looking, and what that leaves on
-/// screen is a line of code sliced through the middle of a glyph at the card's
-/// inner edge -- which reads as corruption, not as more text. A fade says
-/// "continues" without costing a column.
+/// The scrollbar says that there is more, but it says so at the bottom of the
+/// diff. What is seen beside the text is a line of code sliced through the
+/// middle of a glyph at the card's inner edge -- which reads as corruption, not
+/// as more text. A fade says "continues" without costing a column.
 pub fn scroll_edges(ui: &Ui, t: &Tokens, rect: Rect, offset: f32, content: f32) {
     let ground = t.surface_sunken;
     let painter = ui.painter().with_clip_rect(rect);
@@ -475,6 +507,8 @@ pub fn scroll_edges(ui: &Ui, t: &Tokens, rect: Rect, offset: f32, content: f32) 
 /// exactly `line_height` tall, so where anything in the diff is drawn is
 /// arithmetic.
 struct ChunkSlot {
+    /// Section this chunk belongs to.
+    section: usize,
     /// Rows of the body, as indices into [`PreparedLayout::rows`].
     rows: Range<usize>,
     /// Where the chunk is placed, in pixels from the top of the layout.
@@ -486,13 +520,6 @@ impl ChunkSlot {
     fn bottom(&self) -> f32 {
         self.top + self.height
     }
-}
-
-/// What a chunk is once shaped: built the first time it is drawn, and dropped
-/// again once it is far from view (see [`RETAIN_VIEWPORTS`]).
-struct ShapedChunk {
-    galley: Arc<Galley>,
-    erase_fills: Vec<EraseFill>,
 }
 
 /// A run of rows drawn together beneath a control row [`PreparedLayout::gap`]
@@ -521,12 +548,43 @@ pub enum Sections<'a> {
 }
 
 /// A place in the diff's drawing order: a section's control row comes before
-/// the first chunk of its rows. Ordered, so the stretch between a selection's
-/// two ends can be taken as a range.
+/// the chunks of its rows. Ordered by section first so even an empty section's
+/// control row stays distinct from the next section's.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 struct Place {
-    chunk: usize,
+    section: usize,
     rows: bool,
+    chunk: usize,
+}
+
+/// The symbols delta appends and prepends when wrapping a long line side by side.
+#[derive(Clone, Copy, Debug)]
+pub struct WrapMarks<'a> {
+    /// Symbol at the end of a wrapped row continuing left-aligned (`--wrap-left-symbol`).
+    pub left_end: &'a str,
+    /// Symbol at the end of a wrapped row continuing right-aligned (`--wrap-right-symbol`).
+    pub right_end: &'a str,
+    /// Prefix before a right-aligned continuation (`--wrap-right-prefix-symbol`).
+    pub right_prefix: &'a str,
+}
+
+impl Default for WrapMarks<'static> {
+    fn default() -> Self {
+        Self {
+            left_end: "↵",
+            right_end: "↴",
+            right_prefix: "…",
+        }
+    }
+}
+
+/// A match located inside a [`PreparedLayout`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoundMatch {
+    /// Rendered body rows spanned by the match (1 normally, more when wrapped).
+    pub rows: Range<usize>,
+    /// Byte span of the match within `rows.start`, used for horizontal scrolling.
+    pub bytes: Range<usize>,
 }
 
 /// A diff whose geometry is known up front and whose text is shaped only where
@@ -561,11 +619,12 @@ pub struct PreparedLayout {
     palette: Palette,
     line_height: f32,
     height: f32,
-    /// One slot per chunk, `Some` while that chunk is shaped. Behind a
-    /// `RefCell` because shaping happens while drawing, and the drawing is done
+    /// One slot per chunk, `Some` while that chunk is shaped: from the first
+    /// time it is drawn until it is far from view (see [`RETAIN_VIEWPORTS`]).
+    /// Behind a `RefCell` because shaping happens while drawing, and the drawing is done
     /// from a shared borrow: merge mode's control rows borrow the app the
     /// layout lives in.
-    shaped: RefCell<Vec<Option<Arc<ShapedChunk>>>>,
+    shaped: RefCell<Vec<Option<Arc<Galley>>>>,
     /// The widest chunk shaped so far. Rows can run past `columns` -- delta
     /// does not truncate a unified diff -- and how far is not known until the
     /// row is shaped, so the horizontal extent grows as wider rows come into
@@ -656,9 +715,14 @@ impl PreparedLayout {
             .ctx()
             .accesskit_node_builder(ui.unique_id(), |_| {})
             .is_some();
+        let paused = paused_accesskit_passes(ui.ctx());
+        let expected_pass = previous_accessibility
+            .pass
+            .checked_add(1)
+            .and_then(|next| next.checked_add(paused.saturating_sub(previous_accessibility.paused)));
         let seed_accessibility = accesskit_active
             && (previous_accessibility.revision != self.accessibility_revision
-                || previous_accessibility.pass.checked_add(1) != Some(pass)
+                || expected_pass != Some(pass)
                 // `run_ui` discards every AccessKit update except its final
                 // multipass output. If this generation was first seeded in an
                 // earlier pass of the same frame, seed the final pass too.
@@ -679,7 +743,7 @@ impl PreparedLayout {
         let mut drawn_chunks = Vec::new();
         let mut children = Vec::new();
         for (section_index, section) in self.sections.iter().enumerate() {
-            if self.gap > 0.0 && plan.control_drawn(section_index, section, ui) {
+            if self.gap > 0.0 && plan.control_drawn(section_index, ui) {
                 let rect = Rect::from_min_size(
                     origin + Vec2::new(0.0, section.top),
                     Vec2::new(width, self.gap),
@@ -710,7 +774,7 @@ impl PreparedLayout {
                     Vec2::new(width, slot.height),
                 );
                 let id = chunk_id(ui, index);
-                let drawn = plan.drawn(index, id);
+                let drawn = plan.drawn(section_index, index, id);
                 // Selection ends and copies can need rows outside the clip.
                 // Only AccessKit needs a response for the remaining rows.
                 let needs_galley = drawn || ui.is_rect_visible(rect);
@@ -732,17 +796,16 @@ impl PreparedLayout {
                 // Anything painted needs its galley. In the app that is never
                 // more than `drawn`; a test that draws without a scroll area
                 // can put more of the layout inside the clip rect than that.
-                let shaped = needs_galley.then(|| self.shaped(ui.ctx(), index));
+                let galley = needs_galley.then(|| self.shaped(ui.ctx(), index));
                 let was_drawn = previous_accessibility.drawn.binary_search(&index).is_ok();
                 self.draw_chunk(
                     ui,
                     index,
                     response,
                     rect,
-                    shaped.as_deref(),
-                    column_width,
+                    galley,
                     ChunkFrame {
-                        mount: plan.mount(index, id),
+                        mount: plan.mount(section_index, index, id),
                         publish_accessibility: seed_accessibility || drawn || was_drawn,
                     },
                 );
@@ -774,17 +837,19 @@ impl PreparedLayout {
                         revision: self.accessibility_revision,
                         frame,
                         pass,
+                        paused,
                         drawn: drawn_chunks.clone(),
                     },
                 );
             });
         }
 
-        let (pressed, down, shift) = ui.input(|i| {
+        let (pressed, down, shift, pointer_pos) = ui.input(|i| {
             (
                 i.pointer.any_pressed(),
                 i.pointer.any_down(),
                 i.modifiers.shift,
+                i.pointer.interact_pos(),
             )
         });
         if pressed {
@@ -798,17 +863,25 @@ impl PreparedLayout {
                         focus: Some(id),
                     }
                 }
-                // Pressing anywhere but the diff gives its ends up. Consistent
-                // with egui, which clears the selection outright on
-                // `any_pressed && !any_hovered` (`:262-268`) -- and this is what
-                // stops a click on some other label pinning the whole diff.
-                None if !shift => ends = SelectionEnds::default(),
-                None => {}
+                // A shift-press outside the diff moves the focus end outside
+                // it; a plain press elsewhere gives both ends up, matching
+                // egui's `any_pressed && !any_hovered` clear.
+                None if shift => ends.focus = None,
+                None => ends = SelectionEnds::default(),
             }
-        } else if down && let Some(id) = hit {
-            // A drag that started elsewhere and entered the diff, mirroring
-            // `cursor_for`'s own `contains_pointer` branch (`:373-376`).
-            ends.focus = Some(id);
+        } else if down {
+            if let Some(id) = hit {
+                // A drag that started elsewhere and entered the diff, mirroring
+                // `cursor_for`'s own `contains_pointer` branch.
+                ends.focus = Some(id);
+            } else if ends.anchor.is_some()
+                && pointer_pos.is_some_and(|pos| !ui.clip_rect().contains(pos))
+            {
+                // A drag that left the diff viewport puts the focus end outside
+                // the diff so copying mounts through the boundary rather than
+                // stopping at the last hit chunk.
+                ends.focus = None;
+            }
         }
         ui.data_mut(|data| data.insert_temp(key, ends));
 
@@ -821,7 +894,7 @@ impl PreparedLayout {
 
     /// True when the body contains nothing to draw.
     pub fn is_empty(&self) -> bool {
-        is_empty(self.rows())
+        ansi::body(self.rows()).is_empty()
     }
 
     /// The rendered body as a single string, for checking chunked text against it.
@@ -830,25 +903,148 @@ impl PreparedLayout {
         join_rows(self.rows())
     }
 
-    /// The rendered line of every match, in document order, once per match.
+    /// The rows and starting-row byte spans that each match takes, in document order.
     ///
-    /// Row by row, which is exact for any query without a newline in it -- a
-    /// match cannot span two rows, and a scan restarting at each row break
-    /// finds what a scan of the joined text would. The find bar has exactly
-    /// one writer, a `TextEdit::singleline`, and egui 0.36.1 cannot put a
-    /// newline into one: paste is `replace(['\r','\n'], " ")`
-    /// (`text_edit/builder.rs:1121`), a typed bare `"\n"`/`"\r"` is skipped
-    /// (`:1129`), and Enter goes to focus handling.
-    pub fn matching_rows(&self, query: &str) -> Vec<usize> {
+    /// Most matches are in one row. Side by side, delta also breaks a long line
+    /// wherever its half ends, and a match at such a place goes on in the rows
+    /// below. Those are reconstructed as unwrapped logical lines per half in
+    /// `broken` only, in the columns that the text has there in each half, so
+    /// overlapping or multi-row matches match unwrapped `str::match_indices`
+    /// without counting twice or joining unrelated lines.
+    ///
+    /// A query has no newline in it: the find bar uses `TextEdit::singleline`,
+    /// which replaces pasted newlines with spaces and skips bare newline input.
+    pub fn matching_rows(
+        &self,
+        query: &str,
+        broken: impl IntoIterator<Item = (Range<usize>, [Range<usize>; 2])>,
+        marks: &WrapMarks<'_>,
+    ) -> Vec<FoundMatch> {
         if query.is_empty() {
             return Vec::new();
         }
-        let mut matches = Vec::new();
-        let mut scratch = String::new();
-        for (row, line) in self.rows().iter().enumerate() {
-            let text = row_text(line, &mut scratch);
-            matches.extend(text.match_indices(query).map(|_| row));
+        struct Segment {
+            row: usize,
+            row_bytes: Range<usize>,
+            logical_start: usize,
+            logical_end: usize,
         }
+        let mut matches = Vec::new();
+        let mut covered: std::collections::HashMap<usize, Vec<Range<usize>>> =
+            std::collections::HashMap::new();
+        let mut scratch = String::new();
+        let all_rows = self.rows();
+
+        for (hunk, halves) in broken {
+            // Restrict to rows that this layout actually draws (important in
+            // merge mode where separator/header rows sit outside `sections`).
+            let first_sec = self.sections.partition_point(|s| s.rows.end <= hunk.start);
+            for section in &self.sections[first_sec..] {
+                if section.rows.start >= hunk.end {
+                    break;
+                }
+                let start = hunk.start.max(section.rows.start).min(all_rows.len());
+                let end = hunk.end.min(section.rows.end).min(all_rows.len());
+                let rows = &all_rows[start..end];
+                for columns in &halves {
+                    let mut i = 0;
+                    while i < rows.len() {
+                        let row = row_text(&rows[i], &mut scratch);
+                        if i + 1 >= rows.len() || broken_off(&rows[i], row, columns, marks).is_none() {
+                            i += 1;
+                            continue;
+                        }
+                        let mut logical = String::new();
+                        let mut segments = Vec::new();
+                        let mut last_was_right = false;
+                        while i + 1 < rows.len() {
+                            let row = row_text(&rows[i], &mut scratch);
+                            let Some((row_bytes, is_right)) = broken_off(&rows[i], row, columns, marks) else {
+                                break;
+                            };
+                            let logical_start = logical.len();
+                            logical.push_str(&row[row_bytes.clone()]);
+                            let logical_end = logical.len();
+                            segments.push(Segment {
+                                row: start + i,
+                                row_bytes,
+                                logical_start,
+                                logical_end,
+                            });
+                            last_was_right = is_right;
+                            i += 1;
+                        }
+                        // Append the final continuation row of this wrapped logical line.
+                        let last_row = row_text(&rows[i], &mut scratch);
+                        let row_bytes = if let Some((bytes, _)) = broken_off(&rows[i], last_row, columns, marks) {
+                            bytes
+                        } else {
+                            let (mut bytes, _) = in_columns_bytes(&rows[i], last_row, columns);
+                            if last_was_right && !marks.right_prefix.is_empty() {
+                                let text = &last_row[bytes.clone()];
+                                if let Some(after_space) = text.strip_prefix(' ') {
+                                    let trimmed = after_space.trim_start_matches(' ');
+                                    if let Some(after_prefix) = trimmed.strip_prefix(marks.right_prefix) {
+                                        bytes.start = bytes.end - after_prefix.len();
+                                    }
+                                }
+                            }
+                            bytes
+                        };
+                        let logical_start = logical.len();
+                        logical.push_str(&last_row[row_bytes.clone()]);
+                        let logical_end = logical.len();
+                        segments.push(Segment {
+                            row: start + i,
+                            row_bytes,
+                            logical_start,
+                            logical_end,
+                        });
+                        i += 1;
+
+                        for seg in &segments {
+                            covered.entry(seg.row).or_default().push(seg.row_bytes.clone());
+                        }
+                        for (m_start, found) in logical.match_indices(query) {
+                            let m_end = m_start + found.len();
+                            let first_seg = segments.partition_point(|s| s.logical_end <= m_start);
+                            let last_seg = segments
+                                .partition_point(|s| s.logical_start < m_end)
+                                .saturating_sub(1);
+                            let s0 = &segments[first_seg];
+                            let s1 = &segments[last_seg];
+                            let b_start = s0.row_bytes.start + (m_start - s0.logical_start);
+                            let b_end = s0.row_bytes.start + (m_end.min(s0.logical_end) - s0.logical_start);
+                            matches.push(FoundMatch {
+                                rows: s0.row..s1.row + 1,
+                                bytes: b_start..b_end,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        for section in &self.sections {
+            for row in section.rows.clone() {
+                let Some(line) = all_rows.get(row) else {
+                    continue;
+                };
+                let text = row_text(line, &mut scratch);
+                let skipped = covered.get(&row).map(Vec::as_slice).unwrap_or(&[]);
+                for (at, found) in text.match_indices(query) {
+                    let end = at + found.len();
+                    if skipped.iter().any(|range| range.start <= at && end <= range.end) {
+                        continue;
+                    }
+                    matches.push(FoundMatch {
+                        rows: row..row + 1,
+                        bytes: at..end,
+                    });
+                }
+            }
+        }
+        matches.sort_by_key(|m| (m.rows.start, m.bytes.start));
         matches
     }
 
@@ -864,8 +1060,29 @@ impl PreparedLayout {
         Some(chunk.top + (row - chunk.rows.start) as f32 * self.line_height)
     }
 
+    /// Visual horizontal span `[left, right]` in points of byte range `bytes` on
+    /// `row`, measured from the shaped galley so proportional and wrapped matches
+    /// scroll to their drawn position.
+    pub fn match_x_range(&self, ctx: &Context, row: usize, bytes: Range<usize>) -> Option<[f32; 2]> {
+        let section = self.sections.partition_point(|s| s.rows.end <= row);
+        let section = self.sections.get(section)?;
+        if !section.rows.contains(&row) {
+            return None;
+        }
+        let chunk_index = section.chunks.start + (row - section.rows.start) / PREPARED_CHUNK_ROWS;
+        let chunk = &self.chunks[chunk_index];
+        let galley = self.shaped(ctx, chunk_index);
+        let placed = galley.rows.get(row - chunk.rows.start)?;
+        let mut scratch = String::new();
+        let text = row_text(self.rows().get(row)?, &mut scratch);
+        let start_char = text.get(..bytes.start)?.chars().count();
+        let end_char = start_char + text.get(bytes.start..bytes.end)?.chars().count();
+        let x = |c: usize| placed.pos.x + placed.row.glyphs.get(c).map_or(placed.row.size.x, |g| g.pos.x);
+        let (a, b) = (x(start_char), x(end_char));
+        Some([a.min(b), a.max(b)])
+    }
+
     /// How tall the whole diff is drawn, control rows included.
-    #[cfg(test)]
     pub fn height(&self) -> f32 {
         self.height
     }
@@ -895,13 +1112,13 @@ impl PreparedLayout {
     }
 
     /// The chunk's galley, shaping it first if it is not resident.
-    fn shaped(&self, ctx: &Context, index: usize) -> Arc<ShapedChunk> {
+    fn shaped(&self, ctx: &Context, index: usize) -> Arc<Galley> {
         let resident = self.shaped.borrow()[index].clone();
-        if let Some(shaped) = resident {
-            return shaped;
+        if let Some(galley) = resident {
+            return galley;
         }
         let rows = &self.rows()[self.chunks[index].rows.clone()];
-        let shaped = Arc::new(shape_chunk(
+        let galley = Arc::new(shape_chunk(
             ctx,
             rows,
             self.columns,
@@ -910,18 +1127,18 @@ impl PreparedLayout {
             self.line_height,
         ));
         debug_assert!(
-            (shaped.galley.size().y - self.chunks[index].height).abs() < 1.0,
+            (galley.size().y - self.chunks[index].height).abs() < 1.0,
             "a chunk of {} rows shaped to {} px, not {} px: the row height is not \
              snapped to the pixel grid, and every position below it is off",
             rows.len(),
-            shaped.galley.size().y,
+            galley.size().y,
             self.chunks[index].height,
         );
         self.widest
-            .set(self.widest.get().max(shaped.galley.size().x));
+            .set(self.widest.get().max(galley.size().x));
         self.shapes.set(self.shapes.get() + 1);
-        self.shaped.borrow_mut()[index] = Some(shaped.clone());
-        shaped
+        self.shaped.borrow_mut()[index] = Some(galley.clone());
+        galley
     }
 
     /// Drop every galley outside `keep` that was not drawn this frame.
@@ -963,12 +1180,14 @@ impl PreparedLayout {
                 // that end on is not known here: everything is between.
                 (Some(_), None) | (None, Some(_)) => Some((
                     Place {
-                        chunk: 0,
+                        section: 0,
                         rows: false,
+                        chunk: 0,
                     },
                     Place {
-                        chunk: self.chunks.len(),
+                        section: self.sections.len(),
                         rows: false,
+                        chunk: 0,
                     },
                 )),
                 // Both ends outside it. The diff could only lie between them
@@ -1002,30 +1221,33 @@ impl PreparedLayout {
         self.sections
             .iter()
             .enumerate()
-            .find_map(|(index, section)| {
+            .find_map(|(index, _)| {
                 (self.gap > 0.0 && control_id(ui, index) == id).then_some(Place {
-                    chunk: section.chunks.start,
+                    section: index,
                     rows: false,
+                    chunk: 0,
                 })
             })
             .or_else(|| {
                 (0..self.chunks.len())
                     .find(|&index| chunk_id(ui, index) == id)
-                    .map(|chunk| Place { chunk, rows: true })
+                    .map(|chunk| Place {
+                        section: self.chunks[chunk].section,
+                        rows: true,
+                        chunk,
+                    })
             })
     }
 
     /// Everything a chunk does once it has a `Response`. The order of the
     /// steps below is load-bearing; each says why.
-    #[allow(clippy::too_many_arguments)]
     fn draw_chunk(
         &self,
         ui: &Ui,
         index: usize,
         response: Response,
         rect: Rect,
-        shaped: Option<&ShapedChunk>,
-        column_width: f32,
+        galley: Option<Arc<Galley>>,
         frame: ChunkFrame,
     ) {
         let galley_pos = rect.left_top();
@@ -1062,36 +1284,11 @@ impl PreparedLayout {
         }
 
         // Not shaped means not drawn: there is nothing to paint or hit-test.
-        let Some(shaped) = shaped else {
+        let Some(galley) = galley else {
             return;
         };
-        let galley = shaped.galley.clone();
 
-        if visible {
-            for fill in &shaped.erase_fills {
-                let Some(row) = galley.rows.get(fill.row) else {
-                    continue;
-                };
-                let row_rect = row.rect().translate(galley_pos.to_vec2());
-                let start =
-                    (galley_pos.x + fill.from_column as f32 * column_width).max(row_rect.right());
-                let end = galley_pos.x + self.columns as f32 * column_width;
-                if start < end {
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_max(
-                            egui::pos2(start, row_rect.top()),
-                            egui::pos2(end, row_rect.bottom()),
-                        ),
-                        0.0,
-                        fill.background,
-                    );
-                }
-            }
-        }
-
-        // This is what paints the galley (`label_text_selection.rs:187`), so it
-        // has to come after the erase fills or the background would be painted
-        // over the text.
+        // This is what paints the galley (`label_text_selection.rs:187`).
         if visible || frame.mount == Mount::Anchored {
             egui::text_selection::LabelSelectionState::label_text_selection(
                 ui,
@@ -1140,7 +1337,7 @@ impl PreparedLayout {
     }
 
     #[cfg(test)]
-    fn shaped_chunk(&self, ctx: &Context, index: usize) -> Arc<ShapedChunk> {
+    pub(crate) fn shaped_chunk(&self, ctx: &Context, index: usize) -> Arc<Galley> {
         self.shaped(ctx, index)
     }
 }
@@ -1178,6 +1375,44 @@ fn join_rows(rows: &[Line]) -> String {
         }
     }
     out
+}
+
+/// The texts of a row's spans. delta has measured each of them by itself.
+fn texts(line: &Line) -> impl Iterator<Item = &str> {
+    line.spans.iter().map(|span| span.text.as_str())
+}
+
+/// The byte range a row has in these columns, and whether it fills them.
+fn in_columns_bytes(line: &Line, row: &str, columns: &Range<usize>) -> (Range<usize>, bool) {
+    let [(start, first), (end, last)] = [columns.start, columns.end]
+        .map(|column| grid::character_at(row, texts(line), column));
+    (start..end, (first..last) == *columns)
+}
+
+/// The byte range in `row` of the wrapped content in `columns` (excluding the
+/// wrap mark), plus whether the mark indicates a right-aligned continuation.
+fn broken_off(
+    line: &Line,
+    row: &str,
+    columns: &Range<usize>,
+    marks: &WrapMarks<'_>,
+) -> Option<(Range<usize>, bool)> {
+    let (bytes, is_full) = in_columns_bytes(line, row, columns);
+    if !is_full {
+        return None;
+    }
+    let text = &row[bytes.clone()];
+    // A wide character that had no room left a space behind the mark.
+    let marked = text.strip_suffix(' ').unwrap_or(text);
+    for (mark, is_right) in [(marks.right_end, true), (marks.left_end, false)] {
+        if !mark.is_empty()
+            && let Some(piece) = marked.strip_suffix(mark)
+            && !piece.is_empty()
+        {
+            return Some((bytes.start..bytes.start + piece.len(), is_right));
+        }
+    }
+    None
 }
 
 /// The line each match starts on, counting from the start of `text`: what
@@ -1265,6 +1500,7 @@ pub fn prepare_layout(
         while start < span.end {
             let end = (start + PREPARED_CHUNK_ROWS).min(span.end);
             chunks.push(ChunkSlot {
+                section: index,
                 rows: start..end,
                 top: at(drawn_rows, index + 1),
                 height: (end - start) as f32 * line_height,
@@ -1298,8 +1534,12 @@ pub fn prepare_layout(
     }
 }
 
-/// Shape one chunk's rows. Has to run on the UI thread, because font shaping
-/// belongs to egui's [`Context`].
+/// Shape one chunk's rows and put them on the grid. Has to run on the UI thread,
+/// because font shaping belongs to egui's [`Context`].
+///
+/// The galley holds the rows' own characters and nothing else. The tail that
+/// `ESC[K` paints up to the right edge is not file content, and must not turn
+/// into trailing whitespace when the user copies a selection.
 fn shape_chunk(
     ctx: &Context,
     rows: &[Line],
@@ -1307,7 +1547,7 @@ fn shape_chunk(
     font: FontId,
     palette: &Palette,
     line_height: f32,
-) -> ShapedChunk {
+) -> Galley {
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
     job.keep_trailing_whitespace = true;
@@ -1317,38 +1557,75 @@ fn shape_chunk(
         line_height: Some(line_height),
         ..Default::default()
     };
-    let mut erase_fills = Vec::new();
+    let mut marks: Vec<Mark> = Vec::new();
+    let mut cuts = Vec::with_capacity(rows.len());
 
     for (row, line) in rows.iter().enumerate() {
         if row > 0 {
             job.append("\n", 0.0, plain.clone());
         }
-        let mut used = 0usize;
+        let mut spans = Vec::with_capacity(line.spans.len());
+        let mut from = 0;
+        let mut last_for: [Option<usize>; 3] = [None; 3];
+        let mut mark = |kind, from, to, color| {
+            let slot = match kind {
+                MarkKind::Background => 0,
+                MarkKind::Underline => 1,
+                MarkKind::Strikethrough => 2,
+            };
+            if color == Color32::TRANSPARENT {
+                last_for[slot] = None;
+                return;
+            }
+            if let Some(i) = last_for[slot]
+                && marks[i].row == row
+                && marks[i].kind == kind
+                && marks[i].color == color
+                && marks[i].to == Some(from)
+            {
+                // One colour behind the many spans of a highlighted line,
+                // coalesced independently of interleaved underline/strike marks.
+                marks[i].to = to;
+            } else {
+                last_for[slot] = Some(marks.len());
+                marks.push(Mark { row, kind, from, to, color });
+            }
+        };
         // Keep OSC 8 text selectable. This build has no URL opener, and even
         // a file link can name the /dev/fd pipe used to feed Git a snapshot.
         for span in &line.spans {
-            used += UnicodeWidthStr::width(span.text.as_str());
-            job.append(
-                &span.text,
-                0.0,
-                format_for(&span.style, font.clone(), palette, line_height),
-            );
+            let mut format = format_for(&span.style, font.clone(), palette, line_height);
+            let to = from + span.text.chars().count();
+            // epaint would start and end these at the characters' pictures.
+            mark(MarkKind::Background, from, Some(to), std::mem::take(&mut format.background));
+            mark(MarkKind::Underline, from, Some(to), std::mem::take(&mut format.underline).color);
+            mark(MarkKind::Strikethrough, from, Some(to), std::mem::take(&mut format.strikethrough).color);
+            spans.push((span.text.as_str(), format));
+            from = to;
         }
-        if let Some(bg) = line.fill_to_eol
-            && columns > used
-        {
-            erase_fills.push(EraseFill {
-                row,
-                from_column: used,
-                background: palette.resolve(bg),
-            });
+        if let Some(bg) = line.fill_to_eol {
+            mark(MarkKind::Background, from, None, palette.resolve(bg));
         }
+        cuts.push(grid::append(&mut job, &spans, line_height));
     }
 
-    ShapedChunk {
-        galley: ctx.fonts_mut(|fonts| fonts.layout_job(job)),
-        erase_fills,
-    }
+    let pixels_per_point = ctx.pixels_per_point();
+    ctx.fonts_mut(|fonts| {
+        let cells = Cells::new(fonts, &font, columns, pixels_per_point);
+        // Around the galley cache: it would hand out rows that it keeps as well,
+        // so that every one of them had to be copied before it is changed.
+        let mut galley = epaint::text::layout(fonts.fonts, pixels_per_point, Arc::new(job));
+        let mut marks = marks.as_slice();
+        for (index, (placed, cut)) in galley.rows.iter_mut().zip(&cuts).enumerate() {
+            let row = Arc::make_mut(&mut placed.row);
+            let places = cut.as_ref().map(|cut| cells.place(row, &galley.job, cut)).unwrap_or_default();
+            let own = marks.iter().take_while(|mark| mark.row == index).count();
+            cells.paint(row, &marks[..own], &places);
+            marks = &marks[own..];
+        }
+        grid::remeasure(&mut galley);
+        galley
+    })
 }
 
 /// True when *any* label selection exists, in any viewport -- including the
@@ -1362,72 +1639,6 @@ fn label_selection_active(ctx: &Context) -> bool {
     ctx.plugin::<egui::text_selection::LabelSelectionState>()
         .lock()
         .has_selection()
-}
-
-/// Build the former one-block layout used by regression tests.
-///
-/// Production rendering now uses bounded chunks: egui stitches selection across
-/// adjacent labels, while the scroll view can omit chunks outside its viewport.
-///
-/// The rows are used exactly as given: trimming belongs to `ansi::body`, which
-/// has to be the only place that decides where the body starts, or the row
-/// indices the hunks were located against silently shift.
-///
-/// `columns` must be the width delta itself laid out against, not the window's
-/// current width: the padding below has to land where delta thought the right
-/// edge was, and during a re-render those two disagree.
-#[cfg(test)]
-pub fn to_layout_job(
-    rows: &[Line],
-    columns: usize,
-    font: FontId,
-    palette: &Palette,
-    line_height: f32,
-) -> LayoutJob {
-    let mut job = LayoutJob::default();
-    job.wrap.max_width = f32::INFINITY;
-    let plain = TextFormat {
-        font_id: font.clone(),
-        // A blank line takes its height from the format of whatever *opened*
-        // the paragraph -- which is this newline. Leave it unset and every empty
-        // row in the diff is shorter than the rows around it.
-        line_height: Some(line_height),
-        ..Default::default()
-    };
-
-    for (idx, line) in rows.iter().enumerate() {
-        if idx > 0 {
-            job.append("\n", 0.0, plain.clone());
-        }
-        let mut used = 0usize;
-        for span in &line.spans {
-            used += UnicodeWidthStr::width(span.text.as_str());
-            job.append(
-                &span.text,
-                0.0,
-                format_for(&span.style, font.clone(), palette, line_height),
-            );
-        }
-        // `ESC[K` asks the terminal to paint the current background out to the
-        // right edge. delta already knows the column count -- we passed it via
-        // --width -- so padding with spaces in that background reproduces it
-        // exactly, and keeps the whole diff inside one selectable text block.
-        if let Some(bg) = line.fill_to_eol
-            && columns > used
-        {
-            let pad = " ".repeat(columns - used);
-            let style = Style {
-                bg: Some(bg),
-                ..Default::default()
-            };
-            job.append(
-                &pad,
-                0.0,
-                format_for(&style, font.clone(), palette, line_height),
-            );
-        }
-    }
-    job
 }
 
 fn format_for(style: &Style, font: FontId, palette: &Palette, line_height: f32) -> TextFormat {
@@ -1575,14 +1786,7 @@ mod tests {
             }];
             let prepared = layout_with(&rows, Sections::Whole, 8);
             assert_eq!(prepared.to_text(), "abc");
-            assert_eq!(
-                prepared.shaped_chunk(ui.ctx(), 0).erase_fills,
-                &[EraseFill {
-                    row: 0,
-                    from_column: 3,
-                    background: Color32::BLACK,
-                }]
-            );
+            assert_eq!(prepared.shaped_chunk(ui.ctx(), 0).text(), "abc");
             let before = ui.min_rect();
             show(&prepared, ui, ui.max_rect(), 7.0);
             assert!(ui.min_rect().union(before).width() >= 56.0);
@@ -1603,7 +1807,7 @@ mod tests {
             }];
             let prepared = layout_with(&rows, Sections::Whole, 8);
             assert_eq!(prepared.to_text(), "αβγ!");
-            assert_eq!(prepared.shaped_chunk(ui.ctx(), 0).galley.text(), "αβγ!");
+            assert_eq!(prepared.shaped_chunk(ui.ctx(), 0).text(), "αβγ!");
         });
     }
 
@@ -1743,7 +1947,6 @@ mod tests {
         let rows = ansi::parse(b"\x1b[48;2;0;40;0m\x1b[0K\x1b[0m\n");
         let prepared = layout(&rows);
         assert_eq!(prepared.to_text(), "", "an erase fill contributes no selectable padding");
-        assert!(!is_empty(&rows));
         assert!(!prepared.is_empty(), "keep the navigation, Find and Copy controls");
     }
 
@@ -1762,11 +1965,11 @@ mod tests {
             for (index, chunk) in prepared.chunks.iter().enumerate() {
                 // What AccessKit is told and what is painted are one text.
                 let shaped = prepared.shaped_chunk(ui.ctx(), index);
-                assert_eq!(shaped.galley.text(), prepared.chunk_text(index));
-                let first = shaped.galley.text().lines().next().unwrap();
+                assert_eq!(shaped.text(), prepared.chunk_text(index));
+                let first = shaped.text().lines().next().unwrap();
                 assert_eq!(lines[chunk.rows.start], first);
-                counted += shaped.galley.text().lines().count();
-                assert_eq!(shaped.galley.size().y, chunk.height);
+                counted += shaped.text().lines().count();
+                assert_eq!(shaped.size().y, chunk.height);
             }
             assert_eq!(counted, rows.len());
         });
@@ -1795,7 +1998,7 @@ mod tests {
         );
         let mut output = ctx.run_ui(Default::default(), |ui| {
             assert_eq!(
-                prepared.shaped_chunk(ui.ctx(), 0).galley.size().y,
+                prepared.shaped_chunk(ui.ctx(), 0).size().y,
                 PREPARED_CHUNK_ROWS as f32 * height
             );
         });
@@ -1832,16 +2035,23 @@ mod tests {
         // found row by row, both have to come out as they do from the text.
         rows[5].spans = vec![span("nee", None), span("dle needle", None)];
         let prepared = layout(&rows);
+        let starts = |prepared: &PreparedLayout, query| {
+            prepared
+                .matching_rows(query, [], &WrapMarks::default())
+                .into_iter()
+                .map(|m| m.rows.start)
+                .collect::<Vec<_>>()
+        };
 
         assert_eq!(prepared.chunk_count(), 2);
         assert_eq!(
-            prepared.matching_rows("needle"),
+            starts(&prepared, "needle"),
             vec![0, 5, 5, n - 1, n, n + 3]
         );
         // A dropped or doubled seam break would move every index past the
         // seam by one, and this is what would catch it.
         assert_eq!(
-            prepared.matching_rows("needle"),
+            starts(&prepared, "needle"),
             line_offsets(&prepared.to_text(), "needle")
         );
     }
@@ -1856,7 +2066,7 @@ mod tests {
             let plan = prepared.mount_plan(ui, viewport, SelectionEnds::default(), false);
 
             let drawn = (0..8)
-                .filter(|&i| plan.drawn(i, ids[i]))
+                .filter(|&i| plan.drawn(prepared.chunks[i].section, i, ids[i]))
                 .collect::<Vec<_>>();
             assert_eq!(drawn, vec![2, 3]);
         });
@@ -1877,7 +2087,7 @@ mod tests {
             let plan = prepared.mount_plan(ui, viewport, straddling, false);
             assert_eq!(
                 (0..8)
-                    .filter(|&i| plan.drawn(i, ids[i]))
+                    .filter(|&i| plan.drawn(prepared.chunks[i].section, i, ids[i]))
                     .collect::<Vec<_>>(),
                 vec![0, 2, 3, 7],
                 "both ends, and nothing between them"
@@ -1894,7 +2104,7 @@ mod tests {
             let plan = prepared.mount_plan(ui, viewport, above, false);
             assert_eq!(
                 (0..8)
-                    .filter(|&i| plan.drawn(i, ids[i]))
+                    .filter(|&i| plan.drawn(prepared.chunks[i].section, i, ids[i]))
                     .collect::<Vec<_>>(),
                 vec![0, 1, 4, 5]
             );
@@ -1911,7 +2121,7 @@ mod tests {
             let drawn = |ends: SelectionEnds| {
                 let plan = prepared.mount_plan(ui, viewport, ends, true);
                 (0..8)
-                    .filter(|&i| plan.drawn(i, ids[i]))
+                    .filter(|&i| plan.drawn(prepared.chunks[i].section, i, ids[i]))
                     .collect::<Vec<_>>()
             };
 
@@ -1959,10 +2169,10 @@ mod tests {
             let drawn = |ends: SelectionEnds, copying: bool| {
                 let plan = prepared.mount_plan(ui, viewport, ends, copying);
                 let controls = (0..50)
-                    .filter(|&s| plan.control_drawn(s, &prepared.sections[s], ui))
+                    .filter(|&s| plan.control_drawn(s, ui))
                     .collect::<Vec<_>>();
                 let chunks = (0..50)
-                    .filter(|&i| plan.drawn(i, chunk_id(ui, i)))
+                    .filter(|&i| plan.drawn(prepared.chunks[i].section, i, chunk_id(ui, i)))
                     .collect::<Vec<_>>();
                 (controls, chunks)
             };
@@ -2698,12 +2908,127 @@ mod tests {
     }
 
     #[test]
-    fn legacy_layout_job_keeps_padding_until_the_owner_integrates_prepared_labels() {
+    fn accesskit_pause_does_not_reseed_large_diff_on_resume() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let rows = numbered_rows(PREPARED_CHUNK_ROWS * 128);
+        let prepared = layout(&rows);
+
+        let initial = accesskit_pass(&ctx, &prepared, small_screen());
+        let initial_chunks = initial
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == accesskit::Role::Label)
+            .count();
+        assert_eq!(initial_chunks, prepared.chunk_count());
+
+        // Simulate ReaderTree pausing AccessKit for one frame (as happens
+        // during pointer hover or rapid scroll).
+        note_accesskit_paused(&ctx);
+        let mut paused_pass = ctx.run_ui(small_screen(), |_ui| {});
+        paused_pass.textures_delta.clear();
+
+        // Resuming on the same retained layout must not re-seed every chunk.
+        let resumed = accesskit_pass(&ctx, &prepared, small_screen());
+        let resumed_chunks = resumed
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == accesskit::Role::Label)
+            .count();
+        assert!(
+            resumed_chunks <= 4,
+            "resuming after an AccessKit pause re-seeded {resumed_chunks} of {} chunks",
+            prepared.chunk_count()
+        );
+    }
+
+    #[test]
+    fn matching_rows_respects_wrap_marks_sections_and_non_overlapping_parity() {
+        let marks = WrapMarks::default();
+        // Punctuation alone (e.g. a trailing "!" without the wrap symbol) must
+        // not falsely join two adjacent rows, while an actual wrap symbol does.
+        let rows = [
+            Line { spans: vec![span(" 1 │ foo!  ", None)], fill_to_eol: None },
+            Line { spans: vec![span(" 2 │ bar   ", None)], fill_to_eol: None },
+            Line { spans: vec![span(" 3 │ alpha↴", None)], fill_to_eol: None },
+            Line { spans: vec![span("   │  …beta", None)], fill_to_eol: None },
+            Line { spans: vec![span(" 4 │ ===   ", None)], fill_to_eol: None },
+            Line { spans: vec![span(" 5 │ hidden-match", None)], fill_to_eol: None },
+        ];
+        // Build a layout that only includes rows 0..5 (excluding row 5 as in
+        // merge mode where rows outside hunks are not drawn).
+        let ctx = Context::default();
+        let palette = Palette::from_tokens(&Tokens::dark());
+        let prepared = prepare_layout(
+            Arc::from(rows),
+            0..6,
+            Sections::Hunks {
+                spans: std::slice::from_ref(&(0..5)),
+                control_height: 0.0,
+            },
+            40,
+            FontId::monospace(12.5),
+            &palette,
+            row_height(17.0, 1.0),
+        );
+        let cols = || [(0..6, [5..11, 11..11])];
+        assert!(
+            prepared.matching_rows("foobar", cols(), &marks).is_empty(),
+            "punctuation '!' must not be treated as a wrap mark"
+        );
+        let wrapped = prepared.matching_rows("alphabeta", cols(), &marks);
+        assert_eq!(wrapped.len(), 1);
+        assert_eq!(wrapped[0].rows, 2..4);
+        assert!(
+            prepared.matching_rows("hidden-match", cols(), &marks).is_empty(),
+            "rows outside drawn sections must not produce Find matches"
+        );
+        // Non-overlapping match parity: "===" has exactly one "==" match.
+        assert_eq!(prepared.matching_rows("==", cols(), &marks).len(), 1);
+
+        // match_x_range returns an ordered pixel span for a drawn row.
+        ctx.set_fonts(crate::fonts::test_definitions());
+        ctx.begin_pass(small_screen());
+        let x = prepared
+            .match_x_range(&ctx, 0, " 1 │ ".len().." 1 │ foo".len())
+            .expect("drawn row has a visual x range");
+        ctx.end_pass().textures_delta.clear();
+        assert!(x[1] > x[0], "match span must have positive width: {x:?}");
+    }
+
+    #[test]
+    fn horizontal_arrows_scroll_wide_diff() {
+        let ctx = Context::default();
         let rows = [Line {
-            spans: vec![span("abc", None)],
-            fill_to_eol: Some(Color::Indexed(1)),
+            spans: vec![span(&"x".repeat(300), None)],
+            fill_to_eol: None,
         }];
-        let job = to_layout_job(&rows, 8, FontId::monospace(12.0), &palette(), 16.0);
-        assert_eq!(job.text, "abc     ");
+        let prepared = layout(&rows);
+        let mut offset_x = 0.0;
+        let run = |input: egui::RawInput, offset_x: &mut f32| {
+            let mut output = ctx.run_ui(input, |ui| {
+                let out = egui::ScrollArea::both().show_viewport(ui, |ui, viewport| {
+                    diff_region(ui);
+                    show(&prepared, ui, viewport, 7.0);
+                });
+                *offset_x = out.state.offset.x;
+            });
+            output.textures_delta.clear();
+        };
+        run(small_screen(), &mut offset_x);
+        ctx.memory_mut(|m| m.request_focus(diff_region_id()));
+        run(small_screen(), &mut offset_x);
+        run(
+            with_events(vec![Event::Key {
+                key: Key::ArrowRight,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]),
+            &mut offset_x,
+        );
+        run(small_screen(), &mut offset_x);
+        assert!(offset_x > 0.0, "ArrowRight should scroll wide diff horizontally, got {offset_x}");
     }
 }

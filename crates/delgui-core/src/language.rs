@@ -1,13 +1,15 @@
 //! Guessing a syntax from pasted text.
 //!
 //! delta infers highlighting from a filename, and a pasted panel has none. A
-//! file panel can borrow its extension, but a paste has to be sniffed.
+//! file panel can borrow the file's name, but a paste has to be sniffed.
 //!
 //! The bias here is deliberately towards **returning `None`**. Prose is a normal
 //! thing to paste, and delta renders unhighlighted text perfectly well, whereas
 //! prose mistaken for code gets sprayed with meaningless colour. A wrong guess
 //! is worse than no guess, so every rule below demands positive evidence and
-//! ties are resolved as "don't know".
+//! ties are resolved as "don't know". Words are not enough evidence for most
+//! languages, because many keywords are everyday English: the text also has to
+//! contain the punctuation of code.
 
 use std::cmp::Reverse;
 
@@ -40,9 +42,11 @@ pub fn detect(text: &str) -> Option<&'static str> {
         return None;
     }
 
-    // Unambiguous openings first: these are structural, not statistical.
-    if let Some(rest) = trimmed.strip_prefix("#!") {
-        let line = rest.lines().next().unwrap_or_default();
+    // Unambiguous openings first: these are structural, not statistical. Rust
+    // files may begin with an attribute, `#![allow(…)]`, which is no shebang.
+    if let Some(rest) = trimmed.strip_prefix("#!").filter(|rest| !rest.starts_with('[')) {
+        let line = rest.lines().next().unwrap_or_default().trim();
+        let interpreter = shebang_interpreter(line);
         for (needle, lang) in [
             ("python", "py"),
             ("node", "js"),
@@ -52,25 +56,24 @@ pub fn detect(text: &str) -> Option<&'static str> {
             ("zsh", "sh"),
             ("sh", "sh"),
         ] {
-            if line.contains(needle) {
+            if interpreter.starts_with(needle) {
                 return Some(lang);
             }
         }
         return Some("sh");
     }
-    if trimmed.starts_with("<?xml") || trimmed.starts_with("<!DOCTYPE html") {
-        return Some(if trimmed.starts_with("<?xml") {
-            "xml"
-        } else {
-            "html"
-        });
+    if trimmed.starts_with("<?xml") {
+        return Some("xml");
     }
-    if looks_like_json(trimmed) {
+    if trimmed.get(..14).is_some_and(|head| head.eq_ignore_ascii_case("<!doctype html")) {
+        return Some("html");
+    }
+    if looks_like_json(trimmed, text) {
         return Some("json");
     }
     if sample
         .lines()
-        .any(|l| l.starts_with("@@ ") || l.starts_with("diff --git "))
+        .any(|l| l.starts_with("@@ -") || l.starts_with("diff --git "))
     {
         return Some("diff");
     }
@@ -87,17 +90,41 @@ pub fn detect(text: &str) -> Option<&'static str> {
         .collect();
     scores.sort_by_key(|(_, score)| Reverse(*score));
 
-    match scores.as_slice() {
-        // A clear winner, or a tie we refuse to break.
-        [(lang, best), rest @ ..] if *best >= THRESHOLD => {
-            if rest.first().is_some_and(|(_, second)| *second == *best) {
-                None
-            } else {
-                Some(lang)
+    // A clear winner, or a tie we refuse to break.
+    let [(lang, best), rest @ ..] = scores.as_slice() else { return None };
+    let clear = *best >= THRESHOLD && rest.first().is_none_or(|(_, second)| second < best);
+    // YAML and SQL are mostly words, and their needles are not English ones.
+    // Plain Ruby (`module`/`def` ... `end`) can also have no punctuation.
+    let is_code = || {
+        matches!(*lang, "yaml" | "sql")
+            || (*lang == "rb" && has_ruby_structure(&sample))
+            || has_code_punctuation(&sample)
+    };
+    (clear && is_code()).then_some(*lang)
+}
+
+fn shebang_interpreter(line: &str) -> &str {
+    let mut parts = line.split_whitespace();
+    let Some(first) = parts.next() else { return "" };
+    let program = first.rsplit('/').next().unwrap_or(first);
+    if program == "env" {
+        for arg in parts {
+            if arg == "-S" || arg.starts_with('-') || arg.contains('=') {
+                continue;
             }
+            return arg.rsplit('/').next().unwrap_or(arg);
         }
-        _ => None,
     }
+    program
+}
+
+fn has_ruby_structure(sample: &str) -> bool {
+    let starts_block = sample.lines().any(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with("def ") || trimmed.starts_with("module ") || trimmed.starts_with("class ")
+    });
+    let ends_block = sample.lines().any(|line| line.trim() == "end");
+    starts_block && ends_block
 }
 
 /// Copy a representative prefix without splitting a UTF-8 code point.
@@ -128,18 +155,22 @@ fn sample(text: &str) -> String {
 }
 
 /// Match a needle only when it stands alone, so that "in" inside "point" or
-/// "fn" inside "info" does not count. This is what keeps prose scoring at zero.
+/// "fn" inside "info" does not count.
+///
+/// Prose still scores with needles that are words of their own: "new", "public"
+/// and "class" are three for Java. [`has_code_punctuation`] is what rejects it.
 fn contains_token(haystack: &str, needle: &str) -> bool {
-    let boundary = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric() && c != '_');
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let boundary = |c: Option<char>| c.is_none_or(|c| !is_word(c));
+    let check_start = needle.chars().next().is_some_and(is_word);
+    let check_end = needle.chars().next_back().is_some_and(is_word);
     let mut from = 0;
     while let Some(idx) = haystack[from..].find(needle) {
         let start = from + idx;
         let end = start + needle.len();
         let before = haystack[..start].chars().next_back();
         let after = haystack[end..].chars().next();
-        // Punctuation-only needles ("=>", "::") carry their own boundaries.
-        let needs_boundary = needle.chars().next().is_some_and(char::is_alphanumeric);
-        if !needs_boundary || (boundary(before) && boundary(after)) {
+        if (!check_start || boundary(before)) && (!check_end || boundary(after)) {
             return true;
         }
         from = end;
@@ -147,14 +178,43 @@ fn contains_token(haystack: &str, needle: &str) -> bool {
     false
 }
 
-fn looks_like_json(t: &str) -> bool {
-    let starts = t.starts_with('{') || t.starts_with('[');
-    let ends = t.trim_end().ends_with('}') || t.trim_end().ends_with(']');
-    starts && ends && t.contains("\":")
+/// Whether at least two in a hundred visible characters are ones that code is
+/// full of and prose is not.
+///
+/// A long line counts with its beginning only. Otherwise one line of minified
+/// data would outweigh all the lines around it.
+fn has_code_punctuation(sample: &str) -> bool {
+    let (mut marks, mut all) = (0usize, 0usize);
+    for c in sample.lines().flat_map(|line| line.chars().take(200)).filter(|c| !c.is_whitespace()) {
+        all += 1;
+        marks += usize::from("{}()[];=<>_$&|#@".contains(c));
+    }
+    marks * 100 >= all * 2
 }
 
-/// Tokens that are rare in prose and common in the language. Kept small on
-/// purpose: more needles means more ways for an English paragraph to score.
+/// `whole` is the text that `sample` begins: the bracket that closes a document
+/// is at the end of it, however long it is.
+fn looks_like_json(sample: &str, whole: &str) -> bool {
+    let end = whole.trim_end();
+    let paired = (sample.starts_with('{') && end.ends_with('}'))
+        || (sample.starts_with('[') && end.ends_with(']'));
+    if !paired || !sample.contains("\":") {
+        return false;
+    }
+    // Check the first non-whitespace token inside the outer container so
+    // prose (`[Note: "hi": bye]`) and JS/Rust blocks (`{ const x = {"a": 1}; }`)
+    // are not mistaken for JSON.
+    let inner = sample[1..].trim_start();
+    if sample.starts_with('{') {
+        inner.starts_with('"') || inner.starts_with('}')
+    } else {
+        inner.starts_with(['{', '[', '"', ']'])
+    }
+}
+
+/// Tokens that are common in the language. Kept small on purpose, because many
+/// of them are English words as well: more needles means more ways for a
+/// paragraph to score.
 #[rustfmt::skip]
 const RULES: &[(&str, &[&str])] = &[
     ("rs",   &["fn", "let", "impl", "pub", "->", "::", "match", "mut", "use", "&str", "Vec<"]),
@@ -175,7 +235,7 @@ const RULES: &[(&str, &[&str])] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_SAMPLE_BYTES, detect, sample};
+    use super::{MAX_SAMPLE_BYTES, MAX_SAMPLE_LINES, detect, sample};
 
     /// The case that matters most: prose must not be mistaken for code.
     #[test]
@@ -190,6 +250,15 @@ mod tests {
              writing them to disk. Our approach lets the user paste directly, and\n\
              defers rendering to an existing tool.",
             "shopping list\nmilk\nbread\nsomething for dinner\n",
+            // Enough keywords of Java, JavaScript or Rust for a clear winner, in plain sentences.
+            "The new policy is open to the public and extends to every class of customer.",
+            "The tenant shall return the keys. This contract is null and void if the parties\n\
+             let the term lapse. The function room is excluded.",
+            "Dear all,\n\nPlease let us know which seats you want to use. The match starts at\n\
+             eight; the pub next door is open before the game.\n\nThanks",
+            "This License does not grant the public a new class of rights: it extends the ones\n\
+             you have. The covered work must carry prominent notices (see section 5), and any\n\
+             import into a static archive is void.",
             "",
             "   \n\n  ",
         ];
@@ -230,6 +299,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_rust_attribute_is_not_a_shebang() {
+        let code = "#![allow(dead_code)]\nuse std::fs;\n\nfn main() {\n    let mut x: Vec<u8> = Vec::new();\n    x.push(1);\n}\n";
+        assert_eq!(detect(code), Some("rs"));
+        assert_eq!(detect("#!/usr/bin/unknown\nx\n"), Some("sh"));
+    }
+
+    /// The closing bracket lies outside the sample in both of the long ones.
+    #[test]
+    fn json_is_recognised_whatever_its_length() {
+        for (entries, value) in [(1, "1".to_string()), (MAX_SAMPLE_LINES, "1".into()), (3, format!("\"{}\"", "x".repeat(MAX_SAMPLE_BYTES)))] {
+            let lines: Vec<String> = (0..entries).map(|n| format!("  \"key {n}\": {value}")).collect();
+            let text = format!("{{\n{}\n}}\n\n", lines.join(",\n"));
+            assert_eq!(detect(&text), Some("json"), "{entries} entries, {} bytes", text.len());
+            assert_eq!(detect(&format!("{text}and a remark")), None, "{entries} entries and more text");
+        }
+    }
+
     /// Markdown is mostly prose, and delta highlights it very lightly. Guessing
     /// wrong here costs more than leaving it alone.
     #[test]
@@ -264,5 +351,18 @@ mod tests {
         text.push_str(&"x".repeat(MAX_SAMPLE_BYTES * 2));
 
         assert_eq!(detect(&text), Some("rs"));
+    }
+
+    #[test]
+    fn edge_cases_in_tokens_shebangs_json_html_and_ruby() {
+        assert_eq!(detect("[Note: he said \"hello\": then left]"), None);
+        assert_eq!(detect("@@ note: revisit later\n"), None);
+        assert_eq!(detect("<!doctype html><html><body>hi</body></html>"), Some("html"));
+        assert_eq!(detect("#!/Users/pythonista/bin/ruby\nputs 1\n"), Some("rb"));
+        assert_eq!(detect("module Greeter\n  def greet\n    puts name\n  end\nend\n"), Some("rb"));
+        assert!(super::contains_token("Vec<u8>", "Vec<"));
+        assert!(super::contains_token("print(x)", "print("));
+        assert!(!super::contains_token("&string", "&str"));
+        assert!(!super::contains_token("my__init__x", "__init__"));
     }
 }

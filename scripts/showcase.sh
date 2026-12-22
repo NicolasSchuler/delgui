@@ -8,7 +8,7 @@
 # it is committed. CONTRIBUTING.md, "Updating screenshots", has the checklist.
 
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd -- "$(dirname -- "$0")/.."
 
 # The scenes draw the app as the platform they run on has it: ⌘ or Ctrl in every
 # chord label, and that platform's interface font. The README shows the Mac.
@@ -24,10 +24,6 @@ out=$(mktemp -d)
 config=$(mktemp -d)
 trap 'rm -rf "$out" "$config"' EXIT
 
-# delta falls back to BAT_THEME for its syntax theme, and --no-gitconfig does
-# not switch that off. Unset, every machine draws delta's own default; the
-# scenes refuse to run with it set.
-unset BAT_THEME
 # The app keeps the user's git config out of the diff step, but not git's
 # attributes: a user-level file ($XDG_CONFIG_HOME/git/attributes) or a system
 # one with a wildcard diff driver (such as `* diff=...`) still matches the
@@ -35,7 +31,7 @@ unset BAT_THEME
 # the take controls are labelled with.
 export XDG_CONFIG_HOME="$config" GIT_ATTR_NOSYSTEM=1
 
-DELGUI_SHOWCASE_DIR="$out" cargo test -p delgui --bin delgui -- --ignored app::showcase::
+DELGUI_SHOWCASE_DIR="$out" cargo test --locked -p delgui --bin delgui -- --ignored app::showcase::
 
 names=(delgui delgui-light merge merge-light tutorial tutorial-light)
 for name in "${names[@]}"; do
@@ -44,13 +40,14 @@ for name in "${names[@]}"; do
         exit 1
     }
 done
-mkdir -p "$out/compressed"
+stage=$(mktemp -d "docs/images/.showcase.XXXXXXXX")
+trap 'rm -rf -- "$out" "$config" "$stage"' EXIT
 for name in "${names[@]}"; do
-    magick "$out/$name.png" -strip "PNG8:$out/compressed/$name.png"
+    magick "$out/$name.png" -strip "PNG8:$stage/$name.png"
 done
 for name in "${names[@]}"; do
     png="docs/images/$name.png"
-    mv "$out/compressed/$name.png" "$png"
+    mv -f -- "$stage/$name.png" "$png"
     kb=$(( $(wc -c < "$png") / 1024 ))
     printf '%-28s %s  %d KB%s\n' "$png" "$(magick identify -format '%wx%h' "$png")" "$kb" \
         "$( [ "$kb" -le 250 ] || echo '  (over the 250 KB budget)' )"

@@ -9,18 +9,19 @@
 //! the desktop's focus is never taken, the clipboard is never read, and the
 //! inputs come from `examples/` or the two paste blocks in `docs/guide.md`.
 //!
-//! Not part of the suite: what a scene draws follows the installed delta and
-//! fonts, so every scene is ignored. Run with `--ignored` anyway, a scene still
+//! Drawing them is not part of the suite, because it takes a graphics card and
+//! follows the installed delta and fonts. Run with `--ignored`, `pictures` still
 //! writes nothing unless `DELGUI_SHOWCASE_DIR` names a directory for it, the way
 //! `docs.rs` blesses nothing without `DELGUI_BLESS`. `scripts/showcase.sh` sets
-//! it to a fresh temporary directory, runs every scene in an isolated
-//! environment, and compresses the results into `docs/images/` only once all of
-//! them have been written.
+//! it to a fresh temporary directory, runs it in an isolated environment, and
+//! compresses the results into `docs/images/` only once all of them have been
+//! written. What each scene has to show is checked with every run on a Mac.
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 
 use super::*;
+use crate::settings::ThemeChoice;
 
 /// Retina density, so the text survives GitHub scaling the image down to the
 /// ~880 CSS px of a README column.
@@ -30,29 +31,22 @@ const PIXELS_PER_POINT: f32 = 2.0;
 ///
 /// delta must wrap no line of the example pair side by side. The longest, 69
 /// columns, is only on the right, and delta 0.23 draws the pair unwrapped at
-/// `--width=149` and wraps it at 148. The app's column count is the window less
-/// 56 pt of margins, over 7.53 pt for a column of 12.5 pt Hack -- egui's bundled
-/// face, so that arithmetic holds on every machine -- which puts 149 columns at
-/// 1178 pt. And the count must leave 2 pt to spare, because it does not subtract
-/// the diff card's 1 pt stroke: at 1200 (152.01 columns) the last column ran
-/// under the edge fade, over a horizontal scrollbar. 1206 is 152.8, three
-/// columns clear of the wrap.
+/// `--width=149` and wraps it at 148. A column is 7.53 pt wide in 12.5 pt Hack,
+/// egui's bundled face, so this holds on every machine: 149 columns begin at
+/// 1186 pt, and 1206 has 151, two columns clear of the wrap.
 const WIDTH: f32 = 1206.0;
 
 /// The hero's height: the panels at their default height, and the whole
 /// fifteen-row diff below them with a little room to spare.
 const HERO_HEIGHT: f32 = 700.0;
 
-/// The merge scene's height. The result band takes 45% of what the panels
-/// leave, and its viewport is sized in whole rows, so the editor needs fifteen:
-/// thirteen lines, the empty one after the last newline where a caret at the
-/// end sits, and one more for the frame's 6 pt bottom margin. At 1020 it got
-/// fourteen, and with the result focused the ring lost its bottom edge, the
-/// caret was cut and a scrollbar track showed. 1036 is the first height that
-/// holds all fifteen; 1052 leaves room for an interface font a little taller
-/// than this machine's. The three differences left after the take fit above
-/// the band with room to spare.
-const MERGE_HEIGHT: f32 = 1052.0;
+/// The merge scene's height. The result gets a third of what the panels leave,
+/// and its editor needs fourteen rows: thirteen lines, and the empty one after
+/// the last newline where a caret at the end sits. 1065 is the first height with
+/// so many. In a lower window the last one is out of view and a scrollbar shows.
+/// 1100 leaves room for an interface font taller than this machine's. The three
+/// differences left after the take fit above the result with room to spare.
+const MERGE_HEIGHT: f32 = 1100.0;
 
 /// The variable `scripts/showcase.sh` names its output directory in.
 const OUTPUT_DIR: &str = "DELGUI_SHOWCASE_DIR";
@@ -96,17 +90,11 @@ impl Scene {
 
 /// Open the example files or paste the tutorial snippets, then wait for delta.
 fn shoot(theme: ThemeChoice, scene: Scene) -> Harness<'static, App> {
-    // delta falls back to it for the syntax theme even under --no-gitconfig, so
-    // the images would carry this machine's taste rather than delta's default.
-    assert!(
-        std::env::var_os("BAT_THEME").is_none(),
-        "BAT_THEME is set, and delta would draw with it; run scripts/showcase.sh, which unsets it",
-    );
     let delta = Delta::discover().expect("the screenshots are drawn by the installed delta");
     let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let settings = Settings {
         theme,
-        // A gitconfig preset would put the maintainer's taste in the README.
+        // A gitconfig preset or BAT_THEME would put the maintainer's taste in the README.
         inherit_gitconfig: false,
         result_placement: ResultPlacement::Bottom,
         ..Settings::default()
@@ -141,30 +129,20 @@ fn shoot(theme: ThemeChoice, scene: Scene) -> Harness<'static, App> {
         // kittest defaults to Linux, and egui's own text editing and the
         // command modifier follow this.
         .with_os(egui::os::OperatingSystem::Mac)
-        .wgpu()
         .build_eframe(|cc| {
             // As `main` does it, fonts first: the type scale names a family that
             // exists only once the faces are registered. Without the system UI
             // font in front of egui's bundled ones, ⏎ and ⌘ are tofu boxes.
-            cc.egui_ctx.set_fonts(fonts::definitions(
-                settings.ui_font.as_ref(),
-                settings.ui_font_strong.as_ref(),
-                settings.mono_font.as_ref(),
-            ));
+            cc.egui_ctx.set_fonts(settings.font_set(DEFAULT_TAB_WIDTH).definitions());
             crate::theme::install(&cc.egui_ctx, settings.ui_pt, settings.mono_pt);
             // A blinking caret is drawn or not by the clock, so a scene with a
-            // focused text field -- the result, which Combine… focuses -- would
-            // differ from run to run by whether it shows one.
+            // focused text field would differ from run to run by whether it shows one.
             cc.egui_ctx.all_styles_mut(|s| s.visuals.text_cursor.blink = false);
             app
         });
     settle(&mut harness);
+    assert_eq!(harness.state_mut().current_messages(), [], "a message would be in the picture");
     let app = harness.state();
-    assert_eq!(
-        (app.error.as_deref(), app.startup_error.as_deref(), app.notice.as_deref()),
-        (None, None, None),
-        "a banner would be in the picture",
-    );
     // delta ends a wrapped line with ↵, or with ↴ when the overflow is short
     // enough to be right-aligned on the row below -- which is how a window a
     // column too narrow wraps.
@@ -180,16 +158,15 @@ fn shoot(theme: ThemeChoice, scene: Scene) -> Harness<'static, App> {
 /// Steps the app until its current comparison has been rendered and laid out.
 ///
 /// The app's own pipeline, not a render injected beside it: the first frame
-/// measures the columns, the resize debounce passes, `schedule` runs delta on
-/// its thread and `poll` lays the result out. Waiting on that result rather
-/// than for a fixed time is what keeps a slow machine from shooting an empty
-/// diff, and a fast one from waiting.
+/// measures the columns, `schedule` runs delta on its thread and `poll` lays the
+/// result out. Waiting on that result rather than for a fixed time is what keeps
+/// a slow machine from shooting an empty diff, and a fast one from waiting.
 fn settle(harness: &mut Harness<'static, App>) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         harness.step();
         let app = harness.state();
-        assert!(app.renders.failed.is_none(), "delta failed: {:?}", app.error);
+        assert_eq!(app.renders.failure(&app.current_key()), None, "delta failed");
         if settled(app) {
             break;
         }
@@ -226,8 +203,8 @@ fn assert_inside(rect: egui::Rect, within: egui::Rect, what: &str, where_: &str)
 ///
 /// egui records each widget's rect clipped to its parent's clip rect, and that
 /// differs from the rect itself exactly when part of the widget is out of view.
-/// Which is what a band a row too short did: the focus ring lost its bottom
-/// edge, the caret on the last line was cut and a scrollbar track showed.
+/// Which is what a band a row too short does: the caret on the last line is out
+/// of view and a scrollbar track shows.
 fn assert_result_unclipped(harness: &Harness<'static, App>) {
     let i = harness.state().result_panel().expect("a result panel");
     let editor = harness.ctx.read_response(harness.state().panels[i].editor_id()).expect("the result editor was laid out");
@@ -239,39 +216,17 @@ fn assert_result_unclipped(harness: &Harness<'static, App>) {
     );
 }
 
-/// The frame as it is now, drawn offscreen.
-fn render(harness: &mut Harness<'static, App>) -> image::RgbaImage {
-    harness.render().expect("wgpu could not draw the frame offscreen")
-}
-
-/// Writes a scene's images once every one of them has been drawn and checked,
-/// so a scene that fails leaves nothing behind.
-fn write(dir: &Path, images: impl IntoIterator<Item = (&'static str, image::RgbaImage)>) {
-    for (name, image) in images {
-        let path = dir.join(name);
-        image.save(&path).unwrap_or_else(|e| panic!("could not write {}: {e}", path.display()));
-    }
-}
-
 /// The README's example, with the note about grouping explained in the manual.
-#[test]
-#[ignore = "draws docs/images; run deliberately with scripts/showcase.sh"]
-fn hero() {
-    let Some(dir) = output_dir() else { return };
-    let images = [(ThemeChoice::Dark, "delgui.png"), (ThemeChoice::Light, "delgui-light.png")].map(
-        |(theme, name)| {
-            let mut harness = shoot(theme, Scene::Compare);
-            let note = harness.get_by_label("4 changes in 1 block").rect();
-            assert_inside(note, Scene::Compare.window(), "the note the tour describes", "the window");
-            (name, render(&mut harness))
-        },
-    );
-    write(&dir, images);
+fn hero(theme: ThemeChoice) -> Harness<'static, App> {
+    let harness = shoot(theme, Scene::Compare);
+    let note = harness.get_by_label("4 differences in 1 block").rect();
+    assert_inside(note, Scene::Compare.window(), "the note the tour describes", "the window");
+    harness
 }
 
 /// Keep the same checks on the visible count, Undo and take controls for both
 /// walkthroughs, even though the two results have very different lengths.
-fn after_first_take(theme: ThemeChoice, scene: Scene, left: usize) -> image::RgbaImage {
+fn after_first_take(theme: ThemeChoice, scene: Scene, left: usize) -> Harness<'static, App> {
     fn take_control(node: &egui_kittest::kittest::AccessKitNode<'_>) -> bool {
         node.label().is_some_and(|label| label.starts_with("Use B's version"))
     }
@@ -287,7 +242,7 @@ fn after_first_take(theme: ThemeChoice, scene: Scene, left: usize) -> image::Rgb
     settle(&mut harness);
 
     let window = scene.window();
-    let label = format!("{left} difference{} from B", if left == 1 { "" } else { "s" });
+    let label = format!("{left} change{} from B", if left == 1 { "" } else { "s" });
     let count = harness.get_by_label(&label).rect();
     assert_inside(count, window, "the strip's count of what is left", "the window");
     let undo = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Undo");
@@ -304,27 +259,64 @@ fn after_first_take(theme: ThemeChoice, scene: Scene, left: usize) -> image::Rgb
         assert!(control.bottom() <= editor.top(), "a take control at {control:?} is not above the result");
     }
     assert_result_unclipped(&harness);
-    render(&mut harness)
+    harness
 }
 
-/// Start with A and take B's greeting. Three differences remain.
-#[test]
-#[ignore = "draws docs/images; run deliberately with scripts/showcase.sh"]
-fn merge() {
-    let Some(dir) = output_dir() else { return };
-    let images = [(ThemeChoice::Dark, "merge.png"), (ThemeChoice::Light, "merge-light.png")].map(
-        |(theme, name)| (name, after_first_take(theme, Scene::Merge, 3)),
-    );
-    write(&dir, images);
+/// The window as a picture has it, with everything in view that the text beside the
+/// picture talks about. Nothing is drawn yet.
+fn set(scene: Scene, theme: ThemeChoice) -> Harness<'static, App> {
+    match scene {
+        Scene::Compare => hero(theme),
+        // Start with A and take B's greeting. Three changes remain.
+        Scene::Merge => after_first_take(theme, scene, 3),
+        // Keep B's timeout and A's retry count, just as in the tutorial.
+        Scene::Tutorial => after_first_take(theme, scene, 1),
+    }
 }
 
-/// Keep B's timeout and A's retry count, just as in the tutorial.
+/// Every picture, written once all of them are drawn, so that a scene that fails
+/// leaves nothing behind.
 #[test]
 #[ignore = "draws docs/images; run deliberately with scripts/showcase.sh"]
-fn tutorial() {
+fn pictures() {
     let Some(dir) = output_dir() else { return };
-    let images = [(ThemeChoice::Dark, "tutorial.png"), (ThemeChoice::Light, "tutorial-light.png")].map(
-        |(theme, name)| (name, after_first_take(theme, Scene::Tutorial, 1)),
-    );
-    write(&dir, images);
+    let images = [
+        ("delgui", Scene::Compare),
+        ("merge", Scene::Merge),
+        ("tutorial", Scene::Tutorial),
+    ].map(|(name, scene)| [("", ThemeChoice::Dark), ("-light", ThemeChoice::Light)].map(|(suffix, theme)| {
+        let image = set(scene, theme).render().expect("wgpu could not draw the frame offscreen");
+        (dir.join(format!("{name}{suffix}.png")), image)
+    }));
+    for (path, image) in images.into_iter().flatten() {
+        image.save(&path).unwrap_or_else(|e| panic!("could not write {}: {e}", path.display()));
+    }
+}
+
+/// The script would stop at a scene that no longer shows what it is for, and it runs
+/// only when somebody wants new pictures. The sizes are measured with the fonts of a Mac.
+#[cfg(target_os = "macos")]
+mod shows_what_its_picture_is_for {
+    use super::*;
+
+    fn in_both_themes(scene: Scene) {
+        for theme in [ThemeChoice::Dark, ThemeChoice::Light] {
+            set(scene, theme);
+        }
+    }
+
+    #[test]
+    fn the_hero() {
+        in_both_themes(Scene::Compare);
+    }
+
+    #[test]
+    fn the_merge() {
+        in_both_themes(Scene::Merge);
+    }
+
+    #[test]
+    fn the_tutorial() {
+        in_both_themes(Scene::Tutorial);
+    }
 }

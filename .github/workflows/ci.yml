@@ -83,9 +83,9 @@ jobs:
 
       # The rustdoc lints in Cargo.toml (broken or private intra-doc links,
       # bare URLs, a missing crate-level doc) only run under rustdoc, which
-      # clippy does not invoke. Running on Linux avoids redundant work on macOS.
+      # clippy does not invoke. Run on every target OS so platform-gated
+      # modules (`menu`, `pointer`, `hotkey/linux`) are doc-checked too.
       - name: Docs
-        if: runner.os == 'Linux'
         run: cargo doc --locked --workspace --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
@@ -97,6 +97,15 @@ jobs:
       # `cfg(test)` harnesses, and the MSRV job type-checks without linking).
       - name: Build
         run: cargo build --locked -p delgui --bin delgui
+
+      # `just app` puts a release binary into the same bundle. The script stops
+      # if the version, the property list, the icon or the signature is wrong.
+      - name: App bundle (macOS)
+        if: runner.os == 'macOS'
+        run: scripts/macos-app.sh target/debug/delgui "${RUNNER_TEMP}/delgui.app"
+
+      - name: Worktree helper
+        run: scripts/test-worktree-seed.sh
 
       # Single process-per-test run across unit and integration tests.
       - name: Test
@@ -140,6 +149,67 @@ jobs:
       # Type-checking all targets (including tests and examples) verifies the
       # promised compiler floor at a fraction of `cargo build`'s time and cache.
       - run: cargo check --locked --workspace --all-targets
+
+  # The other jobs use the newest delta and whatever Git the runner has. This
+  # one uses the oldest versions docs/install.md promises. Both are built from
+  # source once and then come from the cache.
+  minimum-versions:
+    name: Oldest delta and Git
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: "1.95.0"
+      DELTA_VERSION: "0.18.2"
+      GIT_VERSION: "2.42.0"
+      # The commit of the tag v2.42.0. A tag can be moved.
+      GIT_REF: "43c8a30d150ecede9709c1f2527c8fba92c65f40"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: minimum-versions
+      - name: Cache minimum delta and Git
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/minimum
+          key: ${{ runner.os }}-minimum-delta-${{ env.DELTA_VERSION }}-git-${{ env.GIT_VERSION }}
+      - name: Build delta and Git
+        run: |
+          set -euo pipefail
+          if [ -e "${HOME}/minimum/complete" ]; then
+            exit 0
+          fi
+          sudo apt-get update
+          sudo apt-get install -y zlib1g-dev
+          # GCC 15 defaults to C23, which breaks K&R prototypes in onig_sys 69.8
+          # (bundled by git-delta 0.18.2) and older Git sources.
+          export CFLAGS="-O2 -std=gnu17"
+          cargo install git-delta --version "${DELTA_VERSION}" --locked --root "${HOME}/minimum"
+          git init -q "${RUNNER_TEMP}/git"
+          cd "${RUNNER_TEMP}/git"
+          git fetch -q --depth 1 https://github.com/git/git "${GIT_REF}"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='Git source: %H %s'
+          # `git diff` needs none of the optional parts.
+          make -j"$(nproc)" prefix="${HOME}/minimum" GIT_VERSION="${GIT_VERSION}" CFLAGS="${CFLAGS}" \
+            NO_CURL=1 NO_EXPAT=1 NO_GETTEXT=1 NO_OPENSSL=1 NO_PERL=1 NO_PYTHON=1 NO_TCLTK=1 install
+          touch "${HOME}/minimum/complete"
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        with:
+          tool: nextest@0.9.152
+      - name: Test
+        run: |
+          set -euo pipefail
+          export PATH="${HOME}/minimum/bin:${PATH}"
+          delta --version | grep -Fx "delta ${DELTA_VERSION}"
+          git --version | grep -Fx "git version ${GIT_VERSION}"
+          cargo nextest run --locked -p delgui-core --all-targets --profile ci
 
   links:
     runs-on: ubuntu-latest

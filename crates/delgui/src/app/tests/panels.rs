@@ -1,3 +1,4 @@
+use super::window::{click, file, open, place_of, plain, rectangles};
 use super::*;
 
 #[test]
@@ -7,6 +8,44 @@ fn panel_line_detail_is_updated_with_content_metadata() {
     panel.resniff();
     assert_eq!(panel.line_count, 3);
     assert_eq!(panel.detail().as_deref(), Some("3 lines"));
+}
+
+/// The header draws them and the reference explains them, both from this list.
+#[test]
+fn every_tag_of_a_panel_has_a_state_that_shows_it() {
+    type Change = fn(&mut Panel);
+    let states: [(&str, Change, &[Tag]); 9] = [
+        ("untouched", |_| {}, &[]),
+        ("edited", |panel| panel.edited = true, &[Tag::Edited]),
+        ("followed", |panel| panel.watch = true, &[Tag::Following]),
+        ("followed and edited", |panel| (panel.watch, panel.edited) = (true, true), &[Tag::Edited, Tag::FollowPaused]),
+        (
+            "and its file written to since",
+            |panel| (panel.watch, panel.edited, panel.changed_on_disk) = (true, true, true),
+            &[Tag::Edited, Tag::FollowPaused, Tag::ChangedOnDisk],
+        ),
+        (
+            "and its file removed since",
+            |panel| (panel.watch, panel.edited, panel.removed_on_disk) = (true, true, true),
+            &[Tag::Edited, Tag::FollowPaused, Tag::RemovedOnDisk],
+        ),
+        ("unreadable", |panel| panel.disk_stale = Some("It is gone.".into()), &[Tag::ReloadFailed]),
+        (
+            "followed and unreadable",
+            |panel| (panel.watch, panel.disk_stale) = (true, Some("It is gone.".into())),
+            &[Tag::ReloadFailed],
+        ),
+        ("a picture", |panel| panel.not_text = Some("logo.png".into()), &[Tag::NotText]),
+    ];
+    let mut shown = vec![Tag::Baseline];
+    for (state, change, expected) in states {
+        let mut panel = Panel::empty();
+        change(&mut panel);
+        assert_eq!(panel.tags(false).collect::<Vec<_>>(), expected, "{state}");
+        assert_eq!(panel.tags(true).collect::<Vec<_>>(), [&[Tag::Baseline], expected].concat(), "{state}, the baseline");
+        shown.extend(expected);
+    }
+    assert!(Tag::ALL.iter().all(|tag| shown.contains(tag)), "{shown:?}");
 }
 
 #[test]
@@ -63,7 +102,7 @@ fn git_diff_labels_describe_the_source_without_exposing_temporary_paths() {
         assert!(app.panels[i].path.is_none());
         assert_eq!(app.panels[i].header_tooltip(&app.panel_label(i)), "/dev/null");
         assert!(!app.panels[i].is_empty(), "a missing Git version occupies its input slot");
-        assert!(matches!(app.panels[i].snapshot(), Input::Buffer(bytes) if bytes.is_empty()));
+        assert!(app.panels[i].snapshot().as_bytes().is_empty());
         app.panels[i].bind(before.clone()).unwrap();
         assert_eq!(app.panels[i].git_diff_label, None);
         assert!(app.panels[i].git_diff_source.is_none());
@@ -107,6 +146,7 @@ fn an_oversized_file_drop_is_rejected_as_one_batch() {
         fn bytes(&self) -> Result<Vec<u8>, String> { Ok(Vec::new()) }
     }
     let mut app = test_app();
+    app.panels[0].replace("baseline\n".into());
     app.panel_rects = vec![
         egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 100.0)),
         egui::Rect::from_min_size(egui::pos2(100.0, 0.0), egui::vec2(100.0, 100.0)),
@@ -118,8 +158,8 @@ fn an_oversized_file_drop_is_rejected_as_one_batch() {
         ..Default::default()
     };
     ctx.run_ui(input, |_ui| app.accept_drops(&ctx)).textures_delta.clear();
-    assert!(app.destructive.is_none(), "a partial batch was queued");
-    assert!(app.notice.as_deref().is_some_and(|text| text.contains("Nothing was loaded")));
+    assert!(app.dialog.is_none(), "a partial batch was queued");
+    message(&mut app, "Nothing was loaded");
 }
 
 #[test]
@@ -134,8 +174,8 @@ fn opening_a_candidate_selects_its_diff_only_after_a_successful_read() {
     app.open_into(0, path.clone());
     assert_eq!((app.reference, app.shown, app.focused), (0, 2, 0));
     std::fs::remove_file(&path).unwrap();
-    app.open_into(1, path);
-    assert!(app.error.is_some());
+    app.open_into(1, path.clone());
+    message(&mut app, &format!("Could not read {}", path.display()));
     assert_eq!((app.reference, app.shown, app.focused), (0, 2, 0));
 }
 
@@ -156,12 +196,12 @@ fn opening_a_selected_result_preserves_contents_and_save_identity() {
             app.start_result(Some(0));
             let result = app.result_panel().unwrap();
             if mergetool {
-                app.mergetool = Some(MergeSession::open(MergeTool {
+                app.mergetool = Some(settled_session(MergeTool {
                     merged: saved.clone(),
                     resolved: resolved.clone(),
                 }));
             }
-            assert!(app.save_result_to(result, saved.clone(), SaveAction::SaveAs));
+            assert_eq!(app.write_result_to(result, saved.clone(), SaveAction::SaveAs), SaveOutcome::Saved);
             if dirty {
                 app.panels[result].text.push_str("manual edit\n");
                 app.result_edited(result);
@@ -195,8 +235,8 @@ fn opening_a_selected_result_preserves_contents_and_save_identity() {
                 app.handle_keys(&ctx, actions);
             });
             output.textures_delta.clear();
-            assert!(app.notice.as_deref().is_some_and(|text| text.contains("input panel")));
-            assert!(app.destructive.is_none());
+            message(&mut app, "input panel");
+            assert!(app.dialog.is_none());
 
             // A caller bypassing the dialog still cannot bind a result to
             // an input path or leave unrelated text claiming to be saved.
@@ -241,7 +281,7 @@ fn explicit_file_pairs_compare_even_when_one_or_both_files_are_empty() {
             Settings { inherit_gitconfig: false, ..Settings::default() },
             Launch { files: vec![left.clone(), right.clone()], ..Launch::default() },
         );
-        assert!(app.compared, "explicit file pair {a:?} / {b:?} waits for Compare");
+        assert!(app.compares(), "explicit file pair {a:?} / {b:?} waits for Compare");
         assert_eq!(app.panels[0].path.as_ref(), Some(&left));
         assert_eq!(app.panels[1].path.as_ref(), Some(&right));
         let cached = render_job(
@@ -253,7 +293,7 @@ fn explicit_file_pairs_compare_even_when_one_or_both_files_are_empty() {
             false,
             &Cancel::default(),
         ).unwrap();
-        assert_eq!(render::is_empty(&cached.lines), a == b);
+        assert_eq!(cached.is_blank(), a == b);
         if a != b {
             let change = &cached.hunks[0].0;
             assert_eq!(change.old.len(), usize::from(!a.is_empty()));
@@ -275,35 +315,24 @@ fn explicit_file_pairs_compare_even_when_one_or_both_files_are_empty() {
         delta.clone(), Settings::default(),
         Launch { files, preload, ..Launch::default() },
     );
-    assert!(!startup(Vec::new(), None).compared);
-    assert!(!startup(vec![left], None).compared);
-    assert!(!startup(Vec::new(), Some("clipboard only".into())).compared);
-    assert!(startup(vec![right], Some("clipboard content".into())).compared);
+    assert!(!startup(Vec::new(), None).compares());
+    assert!(!startup(vec![left], None).compares());
+    assert!(!startup(Vec::new(), Some("clipboard only".into())).compares());
+    assert!(startup(vec![right], Some("clipboard content".into())).compares());
     std::fs::remove_dir_all(dir).ok();
 }
 
-/// The panel is an editor, so what it shows has to be what gets compared.
-/// Handing delta the path instead means it re-reads the file and renders
+/// The panel is an editor, so what it shows has to be what gets compared, and
+/// merge mode splices its text. Handing delta what the file holds renders
 /// something the user cannot see -- which looked exactly like the app
 /// ignoring every keystroke.
 #[test]
 fn editing_a_file_panel_compares_the_buffer_and_not_the_file() {
     let mut p = file_panel("fn main() {}\n");
-    assert!(matches!(p.snapshot(), Input::Buffer(_)));
+    assert_eq!(p.snapshot().as_bytes(), b"fn main() {}\n");
+    p.text.insert_str(0, "// edited\n");
     p.edited = true;
-    match p.snapshot() {
-        Input::Buffer(b) => assert_eq!(b, p.text.as_bytes()),
-        Input::Path(_) => panic!("an edited panel handed delta the file on disk"),
-    }
-}
-
-/// Merge mode splices `panel.text`, so the diff it splices from has to have
-/// been made of `panel.text` too. Handing git the path instead lets the file
-/// change between the diff and the take.
-#[test]
-fn merge_mode_sends_both_sides_as_buffers() {
-    let p = file_panel("fn main() {}\n");
-    assert!(matches!(p.snapshot(), Input::Buffer(_)));
+    assert_eq!(p.snapshot().as_bytes(), b"// edited\nfn main() {}\n");
 }
 
 /// Once the bytes travel as a pipe, delta has no filename to infer from, so
@@ -312,30 +341,177 @@ fn merge_mode_sends_both_sides_as_buffers() {
 fn an_edited_file_panel_still_knows_its_language() {
     let mut p = file_panel("fn main() {}\n");
     p.edited = true;
-    assert_eq!(p.language_hint().as_deref(), Some("rs"));
+    assert_eq!(p.language_hint(&[]).as_deref(), Some("rs"));
+}
+
+/// delta's rule for the name of a file, which it cannot see here.
+#[test]
+fn a_whole_file_name_that_delta_lists_beats_the_extension() {
+    let known = ["cargo.lock", "cmakelists.txt", "h.in", "make", "makefile", "rs"].map(String::from);
+    let hint = |name: &str, known: &[String]| {
+        let mut panel = file_panel("some words\n");
+        panel.path = Some(Path::new("/tmp").join(name));
+        panel.language_hint(known)
+    };
+    for (name, language) in [
+        ("Makefile", Some("Makefile")), ("Cargo.lock", Some("Cargo.lock")), ("CMakeLists.txt", Some("CMakeLists.txt")),
+        ("h.in", Some("h.in")), ("main.rs", Some("rs")), ("notes.txt", Some("txt")), ("README", None),
+        // Listed, but delta leaves so short a name plain if it has no extension.
+        ("make", None),
+    ] {
+        assert_eq!(hint(name, &known).as_deref(), language, "{name}");
+    }
+    // Until delta has answered there is only the extension.
+    assert_eq!(hint("Cargo.lock", &[]).as_deref(), Some("lock"));
+    assert_eq!(hint("Makefile", &[]), None);
+}
+
+/// The oracle is delta itself, which sees the names in a patch between files.
+#[test]
+fn files_known_by_their_whole_name_are_drawn_as_delta_draws_the_files() {
+    let delta = Delta::discover().expect("these tests require `delta` on PATH");
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in [
+        ("Makefile", "all: main.o\n\t$(CC) -o app main.o # link\n"),
+        ("Dockerfile", "FROM alpine:3 AS base\nRUN apk add git # tools\n"),
+        ("CMakeLists.txt", "project(demo VERSION 1.0)\nadd_executable(demo main.c) # app\n"),
+        ("Cargo.lock", "[[package]]\nname = \"demo\"\nversion = \"1.0.0\" # note\n"),
+        (".gitignore", "# build output\ntarget/\n!target/keep\n"),
+        ("go.mod", "module example.com/demo\n\ngo 1.22 // toolchain\n"),
+        ("make", "all: main.o\n\t$(CC) -o app main.o # link\n"),
+    ] {
+        let files = ["before", "after"].map(|side| dir.path().join(side).join(name));
+        for (path, text) in files.iter().zip([text.to_string(), format!("{text}{text}")]) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let settings = Settings { inherit_gitconfig: false, ..Settings::default() };
+        let launch = Launch { files: files.to_vec(), ..Launch::default() };
+        let mut app = test_app_with_launch(delta.clone(), settings, launch);
+        // Named, because the environment may name another one in BAT_THEME.
+        app.preferences.settings.syntax_theme = Some("Monokai Extended".into());
+        let ctx = diff_test_context(&app);
+        ctx.enable_accesskit();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !(matches!(app.known_languages, Languages::Ready(_)) && app.is_fresh()) {
+            app_ui_test_pass(&mut app, &ctx, Vec::new());
+            assert!(Instant::now() < deadline, "{name}: {:?}", app.current_messages());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let options = |language: Option<String>| Options { default_language: language, marked_hunks: false, ..app.effective_options() };
+        let drawn = |patch: &[u8], options: &Options| ansi::body(&ansi::parse(&delta.render_patch(patch, options).unwrap())).to_vec();
+        let between_files = std::process::Command::new("git")
+            .args(app.effective_options().git_diff_args()).args(&files)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output().unwrap().stdout;
+        let expected = drawn(&between_files, &options(None));
+        let shown = app.shown_diff().unwrap();
+        assert_eq!(*shown.lines, *expected, "{name} is drawn otherwise than by delta");
+
+        let whole_name = app.panels[1].language_hint(app.known_languages.known());
+        let extension = drawn(&shown.patch, &options(app.panels[1].language_hint(&[])));
+        if name == "make" {
+            assert_eq!((whole_name, extension), (None, expected));
+        } else {
+            assert_eq!(whole_name.as_deref(), Some(name));
+            assert_ne!(extension, expected, "{name} needs no whole name, so this proves nothing");
+            let window = app_ui_test_pass(&mut app, &ctx, Vec::new());
+            assert!(labelled_bounds(&window, &format!("Panel B language: {name}")).is_some(), "{:?}", node_texts(&window));
+        }
+    }
+}
+
+/// Git's copies keep the extension of the file but not its name.
+#[test]
+fn the_versions_of_a_merge_have_the_language_of_the_file_being_merged() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = ["BASE", "LOCAL", "REMOTE"].map(|side| dir.path().join(format!("Cargo_{side}_123.lock")));
+    for path in &files {
+        std::fs::write(path, "some words\n").unwrap();
+    }
+    let (mut app, _) = test_mergetool_app(&files, dir.path().join("Cargo.lock"));
+    assert_eq!(app.resolve_language().as_deref(), Some("lock"));
+    app.known_languages = Languages::Ready(vec!["cargo.lock".into()]);
+    assert_eq!(app.resolve_language().as_deref(), Some("Cargo.lock"));
+
+    // Another file in that panel is not a version of it any more.
+    let other = dir.path().join("notes.txt");
+    std::fs::write(&other, "some words\n").unwrap();
+    app.panels[app.shown].bind(other).unwrap();
+    assert_eq!(app.resolve_language().as_deref(), Some("txt"));
+}
+
+/// Most windows compare pasted text, and that has no name to look up.
+#[test]
+fn delta_is_asked_which_names_it_knows_once_a_panel_has_a_file() {
+    let mut app = test_app();
+    let ctx = diff_test_context(&app);
+    ctx.enable_accesskit();
+    app.panels[1].replace("fn main() {}\n".into());
+    app_ui_test_pass(&mut app, &ctx, Vec::new());
+    assert!(matches!(app.known_languages, Languages::Idle));
+    app.panels[1] = file_panel("fn main() {}\n");
+    app_ui_test_pass(&mut app, &ctx, Vec::new());
+    assert!(!matches!(app.known_languages, Languages::Idle));
+}
+
+/// delta's answer often comes after the first render, and must not leave the pair
+/// behind with the old colours. A large pair is otherwise rendered only on request.
+#[test]
+fn an_up_to_date_pair_is_rendered_once_more_when_its_file_name_turns_out_to_be_known() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Pair { NotCompared, UpToDate, EditedSince }
+    const SMALL: usize = 1_000;
+    const LARGE: usize = 2 * AUTO_RENDER_BYTES;
+    let ctx = egui::Context::default();
+    for (name, bytes, pair, again) in [
+        ("Makefile", SMALL, Pair::UpToDate, true),
+        ("Makefile", LARGE, Pair::UpToDate, true),
+        ("Makefile", SMALL, Pair::NotCompared, false),
+        ("Makefile", LARGE, Pair::NotCompared, false),
+        ("Makefile", LARGE, Pair::EditedSince, false),
+        ("notes.txt", SMALL, Pair::UpToDate, false),
+        ("notes.txt", LARGE, Pair::UpToDate, false),
+    ] {
+        let case = format!("{name}, {bytes} bytes, {pair:?}");
+        let mut app = test_app();
+        app.panels[1] = file_panel(&"all: main.o\n".repeat(bytes / 12));
+        app.panels[1].path = Some(Path::new("/tmp").join(name));
+        if pair != Pair::NotCompared {
+            app.panels[0].text = "all:\n".into();
+            let key = app.current_key();
+            app.renders.cache.insert(app.shown, rendered_for(key));
+        }
+        if pair == Pair::EditedSince {
+            app.touch_panel(1);
+        }
+        let (answer, pending) = channel();
+        app.known_languages = Languages::Loading(pending);
+        app.look_up_languages(&ctx);
+        app.tick(&ctx);
+        assert!(app.renders.in_flight().is_none(), "{case}: delta has not answered yet");
+        answer.send(Ok(vec!["makefile".into()])).unwrap();
+        app.look_up_languages(&ctx);
+        app.tick(&ctx);
+        let wanted = app.current_key();
+        assert_eq!(app.renders.in_flight(), again.then_some(&wanted), "{case}");
+        app.look_up_languages(&ctx);
+        assert!(!app.renders.requested, "{case}: a request is left over");
+    }
 }
 
 #[test]
 fn an_explicit_language_beats_both_the_extension_and_the_sniffer() {
     let mut p = file_panel("fn main() {}\n");
     p.language = Some("py".into());
-    assert_eq!(p.language_hint().as_deref(), Some("py"));
+    assert_eq!(p.language_hint(&[]).as_deref(), Some("py"));
     p.language = Some("   ".into());
     assert_eq!(
-        p.language_hint().as_deref(),
+        p.language_hint(&[]).as_deref(),
         Some("rs"),
         "blank is not a choice"
     );
-}
-
-#[test]
-fn an_explicit_language_override_uses_a_buffer_snapshot() {
-    let mut panel = file_panel("fn main() {}\n");
-    panel.language = Some("py".into());
-    match panel.snapshot() {
-        Input::Buffer(bytes) => assert_eq!(bytes, panel.text.as_bytes()),
-        Input::Path(_) => panic!("a real extension would override the explicit language"),
-    }
 }
 
 /// Prose is a normal thing to paste and delta renders it fine unhighlighted.
@@ -344,7 +520,7 @@ fn a_pasted_prose_panel_claims_no_language() {
     let mut p = Panel::empty();
     p.text = "The quick brown fox jumps over the lazy dog.\nIt did so twice.\n".into();
     p.resniff();
-    assert_eq!(p.language_hint(), None);
+    assert_eq!(p.language_hint(&[]), None);
 }
 
 /// Clearing a panel has to drop the watch with the path, or the watcher
@@ -390,7 +566,7 @@ fn a_folder_is_refused_without_opening_it_and_says_what_is_compared() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Previous/Next change and the "n of m" counter are driven by
+/// Previous/Next difference and the "n of m" counter are driven by
 /// `Cached::hunks`, which used to be filled only while merging -- so in a
 /// plain comparison, which is what the app mostly is, the controls never
 /// appeared and nothing said how many differences there were.
@@ -406,15 +582,17 @@ fn a_plain_render_knows_where_its_differences_are() {
 
     for hunk_headers in [false, true] {
         let mut app = test_app();
-        app.preferences.opts.hunk_headers = hunk_headers;
+        app.preferences.settings.hunk_headers = hunk_headers;
+        // Whoever runs this can have a gitconfig that joins the two.
+        app.preferences.settings.inherit_gitconfig = false;
         app.panels[0].text = before.clone();
         app.panels[1].text = after.clone();
         assert!(!app.merging());
 
         let cached = render_job(
             &delta,
-            &Input::Buffer(before.clone().into_bytes()),
-            &Input::Buffer(after.clone().into_bytes()),
+            &Input::new(before.clone()),
+            &Input::new(after.clone()),
             &app.effective_options(),
             app.current_key(),
             false,
@@ -518,10 +696,9 @@ fn whole_file_view_says_how_many_changes_its_one_block_holds() {
         changed[i] = format!("changed {i}\n");
     }
     let mut app = test_app();
-    app.preferences.opts.inherit_gitconfig = false;
+    app.preferences.settings.inherit_gitconfig = false;
     app.panels[0].text = lines.concat();
     app.panels[1].text = changed.concat();
-    app.compared = true;
     let (ctx, _) = modal_test_context();
     let strip = |app: &mut App, context: Context| {
         app.preferences.settings.context = context;
@@ -539,12 +716,12 @@ fn whole_file_view_says_how_many_changes_its_one_block_holds() {
     let whole = strip(&mut app, Context::Whole);
     let cached = app.shown_diff().unwrap();
     assert_eq!((cached.hunks.len(), cached.changes), (1, 3));
-    assert!(whole.iter().any(|text| text == "3 changes in 1 block"), "{whole:?}");
+    assert!(whole.iter().any(|text| text == "3 differences in 1 block"), "{whole:?}");
 
     let tight = strip(&mut app, Context::Tight);
     let cached = app.shown_diff().unwrap();
     assert_eq!((cached.hunks.len(), cached.changes), (3, 3));
-    assert!(!tight.iter().any(|text| text.contains("changes in")), "{tight:?}");
+    assert!(!tight.iter().any(|text| text.contains("differences in")), "{tight:?}");
 }
 
 /// In a panel opened from a file, the override field kept the first
@@ -561,7 +738,7 @@ fn the_language_field_of_a_file_panel_takes_more_than_one_character() {
     let pass = |app: &mut App, events: Vec<egui::Event>| {
         let mut input = screen_input(screen);
         input.events = events;
-        let mut output = ctx.run_ui(input, |ui| app.panel_row(ui, &ctx));
+        let mut output = ctx.run_ui(input, |ui| app.panel_row(ui));
         output.textures_delta.clear();
         output.platform_output.accesskit_update.unwrap()
     };
@@ -585,14 +762,14 @@ fn the_language_field_of_a_file_panel_takes_more_than_one_character() {
     };
 
     click_on(&mut app, "Panel B language: rs");
-    click_on(&mut app, "Panel B language override");
+    click_on(&mut app, "Language of panel B");
     assert_eq!(ctx.memory(|memory| memory.focused()), Some(app.panels[1].language_id()));
 
     // The click that focused the field must not have closed the menu
     // around it, which is what a menu does with a click by default.
     let open = pass(&mut app, Vec::new());
     assert!(
-        labelled_bounds(&open, "Panel B language override").is_some(),
+        labelled_bounds(&open, "Language of panel B").is_some(),
         "clicking into the field closed its menu",
     );
     pass(&mut app, vec![egui::Event::Text("k".into())]);
@@ -613,7 +790,7 @@ fn the_language_field_of_a_file_panel_takes_more_than_one_character() {
     pass(&mut app, vec![release]);
     let closed = pass(&mut app, Vec::new());
     assert_eq!(app.panels[1].language, None);
-    assert!(labelled_bounds(&closed, "Panel B language override").is_none());
+    assert!(labelled_bounds(&closed, "Language of panel B").is_none());
 }
 
 /// `xtt` for `txt` took the colours away exactly as `txt` would have, and
@@ -639,14 +816,14 @@ fn a_language_delta_does_not_know_is_marked_and_still_accepted() {
     }
     let note = app.unknown_language_note(1).expect("a note about xtt");
     assert!(note.contains("“xtt”") && note.contains("does not know"), "{note}");
-    assert_eq!(app.panels[1].language_hint().as_deref(), Some("xtt"), "it is not blocked");
+    assert_eq!(app.panels[1].language_hint(&[]).as_deref(), Some("xtt"), "it is not blocked");
 
     for known in ["txt", "rs", "RS", "ipynb"] {
         app.panels[1].language = Some(known.into());
         assert_eq!(app.unknown_language_note(1), None, "{known} is a language");
     }
     app.panels[1].language = Some(" Rust ".into());
-    assert!(app.unknown_language_note(1).unwrap().contains("Use a file extension"));
+    assert!(app.unknown_language_note(1).unwrap().contains("Type a file extension"));
 
     // A delta that cannot list its languages is not grounds to mark any.
     app.known_languages = Languages::Failed;
@@ -656,8 +833,8 @@ fn a_language_delta_does_not_know_is_marked_and_still_accepted() {
 
 #[test]
 fn a_drop_with_one_free_slot_counts_it_in_the_singular() {
-    assert!(drop_too_large_notice(2, 1).contains("only 1 available panel slot. "));
-    assert!(drop_too_large_notice(4, 2).contains("only 2 available panel slots. "));
+    assert!(drop_too_large_notice(2, 1, true).contains("only 1 available panel slot. "));
+    assert!(drop_too_large_notice(4, 2, true).contains("only 2 available panel slots. "));
 }
 
 /// A changed image opened as two panels reading "Empty" under the first-run
@@ -736,23 +913,23 @@ fn two_folders_are_reported_as_a_pair_with_the_way_out() {
     let (left, right) = (dir.join("left"), dir.join("right"));
     std::fs::create_dir_all(&left).unwrap();
     std::fs::create_dir_all(&right).unwrap();
-    let app = test_app_with_launch(test_delta(), Settings::default(), Launch {
+    let mut app = test_app_with_launch(test_delta(), Settings::default(), Launch {
         files: vec![left.clone(), right], ..Launch::default()
     });
-    let error = app.startup_error.as_deref().expect("a startup error");
-    assert!(error.contains("folders") && error.contains("one pair of files at a time"), "{error}");
+    let error = message(&mut app, "folders").text;
+    assert!(error.contains("one pair of files at a time"), "{error}");
     assert!(error.contains("git difftool without --dir-diff"), "{error}");
-    assert!(!app.compared);
+    assert!(!app.compares());
 
     // One folder beside a file is named alone, and git is not blamed.
     let file = dir.join("v1.txt");
     std::fs::write(&file, "version 1\n").unwrap();
-    let app = test_app_with_launch(test_delta(), Settings::default(), Launch {
+    let mut app = test_app_with_launch(test_delta(), Settings::default(), Launch {
         files: vec![file, left.clone()], ..Launch::default()
     });
     assert_eq!(
-        app.startup_error.as_deref(),
-        Some(format!("{} is a folder. delgui compares one pair of files at a time.", left.display()).as_str()),
+        said(&mut app),
+        [format!("{} is a folder. delgui compares one pair of files at a time.", left.display())],
     );
     std::fs::remove_dir_all(dir).ok();
 }
@@ -765,12 +942,11 @@ fn files_beyond_the_sixth_panel_are_named() {
     for file in &files {
         std::fs::write(file, "quote\n").unwrap();
     }
-    let app = test_app_with_launch(test_delta(), Settings::default(), Launch {
+    let mut app = test_app_with_launch(test_delta(), Settings::default(), Launch {
         files: files.clone(), ..Launch::default()
     });
     assert_eq!(app.panels.len(), MAX_PANELS);
-    let error = app.startup_error.as_deref().expect("a startup error");
-    assert!(error.starts_with("Only 6 panels can be opened. Not loaded: "), "{error}");
+    let error = message(&mut app, "Only 6 panels can be opened. Not loaded: ").text;
     for skipped in &files[MAX_PANELS..] {
         assert!(error.contains(&skipped.display().to_string()), "{error}");
     }
@@ -793,7 +969,7 @@ fn combine_is_disabled_with_the_add_panel_reason_when_no_slot_is_free() {
     for (i, p) in app.panels.iter_mut().enumerate() {
         p.text = format!("quote {i}\n");
     }
-    assert_eq!(app.combine_unavailable_reason(), Some(PANELS_FULL));
+    assert_eq!(app.combine_unavailable_reason(), Some(PANELS_FULL.as_str()));
 
     let ctx = egui::Context::default();
     ctx.set_fonts(crate::fonts::test_definitions());
@@ -816,9 +992,40 @@ fn combine_is_disabled_with_the_add_panel_reason_when_no_slot_is_free() {
 
 #[test]
 fn a_skipped_paste_is_said_in_the_window() {
-    let app = test_app_with_launch(test_delta(), Settings::default(), Launch {
+    let mut app = test_app_with_launch(test_delta(), Settings::default(), Launch {
         paste_skipped: true, ..Launch::default()
     });
-    assert_eq!(app.notice.as_deref(), Some("The clipboard held no text, so --paste was skipped."));
-    assert!(test_app().notice.is_none());
+    assert_eq!(said(&mut app), ["The clipboard held no text, so --paste was skipped."]);
+    assert_eq!(test_app().current_messages(), []);
+}
+
+#[test]
+fn a_file_of_exactly_the_limit_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("full.txt");
+    std::fs::write(&path, "x".repeat(MAX_PANEL_BYTES)).unwrap();
+    assert!(files::read_panel_text(&path).is_ok_and(|text| text.len() == MAX_PANEL_BYTES));
+}
+
+#[test]
+fn the_language_menu_is_narrow_and_speaks_plainly() {
+    use egui_kittest::kittest::{NodeT as _, Queryable as _};
+    let dir = tempfile::tempdir().unwrap();
+    let files = ["a.py", "b.py"].map(|name| file(dir.path(), name, name)).to_vec();
+    for ui_pt in [13.0, 20.0] {
+        let mut window = open(Settings { ui_pt, ..plain() }, Launch { files: files.clone(), ..Launch::default() });
+        click(&mut window, "Panel B language");
+        let field = place_of(&window, "Language of panel B");
+        // The menu is the smallest thing drawn around its field.
+        let menu = rectangles(&window).into_iter().map(|(_, shape)| shape.rect)
+            .filter(|rect| rect.contains_rect(field.expand(2.0))).min_by(|a, b| a.area().total_cmp(&b.area())).unwrap();
+        assert!(menu.width() <= 20.0 * ui_pt, "{ui_pt} pt: the menu is {menu:?}");
+        for node in window.get_all_by(|_| true) {
+            let node = node.accesskit_node();
+            for text in [node.label(), node.value(), node.description()].into_iter().flatten() {
+                let word = ["hint", "override", "syntax", "snapshot", "buffer", "sniff"].into_iter().find(|word| text.contains(word));
+                assert_eq!(word, None, "{text:?}");
+            }
+        }
+    }
 }

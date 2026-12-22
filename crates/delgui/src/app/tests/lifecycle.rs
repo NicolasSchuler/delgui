@@ -4,7 +4,7 @@ use super::*;
 #[test]
 fn application_quit_reaches_the_close_guard_once_even_while_minimized() {
     let mut app = test_app();
-    app.panels[0].replace("unsaved".into());
+    app.panels[0].text = "unsaved".into();
     let (ctx, screen) = modal_test_context();
     let mut frame = eframe::Frame::_new_kittest();
     crate::menu::connect(&ctx);
@@ -18,7 +18,7 @@ fn application_quit_reaches_the_close_guard_once_even_while_minimized() {
     let commands = &output.viewport_commands[&egui::ViewportId::ROOT];
     assert!(commands.contains(&egui::ViewportCommand::CancelClose));
     assert!(commands.contains(&egui::ViewportCommand::Minimized(false)));
-    assert!(app.quit_guard);
+    assert!(asks_to_quit(&app));
     let mut next = screen_input(screen);
     eframe::App::raw_input_hook(&mut app, &ctx, &mut next);
     assert!(!next.viewport().close_requested());
@@ -50,7 +50,7 @@ fn global_captures_restore_a_covered_window_and_keep_each_proposal() {
 
     // A modal holds the capture back, and the window still comes forward to
     // show what is in the way.
-    app.show_help = true;
+    app.dialog = Some(Dialog::Help);
     let output = ctx.run_logic(&input, |ctx| {
         app.apply_global_captures(ctx, vec![Ok(Some("while help is open".into()))]);
     });
@@ -75,7 +75,7 @@ fn a_close_request_while_the_window_is_hidden_is_held_and_brings_it_back() {
         for command in [CancelClose, Visible(true), Minimized(false), Focus] {
             assert!(commands.contains(&command), "{window:?}: no {command:?} in {commands:?}");
         }
-        assert!(app.quit_guard && !app.closing, "{window:?}");
+        assert!(asks_to_quit(&app) && !app.closing, "{window:?}");
         assert_eq!(app.panels[0].text, "pasted note\n");
 
         // eframe does not replay the request once the window is drawn
@@ -85,10 +85,10 @@ fn a_close_request_while_the_window_is_hidden_is_held_and_brings_it_back() {
         let commands = &drawn.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(!commands.contains(&CancelClose) && !commands.contains(&Close), "{window:?}: {commands:?}");
         let texts = node_texts(&drawn.platform_output.accesskit_update.unwrap());
-        for label in ["Keep working", "Discard and quit"] {
+        for label in ["Keep working Esc", "Discard and quit"] {
             assert!(texts.iter().any(|text| text == label), "{window:?}: no {label} in {texts:?}");
         }
-        assert!(app.quit_guard && !app.closing, "{window:?}");
+        assert!(asks_to_quit(&app) && !app.closing, "{window:?}");
     }
 }
 
@@ -105,7 +105,7 @@ fn a_hidden_close_with_nothing_unsaved_still_quits() {
             !commands.iter().any(|command| matches!(command, CancelClose | Focus | Minimized(false))),
             "{window:?}: {commands:?}",
         );
-        assert!(!app.quit_guard);
+        assert!(!asks_to_quit(&app));
     }
 }
 
@@ -133,8 +133,8 @@ fn a_visible_close_is_held_without_taking_focus() {
     assert_eq!(commands.iter().filter(|c| **c == CancelClose).count(), 1, "{commands:?}");
     assert!(!commands.contains(&Focus), "{commands:?}");
     let texts = node_texts(&drawn.platform_output.accesskit_update.unwrap());
-    assert_eq!(texts.iter().filter(|text| *text == "Keep working").count(), 1, "{texts:?}");
-    assert!(app.quit_guard && !app.closing && !app.close_allowed);
+    assert_eq!(texts.iter().filter(|text| *text == "Keep working Esc").count(), 1, "{texts:?}");
+    assert!(asks_to_quit(&app) && !app.closing && !app.close_allowed);
     assert_eq!(app.panels[0].text, "pasted note\n");
 }
 
@@ -157,42 +157,44 @@ fn a_hidden_close_of_a_git_merge_asks_and_reports_the_current_resolution() {
 
         let commands = logic_only_close(&mut app, &ctx, window);
         assert!(commands.contains(&CancelClose) && commands.contains(&Focus), "{window:?}: {commands:?}");
-        assert!(app.quit_guard && !resolved.load(Ordering::Relaxed), "{window:?}");
+        assert!(asks_to_quit(&app) && !resolved.load(Ordering::Relaxed), "{window:?}");
 
-        app.quit_guard = false;
+        app.dialog = None;
         let result = app.result_panel().unwrap();
         app.panels[result].text = "resolved text\n".into();
         app.panels[result].dirty = true;
-        assert!(app.save_result(SaveAction::Save));
+        assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
         assert!(resolved.load(Ordering::Relaxed));
         std::fs::write(&merged, "edited outside\n").unwrap();
         let commands = logic_only_close(&mut app, &ctx, window);
         assert!(commands.contains(&CancelClose), "{window:?}: {commands:?}");
-        assert!(app.quit_guard && !resolved.load(Ordering::Relaxed), "{window:?}");
+        assert!(asks_to_quit(&app) && !resolved.load(Ordering::Relaxed), "{window:?}");
 
         // Git's file holds the merge again: nothing to ask, and Git is told.
-        app.quit_guard = false;
+        app.dialog = None;
         std::fs::write(&merged, "resolved text\n").unwrap();
         let commands = logic_only_close(&mut app, &ctx, window);
         assert!(!commands.contains(&CancelClose) && !commands.contains(&Focus), "{window:?}: {commands:?}");
-        assert!(!app.quit_guard && resolved.load(Ordering::Relaxed), "{window:?}");
+        assert!(!asks_to_quit(&app) && resolved.load(Ordering::Relaxed), "{window:?}");
         std::fs::remove_dir_all(dir).ok();
     }
 }
 
-/// "Save unchanged result?" takes the quit prompt's place, and cancelled a
-/// close for itself only in a frame where it was drawn.
+/// The question before a save takes the quit prompt's place, and cancels a close
+/// for itself only in a frame where it is drawn.
 #[test]
-fn a_hidden_close_during_seed_confirmation_is_held() {
+fn a_hidden_close_during_the_question_before_a_save_is_held() {
     use egui::ViewportCommand::{CancelClose, Focus, Minimized, Visible};
     for window in HIDDEN_WINDOWS {
         let mut app = test_app();
-        app.seed_save = Some((temp_path("seed-confirmation-hidden-close"), SaveAction::Save));
+        app.dialog = Some(Dialog::SaveUnfinished {
+            path: temp_path("save-question-hidden-close"), action: SaveAction::Save, then: Then::Stay, unfinished: Unfinished::Empty,
+        });
         let commands = logic_only_close(&mut app, &egui::Context::default(), window);
         for command in [CancelClose, Visible(true), Minimized(false), Focus] {
             assert!(commands.contains(&command), "{window:?}: no {command:?} in {commands:?}");
         }
-        assert!(!app.closing && app.seed_save.is_some(), "{window:?}");
+        assert!(!app.closing && asks_about_unfinished(&app), "{window:?}");
     }
 }
 
@@ -210,7 +212,7 @@ fn answering_a_held_hidden_close_closes_the_window() {
     // `Memory` resets instead of rebuilding `Fonts` six times.
     ctx.run_ui(screen_input(screen), |_| {}).textures_delta.clear();
     for window in HIDDEN_WINDOWS {
-        for answer in ["Discard and quit", "Save and quit", "Save to Git target and quit"] {
+        for answer in ["Discard and quit", "Save and quit", "Save and return to Git"] {
             ctx.memory_mut(|m| *m = Default::default());
             crate::theme::install(&ctx, 20.0, 24.0);
             let dir = temp_path("hidden-close-answered");
@@ -227,9 +229,9 @@ fn answering_a_held_hidden_close_closes_the_window() {
                     let mut app = test_app();
                     app.start_result(None);
                     let result = app.result_panel().unwrap();
-                    assert!(app.save_result_to(result, saved.clone(), SaveAction::SaveAs));
+                    assert_eq!(app.save_result_to(result, saved.clone(), SaveAction::SaveAs), SaveOutcome::Saved);
                     app.panels[result].text = "edited after saving\n".into();
-                    app.panels[result].dirty = true;
+                    app.result_edited(result);
                     (app, None)
                 }
                 _ => {
@@ -245,7 +247,7 @@ fn answering_a_held_hidden_close_closes_the_window() {
                 }
             };
             assert!(logic_only_close(&mut app, &ctx, window).contains(&CancelClose), "{window:?} {answer}");
-            assert!(app.quit_guard, "{window:?} {answer}");
+            assert!(asks_to_quit(&app), "{window:?} {answer}");
 
             let drawn = drawn_frame(&mut app, &ctx, screen_input(screen));
             let update = drawn.platform_output.accesskit_update.unwrap();
@@ -263,7 +265,7 @@ fn answering_a_held_hidden_close_closes_the_window() {
             let answered = drawn_frame(&mut app, &ctx, click);
             let commands = &answered.viewport_output[&egui::ViewportId::ROOT].commands;
             assert!(commands.contains(&Close) && !commands.contains(&CancelClose), "{window:?} {answer}: {commands:?}");
-            assert!(app.closing && !app.quit_guard, "{window:?} {answer}");
+            assert!(app.closing && !asks_to_quit(&app), "{window:?} {answer}");
 
             // The `Close` comes back as a close request, possibly in a pass
             // that does not draw the window, possibly twice.
@@ -275,7 +277,7 @@ fn answering_a_held_hidden_close_closes_the_window() {
 
             match answer {
                 "Save and quit" => assert_eq!(std::fs::read_to_string(&saved).unwrap(), "edited after saving\n"),
-                "Save to Git target and quit" => {
+                "Save and return to Git" => {
                     assert_eq!(std::fs::read_to_string(&merged).unwrap(), "merged\n");
                     assert!(resolved.unwrap().load(Ordering::Relaxed), "{window:?}: Git is told it is resolved");
                 }
@@ -298,7 +300,7 @@ fn a_capture_under_a_waiting_quit_prompt_brings_the_prompt_into_view() {
         app.panels[0].text = "pasted note\n".into();
         let ctx = egui::Context::default();
         logic_only_close(&mut app, &ctx, window);
-        assert!(app.quit_guard, "{window:?}");
+        assert!(asks_to_quit(&app), "{window:?}");
 
         let mut input = egui::RawInput { focused: false, ..Default::default() };
         let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
@@ -309,7 +311,8 @@ fn a_capture_under_a_waiting_quit_prompt_brings_the_prompt_into_view() {
         let commands = output.viewport_commands.get(&egui::ViewportId::ROOT).cloned().unwrap_or_default();
         assert_eq!(commands, [Visible(true), Minimized(false), Focus], "{window:?}");
         assert_eq!(app.panels.len(), 2, "{window:?}: nothing lands under the prompt");
-        assert!(app.quit_guard, "{window:?}");
+        assert_eq!(app.panels[1].text, "", "{window:?}: nor in the empty panel");
+        assert!(asks_to_quit(&app), "{window:?}");
     }
 }
 
@@ -349,7 +352,7 @@ fn exiting_without_a_close_request_tells_git_what_its_file_holds() {
     let result = app.result_panel().unwrap();
     app.panels[result].text = "merged\n".into();
     app.panels[result].dirty = true;
-    assert!(app.save_result(SaveAction::Save));
+    assert_eq!(app.save_result(SaveAction::Save), SaveOutcome::Saved);
     assert_eq!(app.drop_exit_status_for_git(false), None);
     assert!(resolved.load(Ordering::Relaxed));
 
@@ -390,8 +393,11 @@ fn unavailable_global_capture_keeps_the_fallback_in_help_after_dismissal() {
         node.label() == Some(message.as_str()) || node.value() == Some(message.as_str())
     });
     assert!(visible(first.platform_output.accesskit_update.unwrap()));
-    app.notice = None;
-    app.show_help = true;
+    for shown in app.current_messages() {
+        app.messages.close(&shown);
+    }
+    assert_eq!(app.current_messages(), []);
+    app.dialog = Some(Dialog::Help);
     let mut output = ctx.run_ui(screen_input(screen), |_| app.help_modal(&ctx));
     output.textures_delta.clear();
     assert!(visible(output.platform_output.accesskit_update.unwrap()));
@@ -412,7 +418,7 @@ fn a_close_request_right_after_keep_working_is_guarded_again() {
     };
     pass(&mut app, screen_input(screen));
     let opened = pass(&mut app, close_request(screen));
-    assert!(app.quit_guard, "the first close request is held");
+    assert!(asks_to_quit(&app), "the first close request is held");
     assert!(opened.viewport_output[&egui::ViewportId::ROOT].commands
         .contains(&egui::ViewportCommand::CancelClose));
     let settled = pass(&mut app, screen_input(screen));
@@ -433,15 +439,15 @@ fn a_close_request_right_after_keep_working_is_guarded_again() {
         },
     ];
     pass(&mut app, click);
-    assert!(!app.quit_guard, "Keep working dismisses the prompt");
+    assert!(!asks_to_quit(&app), "Keep working dismisses the prompt");
 
     // No pointer event, key or idle frame in between.
     let again = pass(&mut app, close_request(screen));
-    assert!(app.quit_guard, "the next close request must be held too");
+    assert!(asks_to_quit(&app), "the next close request must be held too");
     assert!(again.viewport_output[&egui::ViewportId::ROOT].commands
         .contains(&egui::ViewportCommand::CancelClose));
     let after = pass(&mut app, screen_input(screen));
-    assert!(app.quit_guard, "and the prompt must stay up");
+    assert!(asks_to_quit(&app), "and the prompt must stay up");
     assert!(labelled_bounds(&after.platform_output.accesskit_update.unwrap(), "Keep working").is_some());
     assert_eq!(app.panels[0].text, "unsaved note\n");
 }
@@ -476,12 +482,12 @@ fn a_close_request_sharing_a_frame_with_keep_working_keeps_the_prompt() {
     let mut press = screen_input(screen);
     press.events = vec![egui::Event::PointerMoved(keep), button(true)];
     pass(&mut app, press);
-    assert!(app.quit_guard);
+    assert!(asks_to_quit(&app));
     let mut release_and_close = close_request(screen);
     release_and_close.events = vec![button(false)];
     let output = pass(&mut app, release_and_close);
 
-    assert!(app.quit_guard, "the close request must not be swallowed by the click");
+    assert!(asks_to_quit(&app), "the close request must not be swallowed by the click");
     assert!(output.viewport_output[&egui::ViewportId::ROOT].commands
         .contains(&egui::ViewportCommand::CancelClose));
     let after = pass(&mut app, screen_input(screen));

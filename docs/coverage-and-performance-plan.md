@@ -1,5 +1,12 @@
 # Test coverage and performance plan
 
+> **A finished record, not a list of open work.** This plan followed the
+> [architecture plan](architecture-plan.md) and was finished on 12 December 2026. Release
+> 0.3.0 contains the result. Open items are in the [design research](research.md#open-items)
+> and in the [checks for the next desktop pass](qa/README.md#open-items-from-the-last-review),
+> which also took over the one check that is not ticked below. Test counts, versions and
+> timings are those of that day.
+
 Keep a comparison usable while its inputs are unchanged. Protect the text people
 edit, save and return to Git. Measure each speedup on the path it changes.
 
@@ -86,7 +93,7 @@ comparison fell from 41.6 ms to 0.31 ms. This excludes the debounce interval.
   before adopting a change.
 
 Delta dominated a comparison of two 450 KB Rust inputs at 160 columns.
-With 5% of lines changed, choosing **Changes only** reduced median comparison
+With 5% of lines changed, choosing **Differences only** reduced median comparison
 time from 277 to 124 ms. With two thirds changed it had little effect.
 Preserve the user's chosen context and avoid redundant jobs first. Report
 component savings separately from end-to-end results.

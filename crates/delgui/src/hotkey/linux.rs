@@ -14,9 +14,7 @@ pub(super) fn register(cc: &eframe::CreationContext<'_>, hotkey: HotKey) -> Resu
     // An XWayland window also has an X11 handle, but its grabs cannot cover the
     // native Wayland applications from which the user wants to capture.
     let session_type = std::env::var("XDG_SESSION_TYPE").ok();
-    let wayland_socket = ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"].iter().any(|name| {
-        std::env::var_os(name).is_some_and(|value| !value.is_empty())
-    });
+    let wayland_socket = crate::desktop::on_wayland(|name| std::env::var_os(name));
     require_x11(display.as_raw(), session_type.as_deref(), wayland_socket)?;
     register_x11(hotkey)
 }

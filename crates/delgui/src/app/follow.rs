@@ -6,22 +6,34 @@ use std::time::Instant;
 
 use delgui_core::watch::FileWatcher;
 
-use super::{Panel, WATCH_DEBOUNCE, WATCH_LIVENESS, saved_file_stamp};
+use super::document::{Reload, SourceId};
+use super::files::same_entry;
+use super::{Panel, WATCH_DEBOUNCE, WATCH_LIMIT, WATCH_LIVENESS, saved_file_stamp};
 
 pub(super) struct Reloads {
-    pub(super) outcomes: Vec<(usize, Result<(), String>)>,
+    /// The panels whose comparisons need refreshing. A file that could not be
+    /// read is not among them: its panel says so.
+    pub(super) changed: Vec<usize>,
     pub(super) watch_error: Option<(String, Vec<PathBuf>)>,
+}
+
+/// The first and the last write to a file since it was read.
+pub(super) struct Written {
+    first: Instant,
+    last: Instant,
 }
 
 pub(super) struct Following {
     watcher: Option<FileWatcher>,
-    pub(super) pending: HashMap<PathBuf, Instant>,
+    /// What was followed at the last [`Self::sync`].
+    followed: Vec<SourceId>,
+    pub(super) pending: HashMap<PathBuf, Written>,
     pub(super) checked: Instant,
 }
 
 impl Following {
     pub(super) fn new() -> Self {
-        Self { watcher: None, pending: HashMap::new(), checked: Instant::now() }
+        Self { watcher: None, followed: Vec::new(), pending: HashMap::new(), checked: Instant::now() }
     }
 
     pub(super) fn sync(
@@ -29,8 +41,22 @@ impl Following {
         panels: &[Panel],
         ctx: &egui::Context,
     ) -> Result<Vec<(PathBuf, String)>, String> {
-        let wanted: Vec<_> = panels.iter().filter(|p| p.watch).filter_map(|p| p.path.as_ref()).collect();
-        self.pending.retain(|path, _| wanted.contains(&path));
+        let followed: Vec<_> = panels.iter().filter(|p| p.watch)
+            .filter_map(|panel| Some((panel.id().source(), panel.path.as_ref()?))).collect();
+        for (source, path) in &followed {
+            // It can have been saved between reading it and now, and no event will say so.
+            if !self.followed.contains(source) {
+                self.changed((*path).clone(), Instant::now());
+            }
+        }
+        let mut wanted: Vec<&PathBuf> = Vec::new();
+        for (_, path) in &followed {
+            if !wanted.iter().any(|seen| same_entry(seen, path)) {
+                wanted.push(*path);
+            }
+        }
+        self.followed = followed.iter().map(|(source, _)| *source).collect();
+        self.pending.retain(|path, _| wanted.iter().any(|w| same_entry(w, path)));
         if wanted.is_empty() {
             self.watcher = None;
             return Ok(Vec::new());
@@ -42,7 +68,7 @@ impl Following {
         let watcher = self.watcher.as_mut().expect("watcher created above");
         // A removed panel can no longer say which directory to release.
         for path in watcher.watched() {
-            if !wanted.iter().any(|wanted| **wanted == path) {
+            if !wanted.iter().any(|wanted| same_entry(wanted, &path)) {
                 watcher.unwatch(&path);
             }
         }
@@ -56,7 +82,9 @@ impl Following {
     }
 
     pub(super) fn changed(&mut self, path: PathBuf, at: Instant) {
-        self.pending.insert(path, at);
+        self.pending.entry(path)
+            .and_modify(|written| *written = Written { first: written.first.min(at), last: at })
+            .or_insert(Written { first: at, last: at });
     }
 
     pub(super) fn poll(&mut self) -> Option<(String, Vec<PathBuf>)> {
@@ -100,52 +128,56 @@ impl Following {
             // liveness interval.
             backend_error = self.poll();
         }
-        for path in panels.iter().filter(|p| p.watch && !p.edited && !p.disk_stale).filter_map(|p| p.path.as_ref()) {
+        for path in panels.iter().filter(|p| p.watch && p.disk_stale.is_none()).filter_map(|p| p.path.as_ref()) {
             let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-            if !parent.is_dir() {
-                self.pending.entry(path.clone()).or_insert(self.checked);
+            if !parent.is_dir() && !self.pending.keys().any(|existing| same_entry(existing, path)) {
+                self.pending.insert(path.clone(), Written { first: self.checked, last: self.checked });
             }
         }
         backend_error
     }
 
     /// Reconcile only the paths whose deadlines expired. Local edits suspend
-    /// reloading but still need a warning if the file changed on disk.
+    /// reloading but still need a warning if the file changed or disappeared on disk.
     pub(super) fn reload_due(&mut self, panels: &mut [Panel], ctx: &egui::Context) -> Reloads {
         let watch_error = self.check_directories(panels, ctx);
         let due = self.take_due(ctx);
-        let mut outcomes = Vec::new();
+        let mut changed = Vec::new();
         if due.is_empty() {
-            return Reloads { outcomes, watch_error };
+            return Reloads { changed, watch_error };
         }
         for (i, panel) in panels.iter_mut().enumerate() {
             let Some(path) = panel.path.as_ref() else { continue };
-            if !panel.watch || !due.contains(path) {
+            // The watcher names a file once, however many ways its path was written here.
+            if !panel.watch || !due.iter().any(|due| same_entry(due, path)) {
                 continue;
             }
             if panel.edited {
-                panel.changed_on_disk = saved_file_stamp(path) != panel.loaded;
-            } else {
-                match panel.reload() {
-                    Ok(false) => {} // The current patch still describes both snapshots.
-                    Ok(true) => outcomes.push((i, Ok(()))),
-                    Err(error) => {
-                        panel.disk_stale = true;
-                        outcomes.push((i, Err(error)));
+                match saved_file_stamp(path) {
+                    None => {
+                        panel.changed_on_disk = false;
+                        panel.removed_on_disk = true;
+                    }
+                    Some(stamp) => {
+                        panel.removed_on_disk = false;
+                        panel.changed_on_disk = Some(stamp) != panel.loaded;
                     }
                 }
+            } else if panel.reload() == Reload::Changed {
+                changed.push(i);
             }
         }
         // A failed or paused reload has no render worker to repaint its warning.
         ctx.request_repaint();
-        Reloads { outcomes, watch_error }
+        Reloads { changed, watch_error }
     }
 
     fn take_due(&mut self, ctx: &egui::Context) -> Vec<PathBuf> {
         let now = Instant::now();
         let mut due = Vec::new();
-        self.pending.retain(|path, at| {
-            let wait = WATCH_DEBOUNCE.saturating_sub(now.duration_since(*at));
+        self.pending.retain(|path, written| {
+            let wait = WATCH_DEBOUNCE.saturating_sub(now.duration_since(written.last))
+                .min(WATCH_LIMIT.saturating_sub(now.duration_since(written.first)));
             if wait.is_zero() {
                 due.push(path.clone());
                 false

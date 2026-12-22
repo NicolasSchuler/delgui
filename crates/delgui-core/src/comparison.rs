@@ -7,7 +7,9 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::delta::{Cancel, Delta, DeltaError, Input, Options, Rendering, Whitespace};
+use crate::config::parse_bool;
+use crate::delta::{Cancel, Delta, DeltaError, IgnoreRules, Input, Options, Rendering};
+use crate::fit::{Fit, Room, fit};
 use crate::{Hunk, Line, ansi, markers, merge};
 
 /// The operation for which a comparison is being prepared.
@@ -32,10 +34,7 @@ impl Mode {
             opts.hunk_headers = false;
             opts.pin_hunk_structure = true;
             opts.context = 0;
-            opts.whitespace = Whitespace::Exact;
-            opts.ignore_blank_lines = false;
-            opts.ignore_cr_at_eol = false;
-            opts.ignore_matching = None;
+            opts.ignore = IgnoreRules::default();
         }
         opts
     }
@@ -73,10 +72,13 @@ pub struct Comparison {
     ///
     /// Only [`Mode::Merge`] verifies that these ranges can be used for edits.
     pub hunks: Result<Vec<(Hunk, Range<usize>)>, HunkUnavailable>,
-    /// Distinct diagnostics from a successful delta invocation.
+    /// Distinct diagnostics from a successful delta invocation, after
+    /// [`WITHOUT_SYNTAX`] if delta could draw it only that way.
     pub warnings: Vec<String>,
     /// Contiguous runs of changed lines, before context joins them into hunks.
     pub changes: usize,
+    /// How long lines were drawn, and how many changed ones are still cut off.
+    pub fit: Fit,
 }
 
 impl Comparison {
@@ -86,11 +88,18 @@ impl Comparison {
     }
 }
 
+/// Said of delta, as the first of the [`Comparison::warnings`], if it could draw a
+/// comparison only without the colours of the syntax.
+pub const WITHOUT_SYNTAX: &str = "it crashed over the syntax colours of a long line, so they are left out.";
+
+/// What a program written in Rust exits with after a panic.
+const PANICKED: i32 = 101;
+
 /// Run one Git diff and draw that same patch with delta.
 ///
-/// [`Mode::Read`] supports file paths and buffers. To offer edits in
-/// [`Mode::Merge`], supply two [`Input::Buffer`] snapshots. A missing mapping
-/// leaves the displayed rows and the original patch available to the caller.
+/// Edits offered in [`Mode::Merge`] apply to the two snapshots in the
+/// [`Input`]s. A missing mapping leaves the displayed rows and the original patch
+/// available to the caller.
 ///
 /// # Errors
 ///
@@ -113,7 +122,9 @@ pub fn compare(
     if memchr::memmem::find(&patch, markers::HUNK_LABEL.as_bytes()).is_some() {
         opts.marked_hunks = false;
     }
-    let Rendering { output, warnings } = delta.render_patch_reporting(&patch, &opts, cancel)?;
+    let fit = fit(&patch, &room(&opts));
+    opts.limits = fit.limits;
+    let Rendering { output, warnings } = draw(delta, &patch, &opts, cancel)?;
     if cancel.is_cancelled() {
         return Err(DeltaError::Cancelled);
     }
@@ -154,12 +165,133 @@ pub fn compare(
         hunks,
         warnings,
         changes,
+        fit,
     })
+}
+
+/// Let delta draw `patch`, without the colours of the syntax if it takes that.
+///
+/// Side by side, delta breaks a long line into rows twice, once by the colours of
+/// its syntax and once by its changes, and panics if the two do not agree. For
+/// that it is enough that a syntax has a colour of its own for the end of an emoji,
+/// as delta 0.25 has it in the template strings of JavaScript.
+fn draw(delta: &Delta, patch: &[u8], opts: &Options, cancel: &Cancel) -> Result<Rendering, DeltaError> {
+    let panicked = match delta.render_patch_reporting(patch, opts, cancel) {
+        Err(error @ DeltaError::Refused { code: Some(PANICKED), .. }) => error,
+        Err(DeltaError::Refused { code: None, message }) if message.contains("panicked at") => {
+            DeltaError::Refused { code: None, message }
+        }
+        done => return done,
+    };
+    if opts.syntax_theme.as_deref().is_some_and(|theme| theme.eq_ignore_ascii_case("none")) {
+        return Err(panicked);
+    }
+    let plain = Options { syntax_theme: Some("none".into()), ..opts.clone() };
+    match delta.render_patch_reporting(patch, &plain, cancel) {
+        Ok(mut rendering) => {
+            rendering.warnings.insert(0, WITHOUT_SYNTAX.into());
+            rendering.warnings.truncate(crate::delta::MAX_WARNINGS);
+            Ok(rendering)
+        }
+        Err(DeltaError::Cancelled) => Err(DeltaError::Cancelled),
+        // The first one is about what was asked for.
+        Err(_) => Err(panicked),
+    }
+}
+
+/// Why [`exact_hunks`] has no answer.
+#[derive(Debug)]
+pub enum HunksError {
+    /// Git did not deliver a patch, or the caller abandoned the comparison.
+    Git(DeltaError),
+    /// Git's ranges do not turn the left input into the right one.
+    Unverified,
+}
+
+impl std::fmt::Display for HunksError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Git(error) => error.fmt(f),
+            Self::Unverified => f.write_str("The differences could not be verified against these inputs."),
+        }
+    }
+}
+
+impl std::error::Error for HunksError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Git(error) => Some(error),
+            Self::Unverified => None,
+        }
+    }
+}
+
+impl From<DeltaError> for HunksError {
+    fn from(error: DeltaError) -> Self {
+        Self::Git(error)
+    }
+}
+
+/// Git's hunks between two buffers, exact and verified, without a rendering.
+///
+/// These are the hunks [`compare`] offers in [`Mode::Merge`]: one for each
+/// difference, whatever the preferences ignore on screen. Only their places can
+/// differ, see [`merge::as_exact`]. The rules in [`merge`] take them, for an
+/// ancestor and a side as well as for an ancestor and a result.
+///
+/// # Errors
+///
+/// - [`HunksError::Git`] with the error from [`Delta::diff_cancellable`].
+/// - [`HunksError::Unverified`] if [`merge::verify`] refuses the ranges, as it
+///   must for a buffer that is not UTF-8.
+pub fn exact_hunks(
+    delta: &Delta,
+    left: &Input,
+    right: &Input,
+    preferences: &Options,
+    cancel: &Cancel,
+) -> Result<Vec<Hunk>, HunksError> {
+    // A line of context makes Git read both texts to their ends. Without any it
+    // drops equal blocks there, and `git merge-file`, which these places have to
+    // agree with, does not.
+    let opts = Options { context: 1, ..Mode::Merge.options(preferences) };
+    let patch = delta.diff_cancellable(left, right, &opts, cancel)?;
+    let hunks = merge::runs(&patch);
+    if verified(left, right, &hunks) { Ok(hunks) } else { Err(HunksError::Unverified) }
 }
 
 fn verified(left: &Input, right: &Input, hunks: &[Hunk]) -> bool {
     fn text(input: &Input) -> Option<&str> {
-        std::str::from_utf8(input.as_bytes()?).ok()
+        std::str::from_utf8(input.as_bytes()).ok()
     }
     text(left).zip(text(right)).is_some_and(|(base, candidate)| merge::verify(base, candidate, hunks))
+}
+
+/// The columns that the text of `hunk` has in the left and in the right half of a
+/// rendering with these options. `None` if it has a single column.
+///
+/// The line numbers stand in front of them, in whatever format the user's
+/// configuration has, and with it the sign if that is kept. A line that delta
+/// breaks goes on in the same columns of the next row. Its last column there is
+/// the mark that says so, or a space behind the mark if a wide character did not
+/// fit.
+pub fn text_columns(opts: &Options, hunk: &Hunk) -> Option<[Range<usize>; 2]> {
+    room(opts).texts(hunk)
+}
+
+/// The room delta has for a line under these options.
+fn room(opts: &Options) -> Room<'_> {
+    let number = |key| opts.configured(key).and_then(|value| value.parse::<usize>().ok());
+    // delta gives the odd column to the right half.
+    let (width, left) = (usize::from(opts.width), usize::from(opts.width) / 2);
+    // What delta puts in front of each half of its side-by-side layout.
+    let numbers = [("line-numbers-left-format", "│{nm:^4}│"), ("line-numbers-right-format", "│{np:^4}│")];
+    Room {
+        halves: opts.side_by_side.then_some([left, width - left]),
+        wrap: opts.wrap,
+        numbers: numbers.map(|(key, own)| if opts.line_numbers { opts.configured(key).unwrap_or(own) } else { "" }),
+        tab: opts.tab_width(),
+        signs: opts.configured("keep-plus-minus-markers").and_then(parse_bool) == Some(true),
+        own_length: number("max-line-length"),
+    }
 }

@@ -16,7 +16,7 @@ SELECT COUNT(*) FROM jobs WHERE attempts >= 3;
 2. With the other application still in front, press `⌘⇧D` on macOS or `Super+Shift+D` on Linux. Look for delgui to come forward, put this query in B, and show the difference against A. The second query includes jobs with exactly two attempts.
 3. Copy the third query from the other application and use the global shortcut again. Check that the first two queries remain in place, C contains the new one, and the active pair identifies A and C. For whole-number attempt counts, this version expresses the same threshold as A using different text.
 4. Switch back to the A/B comparison. Open B's syntax chip, set the language to `sql`, and compare again. Check the chip and the changed operator. Choose **Detect automatically** to return B to its original detection mode.
-5. Close delgui and discard the disposable queries.
+5. Close delgui. It should not ask about queries that were only pasted.
 
 **If the global shortcut is unavailable.** Record any registration error in the launch terminal or other application that claimed the key. Switch to delgui and use `⌘⇧V` or `Ctrl+Shift+V` to paste into a fresh panel. Continue with the queries and record separately which capture route worked.
 

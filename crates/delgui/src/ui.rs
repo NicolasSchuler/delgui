@@ -5,9 +5,11 @@
 //! the first version ended up drawing its one important button with the same
 //! weight as a checkbox.
 
+use egui::containers::menu::MenuButton;
+use egui::style::Widgets;
 use egui::{
-    Align, Button, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, TextStyle, Ui,
-    Vec2,
+    Align, Align2, Button, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, TextStyle,
+    Ui, Vec2,
 };
 
 use crate::theme::{CHORD, MICRO, STRONG, Tokens, radius};
@@ -27,10 +29,19 @@ pub fn strong(text: impl Into<String>) -> RichText {
     RichText::new(text).text_style(TextStyle::Name(STRONG.into()))
 }
 
-/// Uppercase tags -- `BASELINE`, `PASTED`. egui has no small-caps and no
-/// letter-spacing, so the shape has to come from the string itself.
-pub fn micro(text: impl AsRef<str>) -> RichText {
-    RichText::new(text.as_ref().to_uppercase()).text_style(TextStyle::Name(MICRO.into()))
+/// Uppercase tags -- `BASELINE`, `PASTED`. egui has no small-caps, so the shape
+/// comes from the string itself. Capitals are drawn to stand before small
+/// letters and crowd each other at this size, so they are set a little apart.
+pub fn micro(ui: &Ui, text: impl AsRef<str>) -> RichText {
+    let style = TextStyle::Name(MICRO.into());
+    let spacing = style.resolve(ui.style()).size * 0.05;
+    RichText::new(text.as_ref().to_uppercase()).text_style(style).extra_letter_spacing(spacing)
+}
+
+/// The title of a dialog, a drawer or an empty region: larger than the text
+/// below it, and never fainter.
+pub fn heading(t: &Tokens, text: impl Into<String>) -> RichText {
+    RichText::new(text).text_style(TextStyle::Heading).color(t.text_primary)
 }
 
 pub fn chord(text: impl Into<String>) -> RichText {
@@ -39,6 +50,140 @@ pub fn chord(text: impl Into<String>) -> RichText {
 
 pub fn small(text: impl Into<String>) -> RichText {
     RichText::new(text).text_style(TextStyle::Small)
+}
+
+/// A text on one line, however long that is, to be measured before it is drawn.
+pub fn laid_out(ui: &Ui, text: impl Into<egui::WidgetText>) -> std::sync::Arc<egui::Galley> {
+    text.into().into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, TextStyle::Body)
+}
+
+/// How wide a text is on one line.
+pub fn text_width(ui: &Ui, text: impl Into<egui::WidgetText>) -> f32 {
+    laid_out(ui, text).size().x
+}
+
+/// The room a button with this label takes.
+pub fn button_width(ui: &Ui, label: &str) -> f32 {
+    (text_width(ui, label) + 2.0 * ui.spacing().button_padding.x).max(26.0)
+}
+
+/// `text` in at most `width` points, in the look that `dress` gives it.
+///
+/// A longer one loses its middle: the start of a file's name says what it belongs
+/// to, and the end which one it is and of what kind. If a folder follows the name,
+/// as in "name — folder", it is the folder that is cut first, but not its end,
+/// which tells two folders apart.
+/// Group `text` into user-perceived grapheme clusters so middle truncation
+/// never splits a decomposed accent (macOS NFD), regional-indicator flag or
+/// ZWJ emoji sequence across `…`.
+fn grapheme_clusters(text: &str) -> Vec<&str> {
+    use unicode_width::UnicodeWidthChar as _;
+
+    let is_flag = |c: char| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c);
+    let mut clusters = Vec::new();
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        let mut end = first.len_utf8();
+        let mut flag_waiting = is_flag(first);
+        let mut after_zwj = first == '\u{200d}';
+        while end < rest.len() {
+            let Some(next) = rest[end..].chars().next() else { break };
+            if flag_waiting && is_flag(next) {
+                end += next.len_utf8();
+                flag_waiting = false;
+                continue;
+            }
+            if after_zwj {
+                end += next.len_utf8();
+                after_zwj = next == '\u{200d}';
+                flag_waiting = false;
+                continue;
+            }
+            if next == '\u{200d}' {
+                end += next.len_utf8();
+                after_zwj = true;
+                flag_waiting = false;
+                continue;
+            }
+            if next.width() == Some(0) || matches!(next, '\u{1F3FB}'..='\u{1F3FF}') {
+                end += next.len_utf8();
+                flag_waiting = false;
+                continue;
+            }
+            break;
+        }
+        let (cluster, after) = rest.split_at(end);
+        clusters.push(cluster);
+        rest = after;
+    }
+    clusters
+}
+
+pub fn shortened(ui: &Ui, text: &str, width: f32, dress: impl Fn(String) -> RichText) -> String {
+    const END_OF_FOLDER: usize = 8;
+    let fits = |text: &str| text_width(ui, dress(text.to_owned())) <= width;
+    if fits(text) {
+        return text.to_owned();
+    }
+    let clusters = grapheme_clusters(text);
+    // Split on the *last* `" — "` so a filename containing `" — "` is not cut as a folder.
+    let name = text.rsplit_once(" — ").map_or(0, |(name, _)| grapheme_clusters(name).len() + 3);
+    let cut = |kept: usize| {
+        let start = kept.div_ceil(2).max(name.min(kept.saturating_sub(END_OF_FOLDER)));
+        let (start, end) = (&clusters[..start], &clusters[clusters.len() - (kept - start)..]);
+        let mut out = String::new();
+        for cluster in start {
+            out.push_str(cluster);
+        }
+        out.push('…');
+        for cluster in end {
+            out.push_str(cluster);
+        }
+        out
+    };
+    // One cluster more makes it wider, so the longest that fits can be searched for by halves.
+    let (mut fitting, mut too_long) = (0, clusters.len());
+    while fitting + 1 < too_long {
+        let kept = usize::midpoint(fitting, too_long);
+        if fits(&cut(kept)) { fitting = kept } else { too_long = kept }
+    }
+    cut(fitting)
+}
+
+/// The name of a file or a panel in at most `width` points, and `place`, the whole
+/// path, as its tooltip. A screen reader gets both, and never the shortened name.
+pub fn name(ui: &mut Ui, text: &str, place: &str, width: f32, dress: impl Fn(String) -> RichText) -> egui::Response {
+    let shown = shortened(ui, text, width, &dress);
+    let label = egui::Label::new(dress(shown.clone())).extend();
+    // Half a name is no use to copy.
+    let response = ui.add(if shown == text { label } else { label.selectable(false) });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), text));
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        if place != text {
+            node.set_description(place);
+        }
+    });
+    response.on_hover_text(place)
+}
+
+/// The least width at which what is left of a long name still tells two files apart,
+/// about a dozen letters.
+pub fn least_name_width(ui: &Ui) -> f32 {
+    7.5 * ui.style().text_styles[&TextStyle::Body].size
+}
+
+/// How high a row of words and buttons across the window is.
+pub fn strip_height(ui: &Ui) -> f32 {
+    ui.spacing().interact_size.y.max(ui.text_style_height(&TextStyle::Body) + 12.0)
+}
+
+/// The place for a row that scrolls sideways when it is too long.
+///
+/// Its scrollbar hangs out below, in the gap that every row has there. A row that
+/// grew by the bar would push everything under it, and in a small window out of it.
+pub fn lane(ui: &mut Ui, size: Vec2) -> Ui {
+    let place = ui.allocate_space(size).1;
+    ui.new_child(egui::UiBuilder::new().max_rect(place).layout(egui::Layout::top_down(Align::Min)))
 }
 
 /// A raised surface with a border: panels, the diff, the settings sections.
@@ -52,24 +197,206 @@ pub fn card(t: &Tokens, fill: Color32, outlined: bool) -> Frame {
         .corner_radius(radius::CARD)
 }
 
+/// Add a button that shows no frame until it is pointed at, or is switched `on`.
+///
+/// The frame is there, drawn in nothing. Leaving it out, which is what
+/// `Button::frame_when_inactive(false)` does, also takes the width of the border
+/// off the button's size: it then grows under the pointer and pushes its
+/// neighbours, down to the diff.
+pub fn quiet<R>(ui: &mut Ui, on: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
+    dressed(ui, |widgets| {
+        if !on {
+            widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            widgets.inactive.bg_stroke.color = Color32::TRANSPARENT;
+        }
+    }, add)
+}
+
+/// Add a control in other colours than the theme's.
+///
+/// The colours are swapped and put back rather than kept in a `ui.scope`, which
+/// would give the control another id than the one its place in the row has.
+fn dressed<R>(ui: &mut Ui, dress: impl FnOnce(&mut Widgets), add: impl FnOnce(&mut Ui) -> R) -> R {
+    let themed = ui.visuals().widgets.clone();
+    let widgets = &mut ui.visuals_mut().widgets;
+    // The ring says where the keyboard is; an accent border inside it would be
+    // a second line saying the same.
+    widgets.active.bg_stroke.color = widgets.hovered.bg_stroke.color;
+    dress(widgets);
+    let added = add(ui);
+    ui.visuals_mut().widgets = themed;
+    added
+}
+
+/// Mark the control the keyboard is on with a ring around it. `corner` is the
+/// control's own radius, so that the ring runs parallel to it.
+///
+/// The gap is for the blue button, whose fill is nearly the colour of the ring.
+pub fn focus_ring(ui: &Ui, response: &egui::Response, corner: CornerRadius) {
+    ring(ui, response, corner, 1);
+}
+
+fn ring(ui: &Ui, response: &egui::Response, corner: CornerRadius, gap: u8) {
+    const WIDTH: u8 = 2;
+    if response.has_focus() {
+        let reach = f32::from(gap + WIDTH);
+        // A panel or a scroll area cuts off whatever is outside it, and many a
+        // control starts right at that edge.
+        let mut painter = ui.painter().clone();
+        painter.set_clip_rect(ui.clip_rect().expand(reach));
+        painter.rect_stroke(
+            response.rect.expand(reach),
+            corner + (gap + WIDTH),
+            Stroke::new(f32::from(WIDTH), tokens(ui).accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+/// Add a button that keeps the theme's own frame, with the ring around it while the
+/// keyboard is on it.
+pub fn ringed(ui: &mut Ui, corner: CornerRadius, add: impl FnOnce(&mut Ui) -> egui::Response) -> egui::Response {
+    let response = dressed(ui, |_| {}, add);
+    focus_ring(ui, &response, corner);
+    response
+}
+
+/// One line of a menu. Of the line the keyboard is on egui changes only the fill,
+/// by a shade that is easily missed.
+pub fn menu_item(ui: &mut Ui, label: impl Into<egui::WidgetText>) -> egui::Response {
+    ringed(ui, radius::CONTROL, |ui| ui.button(label.into()))
+}
+
+/// Add a field to type in, with the ring around it while the keyboard is in it. The
+/// line egui draws along its edge then would say the same a second time.
+pub fn typed(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> egui::Response) -> egui::Response {
+    let line = std::mem::take(&mut ui.visuals_mut().selection.stroke.width);
+    let response = ringed(ui, radius::CONTROL, add);
+    ui.visuals_mut().selection.stroke.width = line;
+    response
+}
+
+/// Add a line to type in, as high as the controls beside it and with its text as far
+/// from the edge. By itself egui makes it only as high as its text.
+pub fn text_line(ui: &mut Ui, enabled: bool, line: egui::TextEdit<'_>) -> egui::Response {
+    let height = ui.spacing().interact_size.y;
+    let line = line.min_size(Vec2::new(0.0, height)).vertical_align(Align::Center)
+        .margin(Vec2::new(ui.spacing().button_padding.x, 2.0));
+    typed(ui, |ui| ui.add_enabled(enabled, line))
+}
+
+/// Draw the handle that resizes `panel`: a hairline along its edge with a short
+/// grip, both in the accent colour while the handle is pointed at, dragged or has
+/// the keyboard. `name` says what it does, for someone who cannot see it.
+///
+/// egui draws a line under the pointer and nothing before that, so a handle is
+/// only found by someone who knows it is there. Call this after all the panels:
+/// the handle lies half on the next one, which would cover it.
+pub fn split_handle(
+    ui: &Ui,
+    panel: impl Into<egui::Id>,
+    name: &str,
+    value: Option<(f64, f64, f64)>,
+) {
+    // The id egui registers a panel's handle under.
+    let Some(handle) = ui.ctx().read_response(panel.into().with("__resize")) else { return };
+    ui.ctx().accesskit_node_builder(handle.id, |node| {
+        node.set_role(egui::accesskit::Role::Splitter);
+        node.set_label(name);
+        if let Some((current, min, max)) = value {
+            node.set_numeric_value(current);
+            node.set_min_numeric_value(min);
+            node.set_max_numeric_value(max);
+        }
+    });
+    let t = tokens(ui);
+    let (line, grip, width) = if handle.hovered() || handle.dragged() || handle.has_focus() {
+        (t.accent, t.accent, 2.0)
+    } else {
+        (t.border_strong, t.text_muted, 1.0)
+    };
+    let (mut edge, mut hold) = (handle.rect.size(), Vec2::new(36.0, 4.0));
+    if edge.x > edge.y {
+        edge.y = width;
+    } else {
+        edge.x = width;
+        hold = hold.yx();
+    }
+    let middle = handle.rect.center();
+    ui.painter().rect_filled(egui::Rect::from_center_size(middle, edge), 0.0, line);
+    ui.painter().rect_filled(egui::Rect::from_center_size(middle, hold), 2.0, grip);
+}
+
 /// The one action the app is for. Filled, so nothing else on screen competes.
+/// `shortcut` may be empty.
 pub fn primary(ui: &mut Ui, t: &Tokens, label: &str, shortcut: &str, enabled: bool) -> bool {
-    let button = Button::new(RichText::new(label).color(t.on_accent))
-        .shortcut_text(RichText::new(shortcut).color(t.on_accent))
-        .fill(t.accent_solid)
+    primary_among(ui, t, label, &[], shortcut, enabled)
+}
+
+/// The same for a button that at other times says one of `others`. It is as wide as the
+/// widest of them, so that nothing beside it moves when the label changes.
+pub fn primary_among(ui: &mut Ui, t: &Tokens, label: &str, others: &[&str], shortcut: &str, enabled: bool) -> bool {
+    let widest = others.iter().map(|other| button_width(ui, other)).fold(0.0, f32::max);
+    // A button puts something that grows between its two texts, and a gap on either side of it.
+    let hint = if shortcut.is_empty() { 0.0 } else { text_width(ui, shortcut) + 2.0 * ui.spacing().icon_spacing };
+    // A fill given to a button holds in all its states, so this one is picked
+    // from the state the button is about to be drawn in.
+    let pointed_at = ui.read_response(ui.next_auto_id())
+        .is_some_and(|button| button.hovered() || button.is_pointer_button_down_on());
+    let mut button = Button::new(RichText::new(label).color(t.on_accent))
+        .fill(if enabled && ui.is_enabled() && pointed_at { t.accent_solid_hover } else { t.accent_solid })
         .stroke(Stroke::NONE)
         .corner_radius(radius::CONTROL)
+        .min_size(Vec2::new(if others.is_empty() { 0.0 } else { (widest + hint).ceil() }, 28.0));
+    if !shortcut.is_empty() {
+        button = button.shortcut_text(RichText::new(shortcut).color(t.on_accent));
+    }
+    let response = ui.add_enabled(enabled, button);
+    focus_ring(ui, &response, radius::CONTROL);
+    response.clicked()
+}
+
+/// A button for throwing work away. Red words, and quiet otherwise, because it
+/// is never the one to recommend.
+pub fn discard(ui: &mut Ui, t: &Tokens, label: &str) -> bool {
+    let label = RichText::new(label).color(t.danger);
+    dressed(ui, |widgets| {
+        // Red on the grey a button usually turns under the pointer is too weak
+        // to read.
+        for state in [&mut widgets.hovered, &mut widgets.active] {
+            state.weak_bg_fill = t.danger_quiet;
+            state.bg_stroke.color = t.danger;
+        }
+    }, |ui| ghost(ui, label)).clicked()
+}
+
+/// A button with a frame at rest, for the way out of a dialog: it has to look
+/// like something to press without looking recommended. `shortcut` may be empty.
+pub fn framed(ui: &mut Ui, t: &Tokens, label: &str, shortcut: &str) -> egui::Response {
+    let mut button = Button::new(label)
+        .corner_radius(radius::CONTROL)
         .min_size(Vec2::new(0.0, 28.0));
-    ui.add_enabled(enabled, button).clicked()
+    // An empty one still takes the gap before it.
+    if !shortcut.is_empty() {
+        button = button.shortcut_text(shortcut);
+    }
+    let response = dressed(ui, |widgets| {
+        widgets.inactive.weak_bg_fill = t.hover_fill;
+        widgets.inactive.bg_stroke.color = t.border_strong;
+        widgets.hovered.weak_bg_fill = t.active_fill;
+    }, |ui| ui.add(button));
+    focus_ring(ui, &response, radius::CONTROL);
+    response
 }
 
 /// A button that opens a drawer, with expanded state rather than a checkbox.
 pub fn disclosure(ui: &mut Ui, label: &str, expanded: bool) -> egui::Response {
-    let response = ui.add(
-        Button::selectable(expanded, label)
-            .corner_radius(radius::CONTROL)
-            .min_size(Vec2::new(0.0, 26.0)),
-    );
+    let button = Button::selectable(expanded, label)
+        .frame_when_inactive(true)
+        .corner_radius(radius::CONTROL)
+        .min_size(Vec2::new(0.0, 26.0));
+    let response = quiet(ui, expanded, |ui| ui.add(button));
+    focus_ring(ui, &response, radius::CONTROL);
     response.ctx.accesskit_node_builder(response.id, |node| {
         node.set_role(egui::accesskit::Role::Button);
         node.clear_toggled();
@@ -80,11 +407,12 @@ pub fn disclosure(ui: &mut Ui, label: &str, expanded: bool) -> egui::Response {
 
 /// The mutually exclusive baseline choice, visually identified by its letter.
 pub fn baseline_chip(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
-    let response = ui.add(
-        Button::selectable(selected, strong(label))
-            .corner_radius(radius::CHIP)
-            .min_size(Vec2::new(24.0, 22.0)),
-    );
+    let button = Button::selectable(selected, strong(label))
+        .frame_when_inactive(true)
+        .corner_radius(radius::CHIP)
+        .min_size(Vec2::new(24.0, 22.0));
+    let response = quiet(ui, selected, |ui| ui.add(button));
+    focus_ring(ui, &response, radius::CHIP);
     response.ctx.accesskit_node_builder(response.id, |node| {
         node.set_role(egui::accesskit::Role::RadioButton);
         node.set_label(format!("Use panel {label} as baseline"));
@@ -104,7 +432,7 @@ pub fn scroll_region_role() -> egui::accesskit::Role {
 
 /// Quiet by default, outlined on hover. Everything that is not the primary
 /// action and not a mode.
-pub fn ghost(ui: &mut Ui, label: impl Into<String>) -> egui::Response {
+pub fn ghost(ui: &mut Ui, label: impl Into<RichText>) -> egui::Response {
     ghost_enabled(ui, label, true)
 }
 
@@ -112,14 +440,13 @@ pub fn ghost(ui: &mut Ui, label: impl Into<String>) -> egui::Response {
 /// hovered, so "enabled" and "disabled" are told apart by the label colour
 /// alone -- which is the whole signal, and reason enough not to leave a dead
 /// control at full strength.
-pub fn ghost_enabled(ui: &mut Ui, label: impl Into<String>, enabled: bool) -> egui::Response {
-    ui.add_enabled(
-        enabled,
-        Button::new(RichText::new(label).text_style(TextStyle::Body))
-            .frame_when_inactive(false)
-            .corner_radius(radius::CONTROL)
-            .min_size(Vec2::new(0.0, 26.0)),
-    )
+pub fn ghost_enabled(ui: &mut Ui, label: impl Into<RichText>, enabled: bool) -> egui::Response {
+    let button = Button::new(label.into().text_style(TextStyle::Body))
+        .corner_radius(radius::CONTROL)
+        .min_size(Vec2::new(0.0, 26.0));
+    let response = quiet(ui, false, |ui| ui.add_enabled(enabled, button));
+    focus_ring(ui, &response, radius::CONTROL);
+    response
 }
 
 /// A square, label-less button for a single glyph.
@@ -132,39 +459,134 @@ pub fn icon(ui: &mut Ui, glyph: &str, name: &str, tint: Option<Color32>) -> egui
     if let Some(c) = tint {
         text = text.color(c);
     }
-    let response = ui.add(
-        Button::new(text)
-            .frame_when_inactive(false)
-            .corner_radius(radius::CHIP)
-            .min_size(Vec2::splat(26.0)),
-    );
+    let button = Button::new(text).corner_radius(radius::CHIP).min_size(Vec2::splat(26.0));
+    let response = quiet(ui, false, |ui| ui.add(button));
+    focus_ring(ui, &response, radius::CHIP);
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), name)
     });
     response
 }
 
-/// Make a [`egui::Slider`] visible. Call on the `Ui` the slider is added to.
+/// A quiet button that opens a menu. `name` is what a screen reader calls it.
+///
+/// egui draws the menu in a style of its own, so the button's does not reach it.
+pub fn menu<R>(
+    ui: &mut Ui,
+    button: MenuButton<'_>,
+    name: &str,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> egui::Response {
+    let (response, _) = quiet(ui, false, |ui| button.ui(ui, add));
+    focus_ring(ui, &response, radius::CHIP);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), name)
+    });
+    response
+}
+
+/// A checkbox whose box can be seen while it is empty.
+pub fn check(ui: &mut Ui, on: &mut bool, label: &str) -> egui::Response {
+    let label = RichText::new(label).color(tokens(ui).text_primary);
+    marked(ui, *on, |ui| ui.checkbox(on, label))
+}
+
+/// The same for one of several choices.
+pub fn radio(ui: &mut Ui, on: bool, label: &str) -> egui::Response {
+    let label = RichText::new(label).color(tokens(ui).text_primary);
+    marked(ui, on, |ui| ui.radio(on, label))
+}
+
+/// Add a control that is a mark and a label.
+///
+/// egui draws the mark with the frame of a button. In this theme that frame is
+/// a shade away from the surface, because a button also has its label, and a
+/// menu takes the outline away altogether. An empty mark has nothing else, so
+/// it gets an outline as strong as text, and a filled one the solid accent. Under
+/// the pointer that fill darkens, towards a dark surface, so its edge brightens.
+fn marked(ui: &mut Ui, on: bool, add: impl FnOnce(&mut Ui) -> egui::Response) -> egui::Response {
+    let t = tokens(ui);
+    let response = dressed(ui, |widgets| {
+        for (state, empty_edge, edge, fill) in [
+            (&mut widgets.inactive, t.text_muted, t.accent_solid, t.accent_solid),
+            (&mut widgets.hovered, t.text_primary, t.accent, t.accent_solid_hover),
+            (&mut widgets.active, t.text_primary, t.accent, t.accent_solid_hover),
+        ] {
+            let (edge, fill, mark) = if on { (edge, fill, t.on_accent) } else { (empty_edge, t.surface_sunken, t.text_primary) };
+            state.bg_stroke = Stroke::new(1.0, edge);
+            state.bg_fill = fill;
+            state.fg_stroke = Stroke::new(1.5, mark);
+            // The theme's radius would round a box this small into a radio button.
+            state.corner_radius = radius::CHIP;
+        }
+    }, add);
+    focus_ring(ui, &response, radius::CHIP);
+    response
+}
+
+/// Add a slider that can be seen, called `name`, with the ring around it while the
+/// keyboard is on it.
 ///
 /// A slider is the one control whose *fill* is the affordance -- a button has
 /// its label and a checkbox its mark, but a track with no contrast is just an
 /// empty box. egui paints the rail with `widgets.inactive.bg_fill`
-/// (egui-0.36.1/src/widgets/slider.rs:775), which [`crate::theme::visuals`] sets
-/// to `surface_overlay` for every widget; the settings drawer's own ground is
-/// `surface_raised`. Measured, that is `#1E2126` on `#191B1F` in dark -- and in
-/// light both tokens are `#FFFFFF`, so the rail was drawn in exactly its own
-/// background colour. What reached the screen was an outlined pill floating
-/// beside a number, with no track, no range and no sense of position.
-///
-/// So: a rail that contrasts with any surface, and the trailing fill turned on,
-/// which is what makes the current value readable at a glance rather than only
-/// from the number beside it. `selection.bg_fill` is scoped rather than themed
-/// because it is also the text-selection colour everywhere else.
-pub fn slider_visuals(ui: &mut Ui, t: &Tokens) {
-    let visuals = ui.visuals_mut();
-    visuals.widgets.inactive.bg_fill = t.border_strong;
-    visuals.selection.bg_fill = t.accent;
-    visuals.slider_trailing_fill = true;
+/// (`Slider::allocate_slider_space`), which [`crate::theme::visuals`] sets to
+/// `surface_overlay` for every widget; the settings drawer's own ground is
+/// `surface_raised`. Using `text_muted` keeps the unfilled rail above 3.0:1
+/// non-text contrast in both themes while the trailing fill stays accent blue.
+pub fn slider(ui: &mut Ui, t: &Tokens, name: &str, slider: egui::Slider) -> egui::Response {
+    let selected = std::mem::replace(&mut ui.visuals_mut().selection.bg_fill, t.accent);
+    let slider = slider.show_value(false).trailing_fill(true);
+    let response = dressed(ui, |widgets| widgets.inactive.bg_fill = t.text_muted, |ui| ui.add(slider));
+    ui.visuals_mut().selection.bg_fill = selected;
+    focus_ring(ui, &response, radius::CONTROL);
+    ui.ctx().accesskit_node_builder(response.id, |node| node.set_label(name));
+    response
+}
+
+/// Add a list to choose from, called `name`, as wide as a drawer's other controls and
+/// with the ring around it while the keyboard is on it.
+pub fn combo<R>(
+    ui: &mut Ui,
+    combo: egui::ComboBox,
+    name: &str,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let combo = combo.width(control_width(ui));
+    // egui keeps 16 pt for the arrow. With smaller text that makes the box taller
+    // than its row, and its text no longer level with the label.
+    let icon = ui.spacing().icon_width;
+    ui.spacing_mut().icon_width = icon.min(ui.text_style_height(&TextStyle::Button));
+    let list = dressed(ui, |_| {}, |ui| combo.show_ui(ui, add));
+    ui.spacing_mut().icon_width = icon;
+    focus_ring(ui, &list.response, radius::CONTROL);
+    ui.ctx().accesskit_node_builder(list.response.id, |node| node.set_label(name));
+    list
+}
+
+/// One button of a track. The ring of a focused one has no gap: it fills the two
+/// points between it and the next, which would be drawn over anything wider.
+fn segment(ui: &mut Ui, on: bool, enabled: bool, label: &str) -> egui::Response {
+    let button = Button::selectable(on, label)
+        .frame_when_inactive(true)
+        .corner_radius(radius::SEGMENT)
+        .min_size(Vec2::new(0.0, 24.0));
+    let response = quiet(ui, on, |ui| ui.add_enabled(enabled, button));
+    ring(ui, &response, radius::SEGMENT, 0);
+    response
+}
+
+/// One switch in [`segmented`].
+pub struct Mode<'a> {
+    pub label: &'a str,
+    /// A one-word label -- "Numbers" -- does not say what it changes or that a
+    /// chord does the same, so this is the tooltip, and the accessible
+    /// description for anyone who never hovers.
+    pub hint: String,
+    pub on: &'a mut bool,
+    /// Why the mode has no effect right now. It is then disabled and drawn as
+    /// off, says this instead of the hint, and keeps its value for later.
+    pub unavailable: Option<&'a str>,
 }
 
 /// Mode switches, grouped in a sunken track.
@@ -172,12 +594,7 @@ pub fn slider_visuals(ui: &mut Ui, t: &Tokens) {
 /// These are not settings -- they are the view the user is looking through, and
 /// they get toggled constantly. A row of stock checkboxes said "form"; this says
 /// "mode", and it is one object instead of three loose ones.
-///
-/// Each item is a label, a hint and the flag it flips. A one-word label --
-/// "Numbers" -- does not say what it changes or that a chord does the same, so
-/// the hint is the tooltip, and the accessible description for anyone who never
-/// hovers.
-pub fn segmented(ui: &mut Ui, t: &Tokens, items: &mut [(&str, &str, &mut bool)]) -> bool {
+pub fn segmented(ui: &mut Ui, t: &Tokens, modes: &mut [Mode]) -> bool {
     let mut changed = false;
     Frame::new()
         // Sunken, not `surface`. The toolbar these sit in is drawn on
@@ -196,15 +613,13 @@ pub fn segmented(ui: &mut Ui, t: &Tokens, items: &mut [(&str, &str, &mut bool)])
             // does wrap, and there the y matters -- see the comment there.
             ui.spacing_mut().item_spacing.x = 2.0;
             ui.horizontal(|ui| {
-                for (label, hint, on) in items.iter_mut() {
-                    let button = Button::selectable(**on, *label)
-                        .corner_radius(CornerRadius::same(5))
-                        .min_size(Vec2::new(0.0, 24.0));
-                    let response = ui.add(button);
+                for Mode { label, hint, on, unavailable } in modes.iter_mut() {
+                    let response = segment(ui, **on && unavailable.is_none(), unavailable.is_none(), label);
+                    let hint = unavailable.unwrap_or(hint);
                     ui.ctx().accesskit_node_builder(response.id, |node| {
-                        node.set_description(*hint);
+                        node.set_description(hint);
                     });
-                    let response = response.on_hover_text(*hint);
+                    let response = response.on_hover_text(hint).on_disabled_hover_text(hint);
                     if response.gained_focus() {
                         response.scroll_to_me(Some(Align::Center));
                     }
@@ -223,7 +638,8 @@ pub fn segmented(ui: &mut Ui, t: &Tokens, items: &mut [(&str, &str, &mut bool)])
 /// `hint` gives an option its tooltip and accessible description. A function of
 /// the value rather than a third tuple field, because some option lists are
 /// shared consts that `docs.rs` also reads -- `settings::GRANULARITIES` -- and
-/// their shape is not this control's to change.
+/// their shape is not this control's to change. On a disabled choice it can say
+/// why, since the tooltip is there all the same.
 pub fn choice<T: PartialEq + Copy>(
     ui: &mut Ui,
     t: &Tokens,
@@ -243,16 +659,13 @@ pub fn choice<T: PartialEq + Copy>(
             // buttons is 2; the theme's 8px vertical rhythm (theme.rs
             // `spacing`) is the gap *between* stacked controls, not between the
             // rows of one of them. A wrapped row is placed at
-            // `min_rect.bottom() + spacing.y` (egui-0.36.1/src/layout.rs:520),
+            // `min_rect.bottom() + spacing.y` in egui's `Layout`,
             // so leaving y at 8 split the segmented control into two objects
             // the moment the drawer got narrow enough to wrap.
             ui.spacing_mut().item_spacing = Vec2::splat(2.0);
             ui.horizontal_wrapped(|ui| {
                 for (value, label) in options {
-                    let button = Button::selectable(*current == *value, *label)
-                        .corner_radius(CornerRadius::same(5))
-                        .min_size(Vec2::new(0.0, 24.0));
-                    let mut response = ui.add(button);
+                    let mut response = segment(ui, *current == *value, true, label);
                     let hint = hint(*value);
                     ui.ctx().accesskit_node_builder(response.id, |node| {
                         node.set_role(egui::accesskit::Role::RadioButton);
@@ -262,7 +675,7 @@ pub fn choice<T: PartialEq + Copy>(
                         }
                     });
                     if let Some(hint) = hint {
-                        response = response.on_hover_text(hint);
+                        response = response.on_hover_text(hint).on_disabled_hover_text(hint);
                     }
                     if response.clicked() && *current != *value {
                         *current = *value;
@@ -274,77 +687,198 @@ pub fn choice<T: PartialEq + Copy>(
     changed
 }
 
-#[derive(Clone, Copy)]
+/// How much a message matters. In order, so that messages can be sorted by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tone {
     Info,
-    Error,
     /// Something the user asked for did not happen. Never fatal, always
     /// dismissible, and never in place of the diff.
     Warning,
+    Error,
 }
 
-/// A dismissible strip above the content, never in place of it: a watcher that
-/// could not start is no reason to hide a perfectly good diff.
-pub fn banner(ui: &mut Ui, t: &Tokens, tone: Tone, text: &str) -> bool {
-    let (fill, edge, fg) = match tone {
-        Tone::Info => (t.surface_raised, t.border_strong, t.text_primary),
-        Tone::Error => (t.danger_quiet, t.danger, t.danger),
-        Tone::Warning => (t.surface_raised, t.warning, t.warning),
-    };
-    let mut dismissed = false;
-    // A path and an OS error can be much taller than a tiled window's diff.
-    // Keep that explanation scrollable and leave room for the comparison.
-    let message_height = (ui.available_height() * 0.5 - 16.0)
-        .max(ui.text_style_height(&TextStyle::Body))
-        .min(ui.text_style_height(&TextStyle::Body) * 3.0);
-    let response = Frame::new()
+impl Tone {
+    /// What a message of this tone is drawn on, outlined with and written in.
+    fn colours(self, t: &Tokens) -> (Color32, Color32, Color32) {
+        match self {
+            Self::Info => (t.surface_raised, t.border_strong, t.text_primary),
+            Self::Warning => (t.surface_raised, t.warning, t.warning),
+            Self::Error => (t.danger_quiet, t.danger, t.danger),
+        }
+    }
+}
+
+/// One message for [`banners`].
+#[derive(Clone, Copy)]
+pub struct Banner<'a> {
+    pub tone: Tone,
+    pub text: &'a str,
+    /// The button beside it, when the window can do something about it.
+    pub action: Option<&'a str>,
+}
+
+/// How a message was answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pressed {
+    Action,
+    Dismiss,
+}
+
+/// What there is to say about the content, above it and never in its place: a
+/// watcher that could not start is no reason to hide a perfectly good diff.
+///
+/// Every strip takes its height from the diff, so there is one, for the first
+/// message, of at most `rows` rows. A button in it opens the others, and also
+/// the whole of a message that did not fit. Returns which message was answered.
+pub fn banners(ui: &mut Ui, t: &Tokens, banners: &[Banner], rows: usize) -> Option<(usize, Pressed)> {
+    let (first, rest) = banners.split_first()?;
+    let (fill, edge, fg) = first.tone.colours(t);
+    let mut pressed = None;
+    Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0, edge))
         .corner_radius(radius::CONTROL)
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
-            egui::containers::Sides::new().shrink_left().show(
-                ui,
-                |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("message-details")
-                        .min_scrolled_height(0.0)
-                        .max_height(message_height)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
-                                node.set_role(scroll_region_role());
-                                node.set_label("Message details");
+            // The buttons follow the text, on screen and for the Tab key, so what
+            // they need is measured before either is placed.
+            let gap = ui.spacing().item_spacing.x;
+            let beside = |ui: &Ui, more: Option<&str>| -> f32 {
+                first.action.into_iter().chain(more).chain(["×"]).map(|label| gap + button_width(ui, label)).sum()
+            };
+            let width = ui.available_width().max(0.0);
+            let mut more = (!rest.is_empty()).then(|| format!("+{} more", rest.len()));
+            let mut text_width = (width - beside(ui, more.as_deref())).max(0.0);
+            let mut text = cut_to(ui, first.text, fg, text_width, rows);
+            if text.elided && more.is_none() {
+                more = Some("Read all".to_owned());
+                text_width = (width - beside(ui, more.as_deref())).max(0.0);
+                text = cut_to(ui, first.text, fg, text_width, rows);
+            }
+            let cut = text.elided;
+            let height = text.size().y.max(ui.spacing().interact_size.y)
+                .max(ui.text_style_height(&TextStyle::Body) + 2.0 * ui.spacing().button_padding.y);
+            let row = Layout::left_to_right(Align::Center);
+            ui.allocate_ui_with_layout(Vec2::new(width, height), row, |ui| {
+                ui.set_min_width(width);
+                ui.allocate_ui_with_layout(Vec2::new(text_width, height), row, |ui| {
+                    ui.set_min_size(Vec2::new(text_width, height));
+                    announce(&ui.label(text), first.text, first.tone);
+                });
+                // A button that is not there still counts, so that the next
+                // message has its × under the same id and the keyboard stays on it.
+                if let Some(action) = first.action {
+                    let button = Button::new(action).stroke(Stroke::new(1.0, edge)).corner_radius(radius::CONTROL);
+                    if ringed(ui, radius::CONTROL, |ui| ui.add(button)).clicked() {
+                        pressed = Some((0, Pressed::Action));
+                    }
+                } else {
+                    ui.skip_ahead_auto_ids(1);
+                }
+                if let Some(more) = &more {
+                    let button = ghost(ui, more);
+                    if !rest.is_empty() {
+                        let name = format!("{more} message{}", if rest.len() == 1 { "" } else { "s" });
+                        ui.ctx().accesskit_node_builder(button.id, |node| node.set_label(name));
+                    }
+                    pressed = pressed.or(message_list(&button, t, banners, usize::from(!cut)));
+                } else {
+                    ui.skip_ahead_auto_ids(1);
+                }
+                let dismiss = if first.tone == Tone::Error {
+                    // Keep red dismiss icon above 4.5:1 on hover/active fill.
+                    dressed(ui, |widgets| {
+                        for state in [&mut widgets.hovered, &mut widgets.active] {
+                            state.weak_bg_fill = t.danger_quiet;
+                            state.bg_stroke.color = t.danger;
+                        }
+                    }, |ui| icon(ui, "×", "Dismiss message", Some(fg)))
+                } else {
+                    icon(ui, "×", "Dismiss message", Some(fg))
+                };
+                if dismiss.on_hover_text("Dismiss message").clicked() {
+                    pressed = Some((0, Pressed::Dismiss));
+                }
+            });
+        });
+    pressed
+}
+
+/// The messages from number `from` on, each in full and with buttons of its own.
+fn message_list(button: &egui::Response, t: &Tokens, banners: &[Banner], from: usize) -> Option<(usize, Pressed)> {
+    let screen = button.ctx.content_rect();
+    let width = (screen.width() - 64.0).min(520.0);
+    let mut pressed = None;
+    egui::Popup::from_toggle_button_response(button)
+        .align(egui::RectAlign::BOTTOM_END)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        // Or the list itself is one more stop for the Tab key, without a name.
+        .sense(egui::Sense::hover())
+        .show(|ui| {
+            ui.set_width(width);
+            egui::ScrollArea::vertical().max_height(screen.height() * 0.5).show(ui, |ui| {
+                let list = ui.unique_id();
+                ui.ctx().accesskit_node_builder(list, |node| {
+                    node.set_role(scroll_region_role());
+                    node.set_label("Messages");
+                });
+                for (n, banner) in banners.iter().enumerate().skip(from) {
+                    if n > from {
+                        ui.separator();
+                    }
+                    ui.add(egui::Label::new(RichText::new(banner.text).color(banner.tone.colours(t).2)).wrap());
+                    ui.horizontal(|ui| {
+                        for (label, answer) in banner.action.map(|action| (action, Pressed::Action)).into_iter()
+                            .chain([("Dismiss", Pressed::Dismiss)])
+                        {
+                            let button = ghost(ui, label);
+                            // Several of these say the same, so each names its message.
+                            ui.ctx().accesskit_node_builder(button.id, |node| {
+                                node.set_label(format!("{label}: {}", banner.text));
                             });
-                            ui.add(egui::Label::new(RichText::new(text).color(fg)).wrap());
-                        });
-                },
-                |ui| {
-                    dismissed = icon(ui, "×", "Dismiss message", Some(fg))
-                        .on_hover_text("Dismiss message")
-                        .clicked();
-                },
-            );
-        })
-        .response;
-    response.ctx.accesskit_node_builder(response.id, |node| {
-        node.set_role(match tone {
-            Tone::Error => egui::accesskit::Role::Alert,
-            Tone::Info | Tone::Warning => egui::accesskit::Role::Status,
+                            if button.clicked() {
+                                pressed = Some((n, answer));
+                            }
+                        }
+                    });
+                }
+            });
+            if matches!(pressed, Some((_, Pressed::Action))) {
+                ui.close();
+            }
         });
-        node.set_label(text);
-        node.set_live(match tone {
-            Tone::Error => egui::accesskit::Live::Assertive,
-            Tone::Info | Tone::Warning => egui::accesskit::Live::Polite,
-        });
-    });
-    dismissed
+    pressed
+}
+
+/// `text` in at most `rows` rows, ending in "…" if it needs more. A line break
+/// would take a row for itself, so it is left to the full text.
+fn cut_to(ui: &Ui, text: &str, color: Color32, width: f32, rows: usize) -> std::sync::Arc<egui::Galley> {
+    let font = TextStyle::Body.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::simple(text.replace('\n', " "), font, color, width.max(0.0));
+    job.wrap.max_rows = rows;
+    // A path is one long word. Put off to a row that is not there, it would
+    // leave the only one half empty.
+    job.wrap.break_anywhere = rows == 1;
+    ui.fonts_mut(|fonts| fonts.layout_job(job))
 }
 
 /// Centred guidance for a region with nothing in it yet. A one-line hint in the
 /// top-left corner reads as a status message; this reads as an invitation.
 pub fn empty_state(ui: &mut Ui, t: &Tokens, title: &str, body: &str, rows: &[(&str, &str)]) {
-    let _ = empty_state_scroll(ui, t, title, body, rows, None, None);
+    let _ = empty_state_scroll(ui, t, title, body, Guidance { rows, region_label: title, ..Default::default() });
+}
+
+/// `empty_state` for something that did not work, with a button for the one thing
+/// to do about it and the button's shortcut. True on the frame it is clicked.
+pub fn failed_state(ui: &mut Ui, t: &Tokens, title: &str, body: &str, action: (&str, &str)) -> bool {
+    let guidance = Guidance { actions: &[action], failure: true, region_label: title, ..Default::default() };
+    empty_state_scroll(ui, t, title, body, guidance).inner.2.is_some()
+}
+
+/// An empty state with buttons for what comes next, the first of them the likely
+/// one. Returns which one was pressed.
+pub fn next_step(ui: &mut Ui, t: &Tokens, title: &str, body: &str, actions: &[(&str, &str)]) -> Option<usize> {
+    empty_state_scroll(ui, t, title, body, Guidance { actions, region_label: title, ..Default::default() }).inner.2
 }
 
 /// The first-run screen: `empty_state` with one more row whose description is a
@@ -362,7 +896,21 @@ pub fn getting_started(
     link: (&str, &str),
     tip: &str,
 ) -> bool {
-    empty_state_scroll(ui, t, title, body, rows, Some(link), Some(tip)).inner.2
+    let guidance = Guidance { rows, link: Some(link), tip: Some(tip), region_label: "Getting started", ..Default::default() };
+    empty_state_scroll(ui, t, title, body, guidance).inner.2.is_some()
+}
+
+/// What an empty region offers below its title and sentence.
+#[derive(Default)]
+struct Guidance<'a> {
+    /// Buttons and their shortcuts, in a row.
+    actions: &'a [(&'a str, &'a str)],
+    /// This is about something that went wrong, and nothing else reports it.
+    failure: bool,
+    region_label: &'a str,
+    rows: &'a [(&'a str, &'a str)],
+    link: Option<(&'a str, &'a str)>,
+    tip: Option<&'a str>,
 }
 
 const GUIDANCE_COMPACT_HEIGHT: f32 = 320.0;
@@ -381,45 +929,77 @@ fn guidance_top_space(viewport_height: f32) -> f32 {
     }
 }
 
+/// Widgets in a row, in the middle of a centered column. egui gives a row all of
+/// the width, so it is laid out again once it is known how much of it is needed.
+fn centered_row(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
+    let id = ui.id().with("centered-row");
+    let known = ui.data(|data| data.get_temp::<f32>(id));
+    let size = Vec2::new(known.unwrap_or(ui.available_width()), ui.spacing().interact_size.y);
+    let width = ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+        contents(ui);
+        ui.min_rect().width()
+    }).inner;
+    if known.is_none_or(|known| (known - width).abs() > 0.5) {
+        ui.data_mut(|data| data.insert_temp(id, width));
+        ui.ctx().request_discard("the width of a centered row is known now");
+    }
+}
+
 fn empty_state_scroll(
     ui: &mut Ui,
     t: &Tokens,
     title: &str,
     body: &str,
-    rows: &[(&str, &str)],
-    link: Option<(&str, &str)>,
-    tip: Option<&str>,
-) -> egui::scroll_area::ScrollAreaOutput<(egui::Rect, egui::Rect, bool)> {
+    guidance: Guidance,
+) -> egui::scroll_area::ScrollAreaOutput<(egui::Rect, egui::Rect, Option<usize>)> {
+    let Guidance { actions, failure, region_label, rows, link, tip } = guidance;
+    let failure = failure.then(|| format!("{title}. {body}"));
     let viewport_height = ui.available_height();
-    let top_space = guidance_top_space(viewport_height);
-    let content_width = ui.available_width();
+    // Where there is little room, a button is worth more than the space above it.
+    let top_space = if !actions.is_empty() && viewport_height < GUIDANCE_COMPACT_HEIGHT {
+        GUIDANCE_COMPACT_TOP
+    } else {
+        guidance_top_space(viewport_height)
+    };
     egui::ScrollArea::vertical()
         .id_salt("empty-state-scroll")
+        .min_scrolled_height(0.0)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let accessibility = ui.unique_id();
             ui.ctx().accesskit_node_builder(accessibility, |node| {
                 node.set_role(scroll_region_role());
-                node.set_label("Getting started");
+                node.set_label(if region_label.is_empty() { "Getting started" } else { region_label });
             });
             // A scroll area's content width follows its children. Hold it open
             // to the viewport so the existing centred hierarchy stays centred
-            // rather than collapsing to the width of its longest label.
-            ui.set_min_width(content_width);
+            // rather than collapsing to the width of its longest label. Measured
+            // in here, because outside the scrollbar's room is still in it, and
+            // the card would grow by that.
+            ui.set_min_width(ui.available_width());
             let contents = ui.vertical_centered(|ui| {
                 ui.add_space(top_space);
-                let title = ui
-                    .label(
-                        RichText::new(title)
-                            .text_style(TextStyle::Heading)
-                            .color(t.text_primary),
-                    )
-                    .rect;
+                let title = ui.label(heading(t, title)).rect;
                 ui.add_space(6.0);
-                let body = ui
-                    .label(RichText::new(body).color(t.text_secondary))
-                    .rect;
-                let mut clicked = false;
+                let reason = ui.label(RichText::new(body).color(t.text_secondary));
+                if let Some(failure) = &failure {
+                    announce(&reason, failure, Tone::Error);
+                }
+                let body = reason.rect;
+                let mut clicked = None;
+                if !actions.is_empty() {
+                    ui.add_space(16.0);
+                    centered_row(ui, |ui| {
+                        for (i, (label, shortcut)) in actions.iter().enumerate() {
+                            let pressed = if i == 0 {
+                                primary(ui, t, label, shortcut, true)
+                            } else {
+                                framed(ui, t, label, shortcut).clicked()
+                            };
+                            clicked = clicked.or(pressed.then_some(i));
+                        }
+                    });
+                }
                 if !rows.is_empty() || link.is_some() {
                     ui.add_space(16.0);
                     let key_cell = |ui: &mut Ui, key: &str| {
@@ -452,12 +1032,11 @@ fn empty_state_scroll(
                                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                         // A selectable link is published to
                                         // AccessKit as a Label once it is on
-                                        // screen (egui-0.36.1/src/text_selection/
-                                        // label_text_selection.rs:670), so a
-                                        // screen reader would not offer it as
+                                        // screen by egui's label text selection,
+                                        // so a screen reader would not offer it as
                                         // something to press.
                                         ui.style_mut().interaction.selectable_labels = false;
-                                        clicked = ui.link(what).clicked();
+                                        clicked = clicked.or(ui.link(what).clicked().then_some(actions.len()));
                                     });
                                     ui.end_row();
                                 }
@@ -496,9 +1075,9 @@ fn identical_scroll(
     body: &str,
 ) -> egui::scroll_area::ScrollAreaOutput<(egui::Rect, egui::Rect)> {
     let top_space = guidance_top_space(ui.available_height());
-    let content_width = ui.available_width();
     egui::ScrollArea::vertical()
         .id_salt("identical-scroll")
+        .min_scrolled_height(0.0)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let accessibility = ui.unique_id();
@@ -508,18 +1087,11 @@ fn identical_scroll(
             });
             // Keep the centred text within the viewport even when the body
             // contains long filenames or ignore-rule descriptions.
-            ui.set_min_width(content_width);
+            ui.set_min_width(ui.available_width());
             let contents = ui.vertical_centered(|ui| {
                 ui.add_space(top_space);
                 let title = ui
-                    .add(
-                        egui::Label::new(
-                            RichText::new("No differences")
-                                .text_style(TextStyle::Heading)
-                                .color(t.success),
-                        )
-                        .wrap(),
-                    )
+                    .add(egui::Label::new(heading(t, "No differences").color(t.success)).wrap())
                     .rect;
                 ui.add_space(6.0);
                 let body = ui
@@ -545,15 +1117,10 @@ fn identical_scroll(
 /// so short-labelled drawers still align on the familiar 112 and a drawer whose
 /// labels outgrow it widens rather than stacking.
 const FIELD_LABEL_MIN_WIDTH: f32 = 112.0;
-/// The height of an inline label's box, which is also the row's floor: a
-/// drawer of one-line fields reads as a list of rows rather than as text of
-/// varying leading.
-const FIELD_ROW_HEIGHT: f32 = 24.0;
-/// What the widest control in the drawer needs. The two size fields set
-/// `slider_width = 112` and add a `Slider` with a `" pt"` suffix and a
-/// drag-value box beside it, which lands near 175. Lowering this would let a
-/// drawer go inline in a state where those sliders overflow it -- widen the
-/// drawer instead.
+/// What the widest control in the drawer needs. The two size fields have a
+/// slider of 112 with a number such as `12.5 pt` beside it, which lands near
+/// 175. Lowering this would let a drawer go inline in a state where those
+/// sliders overflow it -- widen the drawer instead.
 const FIELD_CONTROL_MIN_WIDTH: f32 = 180.0;
 
 pub fn control_width(ui: &Ui) -> f32 {
@@ -583,8 +1150,8 @@ pub struct FieldColumn {
 /// is read here and has to be the width the rows themselves will see.
 pub fn field_column(ui: &Ui, labels: &'static [&'static str]) -> FieldColumn {
     // Growing the column to the widest label is also what removes the wrap
-    // question from the inline branch: no label can exceed its own box, so the
-    // fixed 24px row height in `field` is always enough.
+    // question from the inline branch: no label can exceed its own box, so one
+    // line is always enough in `field`.
     let width = widest_label(ui, labels).max(FIELD_LABEL_MIN_WIDTH).ceil();
     let available = ui.available_width().min(ui.clip_rect().width());
     FieldColumn {
@@ -596,7 +1163,7 @@ pub fn field_column(ui: &Ui, labels: &'static [&'static str]) -> FieldColumn {
 
 /// What a measured column was measured against.
 ///
-/// The `FontId` alone is not enough: `fonts::definitions` rebinds the same
+/// The `FontId` alone is not enough: `fonts::FontSet` binds the same
 /// `Proportional` family name to whichever face the user picked. Distinct faces
 /// can also share the row height and `M` advance below while differing on the
 /// actual settings labels, so `font_revision` is bumped whenever definitions
@@ -719,23 +1286,27 @@ pub fn field<R>(
         })
         .inner
     } else {
+        // The tallest control here is a track, whose margin and border come on
+        // top of its buttons. A row is centred on the height it starts with, so
+        // it starts with that one; it also makes the drawer a list of even rows.
+        let height = ui.spacing().interact_size.y + 6.0;
         ui.horizontal(|ui| {
             // An explicit box rather than `add_sized`, which cannot put the
             // text at the box's left edge however it is asked. `add_sized`
             // justifies the *response* to the column width -- which is what
             // holds the column open -- and then re-aligns the galley's own rect
             // inside it with the layout's `Center`
-            // (`allocate_exact_size`, egui-0.36.1/src/ui.rs:1150-1156), so the
+            // (in egui's `Ui::allocate_exact_size`), so the
             // glyphs land halfway across the column and `Label::halign` never
             // gets a say: it aligns the text within its rect, and the rect is
             // the thing that moved. `set_min_size` is what keeps the column
             // open here, because the cursor advances by the child's `min_rect`
             // (`scope_dyn`, `ui.rs:2212`) and not by the size asked for.
             ui.allocate_ui_with_layout(
-                Vec2::new(column.width, FIELD_ROW_HEIGHT),
+                Vec2::new(column.width, height),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    ui.set_min_size(Vec2::new(column.width, FIELD_ROW_HEIGHT));
+                    ui.set_min_size(Vec2::new(column.width, height));
                     ui.label(RichText::new(label).color(t.text_secondary));
                 },
             );
@@ -747,7 +1318,7 @@ pub fn field<R>(
 
 pub fn section(ui: &mut Ui, t: &Tokens, title: &str) {
     ui.add_space(4.0);
-    ui.label(micro(title).color(t.text_muted));
+    ui.label(micro(ui, title).color(t.text_muted));
     ui.add_space(6.0);
 }
 
@@ -755,12 +1326,56 @@ pub fn section(ui: &mut Ui, t: &Tokens, title: &str) {
 /// when focus stays on the button that caused it.
 pub fn status(ui: &mut Ui, text: &str, color: Color32) -> egui::Response {
     let response = ui.label(small(text).color(color));
-    response.ctx.accesskit_node_builder(response.id, |node| {
-        node.set_role(egui::accesskit::Role::Status);
-        node.set_label(text);
-        node.set_live(egui::accesskit::Live::Polite);
-    });
+    announce(&response, text, Tone::Info);
     response
+}
+
+/// A short note over what `ui` has drawn, which moves nothing of it. `None` if there
+/// is no room for one.
+pub fn pill(ui: &mut Ui, t: &Tokens, salt: &str, place: Align2, text: &str) -> Option<egui::Response> {
+    const MARGIN: Margin = Margin::symmetric(10, 5);
+    const LINE: f32 = 1.0;
+    let bounds = ui.min_rect().intersect(ui.clip_rect()).shrink(8.0);
+    if bounds.height() < ui.text_style_height(&TextStyle::Small) + 12.0 || bounds.width() < 40.0 {
+        return None;
+    }
+    let text = small(text).color(t.text_secondary);
+    let line = egui::WidgetText::from(text.clone())
+        .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+    let wanted = line.size() + MARGIN.sum() + Vec2::splat(2.0 * LINE);
+    let place = place.align_size_within_rect(wanted.min(bounds.size()), bounds);
+    // This overlays the diff without advancing its layout. A foreground
+    // Area escaped the diff's clip when a failure banner left little room,
+    // drawing the stale state over the result editor below it.
+    let mut overlay = ui.new_child(egui::UiBuilder::new().id_salt(salt).max_rect(place));
+    overlay.set_clip_rect(bounds);
+    let label = Frame::new()
+        .fill(t.surface_overlay)
+        .stroke(Stroke::new(LINE, t.border_strong))
+        .corner_radius(radius::CHIP)
+        .inner_margin(MARGIN)
+        .show(&mut overlay, |ui| {
+            // Not selectable: it is drawn after the diff, and the diff's
+            // copy mount relies on nothing selectable coming after it --
+            // see `render::PreparedLayout::mount_plan`.
+            ui.add(egui::Label::new(text).truncate().selectable(false))
+        });
+    Some(label.inner)
+}
+
+/// Have assistive technology read this out as soon as the label is drawn,
+/// wherever the focus is. macOS reads the value, the other platforms the name.
+pub fn announce(label: &egui::Response, text: &str, tone: Tone) {
+    let (role, live) = match tone {
+        Tone::Error => (egui::accesskit::Role::Alert, egui::accesskit::Live::Assertive),
+        Tone::Info | Tone::Warning => (egui::accesskit::Role::Status, egui::accesskit::Live::Polite),
+    };
+    label.ctx.accesskit_node_builder(label.id, |node| {
+        node.set_role(role);
+        node.set_label(text);
+        node.set_value(text);
+        node.set_live(live);
+    });
 }
 
 #[cfg(test)]
@@ -775,9 +1390,49 @@ mod tests {
     /// what the app measures rather than egui's defaults.
     fn test_ctx(ui_pt: f32) -> egui::Context {
         let ctx = egui::Context::default();
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, ui_pt, 12.5);
         ctx
+    }
+
+    #[test]
+    fn a_name_too_long_for_its_place_keeps_its_end_and_loses_its_folder_first() {
+        for ui_pt in [10.0, 13.0, 20.0] {
+            let mut output = test_ctx(ui_pt).run_ui(Default::default(), |ui| {
+                let short = |text: &str, width: f32| shortened(ui, text, width, RichText::new);
+                let name = "application-production-größer-1-failover.config.generated.yaml";
+                assert_eq!(short(name, text_width(ui, name)), name);
+                assert_eq!(short(name, 0.0), "…");
+                let mut letters = 0;
+                for width in (6..30).map(|em| em as f32 * ui_pt) {
+                    let cut = short(name, width);
+                    assert!(text_width(ui, cut.as_str()) <= width, "{cut:?} is wider than {width}");
+                    if cut != name {
+                        assert!(cut.starts_with("app") && cut.contains('…') && cut.ends_with("yaml"), "{cut:?} at {width}");
+                    }
+                    assert!(cut.chars().count() >= letters, "{cut:?} says less than a narrower one");
+                    letters = cut.chars().count();
+                }
+                // Two files of one name are told apart by where they are.
+                let name = "CMakeLists.txt — ";
+                let folder = short(&format!("{name}/home/me/projects/something/build/old"), text_width(ui, name) + 6.0 * ui_pt);
+                assert!(folder.starts_with(name.trim_end()) && folder.contains('…') && folder.ends_with("ld/old"), "{folder:?}");
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    /// The first text drawn that says exactly `label`.
+    fn drawn_text<'a>(output: &'a egui::FullOutput, label: &str) -> &'a egui::epaint::TextShape {
+        fn find<'a>(shape: &'a egui::Shape, label: &str) -> Option<&'a egui::epaint::TextShape> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some(text),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, label)),
+                _ => None,
+            }
+        }
+        output.shapes.iter().find_map(|clipped| find(&clipped.shape, label))
+            .unwrap_or_else(|| panic!("{label:?} is not painted"))
     }
 
     #[test]
@@ -789,20 +1444,8 @@ mod tests {
             let mut output = ctx.run_ui(Default::default(), |ui| {
                 primary(ui, &t, "Compare", "Ctrl+Enter", true);
             });
-            let mut texts = Vec::new();
-            fn collect<'a>(shape: &'a egui::epaint::Shape, texts: &mut Vec<&'a egui::epaint::TextShape>) {
-                match shape {
-                    egui::epaint::Shape::Text(text) => texts.push(text),
-                    egui::epaint::Shape::Vec(shapes) => {
-                        for shape in shapes { collect(shape, texts); }
-                    }
-                    _ => {}
-                }
-            }
-            for shape in &output.shapes { collect(&shape.shape, &mut texts); }
             for label in ["Compare", "Ctrl+Enter"] {
-                let text = texts.iter().find(|text| text.galley.text() == label)
-                    .expect("button label is painted");
+                let text = drawn_text(&output, label);
                 assert_eq!(text.opacity_factor, 1.0);
                 for section in &text.galley.job.sections {
                     assert_eq!(section.format.color, t.on_accent, "{label} in {theme:?}");
@@ -851,8 +1494,11 @@ mod tests {
         ctx.enable_accesskit();
         let mut output = ctx.run_ui(Default::default(), |ui| {
             let t = Tokens::dark();
-            let mut wrap = true;
-            segmented(ui, &t, &mut [("Wrap", "Wrap long lines", &mut wrap)]);
+            let (mut numbers, mut wrap) = (true, true);
+            segmented(ui, &t, &mut [
+                Mode { label: "Numbers", hint: "Show line numbers".into(), on: &mut numbers, unavailable: None },
+                Mode { label: "Wrap", hint: "Wrap long lines".into(), on: &mut wrap, unavailable: Some("Not in one column") },
+            ]);
             let mut current = 0usize;
             choice(ui, &t, "Show", &mut current, &[(0, "Hinted"), (1, "Bare")], |v| {
                 (v == 0).then_some("An explanation")
@@ -861,41 +1507,58 @@ mod tests {
         let update = output.platform_output.accesskit_update.as_ref().unwrap();
         let node = |label| &update.nodes.iter().find(|(_, node)| node.label() == Some(label))
             .expect("named control").1;
-        assert_eq!(node("Wrap").description(), Some("Wrap long lines"));
+        assert_eq!(node("Numbers").description(), Some("Show line numbers"));
+        assert_eq!(node("Numbers").toggled(), Some(egui::accesskit::Toggled::True));
+        // A mode that cannot apply says why, and does not claim to be on.
+        assert_eq!(node("Wrap").description(), Some("Not in one column"));
+        assert_eq!(node("Wrap").toggled(), Some(egui::accesskit::Toggled::False));
+        assert!(node("Wrap").is_disabled() && !node("Numbers").is_disabled());
         assert_eq!(node("Show: Hinted").description(), Some("An explanation"));
         assert_eq!(node("Show: Bare").description(), None);
         output.textures_delta.clear();
     }
 
+    /// The strip takes its height from the diff, so it keeps to the rows it was
+    /// given and offers the rest of the message behind a button.
     #[test]
-    fn long_error_keeps_dismiss_and_the_comparison_inside_a_short_view() {
-        for ui_pt in [13.0, 20.0] {
+    fn a_long_message_keeps_to_its_rows_and_its_buttons_stay_in_view() {
+        let long = format!(
+            "Could not read /tmp/{}notes.txt: No such file. The last version that could be read is still shown.",
+            "long-directory-name/".repeat(24),
+        );
+        for (ui_pt, rows) in [(13.0, 1), (13.0, 3), (20.0, 1), (20.0, 2)] {
             let ctx = test_ctx(ui_pt);
             ctx.enable_accesskit();
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(688.0, 120.0));
-            let message = format!(
-                "Panel A could not reload: Could not read /tmp/{}: No such file. The previous snapshot is still shown; retry Reload from disk when the file is available.",
-                "long-directory-name/".repeat(18),
-            );
-            for _ in 0..3 {
-                let mut output = ctx.run_ui(egui::RawInput {
-                    screen_rect: Some(screen),
-                    ..Default::default()
-                }, |ui| {
-                    banner(ui, &Tokens::light(), Tone::Error, &message);
-                    let diff = ui.label("Comparison remains reachable");
-                    assert!(screen.contains_rect(diff.rect), "comparison clipped: {:?}", diff.rect);
-                    assert!(diff.rect.top() <= 72.0, "message exceeded its half-view budget: {:?}", diff.rect);
-                });
-                let update = output.platform_output.accesskit_update.as_ref().unwrap();
-                let dismiss = update.nodes.iter().find(|(_, n)| n.label() == Some("Dismiss message"))
-                    .expect("dismiss action").1.bounds().unwrap();
-                assert!(dismiss.x0 >= 0.0 && dismiss.x1 <= 688.0);
-                assert!(dismiss.y0 >= 0.0 && dismiss.y1 <= 120.0);
-                assert!(update.nodes.iter().any(|(_, n)| n.role() == scroll_region_role()
-                    && n.label() == Some("Message details")));
-                output.textures_delta.clear();
-            }
+            let banner = Banner { tone: Tone::Error, text: &long, action: Some("Reload from disk") };
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            }, |ui| {
+                let top = ui.cursor().top();
+                assert_eq!(banners(ui, &Tokens::light(), &[banner], rows), None);
+                let height = ui.cursor().top() - top - ui.spacing().item_spacing.y;
+                let text = rows as f32 * ui.text_style_height(&TextStyle::Body);
+                let button = ui.text_style_height(&TextStyle::Button) + 2.0 * ui.spacing().button_padding.y;
+                assert!(height <= text.max(button) + 20.0, "{height} for {rows} rows at {ui_pt} pt");
+                assert!(screen.contains_rect(ui.label("the diff").rect), "nothing is left for the diff");
+            });
+            let update = output.platform_output.accesskit_update.as_ref().unwrap();
+            let bounds = |label: &str| update.nodes.iter().find(|(_, node)| node.label() == Some(label))
+                .unwrap_or_else(|| panic!("no {label:?}")).1.bounds().unwrap();
+            // Announced everywhere: macOS reads the value, the others the name.
+            let (_, text) = update.nodes.iter().find(|(_, node)| node.live() == Some(egui::accesskit::Live::Assertive))
+                .expect("an announcement");
+            assert_eq!((text.label(), text.value()), (Some(&*long), Some(&*long)));
+            let buttons = ["Reload from disk", "Read all", "Dismiss message"].map(bounds);
+            assert!(buttons.is_sorted_by(|a, b| a.x1 <= b.x0), "{buttons:?}");
+            assert!(buttons.iter().all(|b| b.x0 >= 0.0 && b.x1 <= 688.0 && b.y0 >= 0.0 && b.y1 <= 120.0), "{buttons:?}");
+            let end = output.shapes.iter().find_map(|drawn| match &drawn.shape {
+                egui::Shape::Text(text) if text.galley.elided => Some(text.visual_bounding_rect().right()),
+                _ => None,
+            }).expect("a text that was cut");
+            assert!(rows > 1 || buttons[0].x0 as f32 - end < 30.0, "{ui_pt} pt: the row ends at {end}: {buttons:?}");
+            output.textures_delta.clear();
         }
     }
 
@@ -936,9 +1599,12 @@ mod tests {
                         &t,
                         "Nothing to compare yet",
                         "Load content into two panels to begin.",
-                        &rows,
-                        Some(("⌘/", "show shortcuts")),
-                        Some("Click a panel's letter to make it the baseline."),
+                        Guidance {
+                            rows: &rows,
+                            link: Some(("⌘/", "show shortcuts")),
+                            tip: Some("Click a panel's letter to make it the baseline."),
+                            ..Default::default()
+                        },
                     );
                     assert_eq!(output.id, expected_id);
                     output
@@ -1095,6 +1761,51 @@ mod tests {
         });
     }
 
+    /// egui centres each item of a row on the height the row has so far, so a label
+    /// is only level with a taller control if the row starts at that one's height.
+    #[test]
+    fn a_label_is_level_with_its_control_at_every_interface_size() {
+        for ui_pt in [10.0, 13.0, 20.0] {
+            let ctx = test_ctx(ui_pt);
+            let t = Tokens::dark();
+            let (mut theme, mut on) = (0, false);
+            let mut output = egui::FullOutput::default();
+            // The rows take the height of the font from the second pass on.
+            for _ in 0..2 {
+                output.textures_delta.clear();
+                output = ctx.run_ui(Default::default(), |ui| {
+                    crate::theme::fit_rows(&ctx);
+                    ui.set_max_width(800.0);
+                    let column = field_column(ui, LABELS);
+                    field(ui, &t, column, "Theme", |ui| choice(ui, &t, "Theme", &mut theme, &[(0, "Light")], |_| None));
+                    field(ui, &t, column, "Diff", |ui| check(ui, &mut on, "Wrap"));
+                });
+            }
+            output.textures_delta.clear();
+            let middle = |label| {
+                let text = drawn_text(&output, label);
+                text.pos.y + text.galley.rect.center().y
+            };
+            for (label, control) in [("Theme", "Light"), ("Diff", "Wrap")] {
+                let apart = middle(label) - middle(control);
+                assert!(apart.abs() <= 0.5, "at {ui_pt} pt {label:?} is {apart} points below {control:?}");
+            }
+        }
+    }
+
+    /// A fixed distance would crowd the letters at 20 points and scatter them at 10.
+    #[test]
+    fn a_tag_is_spaced_in_proportion_to_its_size() {
+        let spacing = [10.0, 13.0, 20.0].map(|ui_pt| {
+            let ctx = test_ctx(ui_pt);
+            let mut output = ctx.run_ui(Default::default(), |ui| { ui.label(micro(ui, "baseline")); });
+            output.textures_delta.clear();
+            let format = &drawn_text(&output, "BASELINE").galley.job.sections[0].format;
+            format.extra_letter_spacing / format.font_id.size
+        });
+        assert!(spacing.iter().all(|share| (share - spacing[0]).abs() < 0.001 && *share > 0.0), "{spacing:?}");
+    }
+
     #[test]
     fn the_label_column_fits_every_label_it_was_measured_from() {
         egui::__run_test_ui(|ui| {
@@ -1109,7 +1820,7 @@ mod tests {
                     .size()
                     .x;
                 // Nothing in the inline branch can clip or wrap, which is what
-                // lets `add_sized` keep a fixed 24px row height.
+                // lets a row be as high as one line and its control.
                 assert!(
                     shaped <= column.width,
                     "{label:?} shaped to {shaped} in a {} column",
@@ -1169,7 +1880,7 @@ mod tests {
         // metrics equal. The explicit revision is therefore the only reason
         // the real labels are measured again, just as required for two
         // different faces that happen to share those probe metrics.
-        ctx.set_fonts(crate::fonts::definitions(None, None, None));
+        ctx.set_fonts(crate::fonts::test_definitions());
         font_definitions_replaced(&ctx);
         ctx.run_ui(Default::default(), |ui| {
             field_column(ui, LABELS);

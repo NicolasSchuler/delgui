@@ -1,5 +1,16 @@
 # Architecture and correctness plan
 
+> **A finished record, not a list of open work.** This plan followed the review of `7659442`
+> and was finished on 12 December 2026. Release 0.3.0 contains the result. Open items are in
+> the [design research](research.md#open-items) and in the
+> [checks for the next desktop pass](qa/README.md#open-items-from-the-last-review). Module
+> boundaries are in [ARCHITECTURE.md](../ARCHITECTURE.md).
+>
+> Test counts, versions and timings below are those of that day. Two checks covered less than
+> their text says. The one for the render controller looked at late completions, not at an error
+> that disappears when the next render starts. The one for hostile Git settings left out
+> attributes files, `diff.orderFile` and the folder delgui is started in.
+
 The review of `7659442` found that a displayed difference, the document it edits and
 the file Git expects can each outlive the state used to identify them. The first
 goal is to make wrong edits, false equality and silent overwrites impossible on
@@ -156,7 +167,8 @@ for native Quit and added two more timing probes.
   It avoids rendering a million rows. The [merge tests](../crates/delgui-core/tests/merge.rs)
   exercise the action ranges separately. One concurrent in-process Git test
   reported a transient `/dev/fd` error during development. Ten focused retries
-  and the isolated workspace suite passed. The cause remains unconfirmed.
+  and the isolated workspace suite passed. The cause was found later: macOS can
+  answer `EBADF` when two processes look up `/dev/fd/N` at the same moment.
 
 ### UI timing and limits
 
@@ -180,15 +192,14 @@ queue skips further reads. The 16 MB Git target check allows three panel-sized
 inputs plus conflict markers. Save checks cannot lock out another process that
 writes between verification and atomic replacement.
 
-### Remaining work
+### What was left
 
 1. **Desktop checks.** [The native results](coverage-and-performance-plan.md#native-validation)
    cover application termination, saving, Git status, filesystem events,
    shortcut delivery under X11 and the Rust 1.95 builds. Direct Dock selection,
-   physical shortcuts on a desktop and OS logout remain manual checks.
-2. **Generated release workflow.** `actionlint` reports three `SC2086` and two
-   `SC2129` messages in the generated workflow. A temporary project regenerated
-   with dist 0.34.0 produced the same five. The installed version cannot check
-   the pinned 0.32.0 output with `dist generate --check`. Keep the workflow and
-   pin unchanged until the template fixes the diagnostics. Verify regeneration
-   and lint the output before updating the pin.
+   physical shortcuts on a desktop and OS logout became
+   [manual checks](qa/README.md#open-items-from-the-last-review).
+2. **Generated release workflow.** `actionlint` reported three `SC2086` and two
+   `SC2129` messages in the generated workflow. They come from the template, and
+   dist 0.34.0, pinned since, produces the same five. CI lints only the workflows
+   written by hand, so nothing is left to do here.

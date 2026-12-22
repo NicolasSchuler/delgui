@@ -10,19 +10,12 @@ to build and save a resolution. You can use either tool on its own.
 
 ## Set up
 
-Run `delgui --version` and `delgui --help` in the same terminal you use for Git.
-The help text includes the recipe for your installed build.
+Check that `delgui --version` works in the terminal you use for Git. Then run these commands
+once in a POSIX shell such as Bash or Zsh. `delgui --help` prints the same ones.
+**`--global` changes the defaults for all your repositories.** For just one repository, run
+the commands inside it without `--global`.
 
-> **Using delgui 0.2.0?** Copy the [0.2.0 setup](https://github.com/NicolasSchuler/delgui/blob/v0.2.0/docs/reference.md#as-gits-diff-and-merge-tool)
-> or the one in your local help. That release uses `delgui "$LOCAL" "$REMOTE"`.
-> It rejects the extra `--` in the 0.3.x recipe below. On macOS, read the
-> [merge warning](#resolve-conflicts-with-git-mergetool) before enabling mergetool.
-
-### delgui 0.3.x
-
-The following commands match `delgui --help` in 0.3.0 and later. Run them once in a
-POSIX shell such as Bash or Zsh. **`--global` changes the defaults for all your
-repositories.** For just one repository, run the commands inside it without `--global`.
+> **Coming from 0.2.0?** [Install the new version first](install.md#upgrading-from-020).
 
 ```sh
 git config --global diff.tool delgui
@@ -49,7 +42,7 @@ git difftool main...HEAD    # changes on this branch since it diverged from main
 ```
 
 Git opens one window per changed file. **A** is the old version and **B** is the new one.
-Close the window to move to the next file. For a large pair, click **Compare**.
+Close the window to move to the next file. If a file is large, click **Compare** first.
 [Read and navigate a diff](comparing.md#reading-the-diff).
 
 Git normally prompts before each file. Use `git difftool -y` to skip the prompt for one
@@ -67,12 +60,6 @@ with the real file name. Here’s what to expect for special cases.
 
 ## Resolve conflicts with git mergetool
 
-> **delgui 0.2.0 on macOS** can report success for an unsaved merge if you quit from
-> the Dock, use AppleScript to quit or log out. Git could then stage an unresolved file.
-> Bring the window forward, save your resolution and use the window’s close button.
-> Check `git diff --cached` before continuing. Upgrading to [0.3.0](install.md)
-> fixes this exit-status problem.
-
 When Git stops a merge, rebase or cherry-pick with conflicts, run `git mergetool`.
 Each conflicted file gets its own window.
 
@@ -81,23 +68,40 @@ Each conflicted file gets its own window.
 | A | `BASE` | The common ancestor. It can be empty if both branches added the file. |
 | B | `LOCAL` | Your side in a merge. During a rebase this is the branch you’re rebasing onto. |
 | C | `REMOTE` | The incoming side in a merge, or the commit being replayed in a rebase. |
-| Result | `MERGED` | The file Git wants you to save. The result starts with a copy of A. |
+| Result | `MERGED` | The file Git wants you to save. It starts with every change that only one side made. |
 
-1. **Review both sides.** Select B and use **Use B's version** for each change you want.
-   Switch to C and repeat. Check the whole file, including changes outside the original
-   conflict. You’re starting from the ancestor.
-2. **Edit overlaps.** Where both sides changed the same lines, take the closer version
-   and edit the result. [How to undo a take](combining.md#undo-and-redo).
-3. **Save to Git’s target.** Press <kbd>⌘S</kbd> or <kbd>Ctrl+S</kbd>. If you see
-   **Save unchanged result?**, continuing would keep the ancestor and drop both sides’
-   changes. Choose **Cancel** to keep working unless that is the resolution you intend.
-4. **Return to Git.** Check the result’s saved status and close the window. With
+1. **See what is left.** The result says how many conflicts are open, for example **1 conflict
+   left · not saved**. In a conflict both sides changed the same lines. Until you decide, the
+   result has the text of A there. The window opens at the first one.
+2. **Decide each conflict.** Compare B with C, then click **Use B's version** or **Use C's
+   version** above the difference. If you need something of both, take the closer one and edit
+   the result. [How to undo a take](combining.md#undo-and-redo).
+3. **Read the whole result.** Two changes in different lines can still break each other. To take
+   one out again, open the other side and click **Restore the original text**.
+4. **Save and return to Git.** The button of that name saves the result and closes the window.
+   You can also press <kbd>⌘S</kbd> or <kbd>Ctrl+S</kbd> and close it yourself. With
    `trustExitCode` enabled, Git stages the resolved file. Review the staged result with
    `git diff --cached` before continuing your merge or rebase.
 
-The number of differences from B or C can be nonzero after a successful merge. What
-matters is that Git’s target holds the result you saved. Typing more after saving
-means you need to save again.
+**delgui asks before it saves an unfinished merge.** It names the lines of conflicts you have not
+decided and of changes that are gone from the result. If there are more than four, it counts the
+rest. **Go back** shows you the first one. **Save anyway** tells Git that the file is finished as
+it is.
+
+**No conflict left?** Sometimes the changes of both sides go together without your help. Git still
+waits for you to save the result. Closing the window without that leaves the conflict open.
+
+If delgui cannot put the two sides together, the result starts with a copy of A, and a message
+above the diff says so. Take every change you want from B and from C then.
+
+By default Git leaves the conflicted version beside the file as `name.orig`. You can delete
+it. To stop Git from keeping one, run `git config --global mergetool.keepBackup false`.
+
+The result still differs from B and from C after a successful merge, because it has the changes
+of the other side too. What matters is that Git’s target holds the result you saved. Typing more
+after saving means you need to save again.
+
+If one side deleted the file, Git asks in the terminal what to do and opens no window.
 
 ## Before you quit unresolved
 
@@ -107,8 +111,9 @@ means you need to save again.
 - To keep the text you assembled, choose **Keep working**, then **⋯ → Export copy…**
   in the result. Pick a separate file. Exporting there leaves the conflict unresolved.
 - To preserve the file as it exists on disk, choose **Save disk copy…** when offered.
-  On 0.2.0 or if delgui cannot read it, copy that file separately before quitting.
-- To finish the resolution, use **Save to Git target and quit** when offered.
+  If delgui cannot read it, copy that file separately before quitting.
+- To finish the resolution, use **Save and return to Git** when offered.
+  If the save fails, the question stays open and says why.
 
 With `trustExitCode` enabled, Git treats exit status **0** as a resolution and stages
 the file. Status **1** leaves the conflict unresolved. Git may ask whether to continue

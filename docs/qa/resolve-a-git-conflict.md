@@ -1,6 +1,6 @@
 # Resolve a conflict launched by Git
 
-Two branches independently changed a rollout configuration. Keep the current branch's retry limit and the incoming branch's log level. Use a 45-second timeout as a compromise, then return control to Git with the resolution staged. First check that you can leave the conflict open for a later attempt.
+Two branches independently changed a rollout configuration. Git can combine the current branch's retry limit with the incoming branch's log level by itself, but both changed the timeout. Use 45 seconds as a compromise, then return control to Git with the resolution staged. First check that you can leave the conflict open for a later attempt.
 
 ## Setup
 
@@ -57,10 +57,10 @@ printf 'Git mergetool exit status: %s\n' "$?"
 
 ## Walkthrough
 
-1. Launch the first attempt. Expect panel A (ancestor) to show a 30-second timeout, B (your branch) to show 60, and C (incoming) to show 15. The result should start at the ancestor's values, with no conflict markers. Its **Git target** should be `rollout.conf`.
-2. Click **Save** before making any changes. Expect **Save unchanged result?**. Choose **Cancel**, then close the window. At **Git merge is not saved**, choose **Quit unresolved**. Back in the terminal, expect a nonzero status and `UU rollout.conf` from `git -C "$merge_dir" status --short`. This should also succeed silently: `cmp "$merge_dir/rollout.conf" "$merge_dir/.git/conflict-before"`.
-3. Launch the same command again. Select B and take the `retries=4` difference. Select C and take the `log_level=debug` difference. Wait for the comparison to refresh after each take. Change the timeout directly in the result to `timeout_seconds=45`. The result should now show all three decisions.
-4. Click **Save**. It should write to Git's target directly, show a save confirmation, and leave the window open. Close it and expect Git to return status 0.
+1. Launch the first attempt. Expect panel A (ancestor) to show a 30-second timeout, B (your branch) to show 60, and C (incoming) to show 15. The result should already have `retries=4` from B and `log_level=debug` from C, still the ancestor's 30 seconds, and no conflict markers. It should say **1 conflict left · not saved** and **Git merged 2 changes by itself**. The timeout should be marked in the result and in B. The **Git target** should be `rollout.conf`.
+2. Click **Save** before making any changes. Expect **Save an unfinished merge?** and the sentence "Line 2 is still the original text. B and C both changed it." Choose **Go back**, then close the window. At **Git merge is not saved**, choose **Quit unresolved**. Back in the terminal, expect a nonzero status and `UU rollout.conf` from `git -C "$merge_dir" status --short`. This should also succeed silently: `cmp "$merge_dir/rollout.conf" "$merge_dir/.git/conflict-before"`.
+3. Launch the same command again. Select C. Its button above the retry limit should read **Restore the original text**, because C never changed that line. Leave it. Change the timeout directly in the result to `timeout_seconds=45`. The result should now show all three decisions and say **no conflict left · save to finish**.
+4. Click **Save and return to Git**. It should write to Git's target without a question and close the window. Expect Git to return status 0.
 
 ## Completion
 
@@ -73,4 +73,4 @@ cat "$merge_dir/rollout.conf"
 git -C "$merge_dir" status --short
 ```
 
-Capture the unresolved quit choice and both terminal outcomes. Note whether the source identities, save destination, and return to Git were clear.
+Capture the question before the save, the unresolved quit choice and both terminal outcomes. Note whether the source identities, save destination, and return to Git were clear.

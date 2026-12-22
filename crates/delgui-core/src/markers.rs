@@ -60,8 +60,8 @@ pub fn locate(rows: &[Line], hunks: usize) -> Option<Vec<Range<usize>>> {
 /// label is *visible*, so the marked rows are taken back out here. Either they
 /// go entirely -- merge mode draws its own control row in their place, and a
 /// plain render with hunk headers switched off wants nothing there at all -- or,
-/// when the user did ask for headers, the row stays and only the mark comes off
-/// the front of it.
+/// when the user did ask for headers, the row stays, the mark comes off the front
+/// of it, and a box around it is closed again.
 ///
 /// On a marker count mismatch the spans are `None` and every row is preserved.
 /// Stripping rows in that case can erase the difference itself.
@@ -81,6 +81,108 @@ pub fn prepare_rows(
     (rows, spans)
 }
 
+/// Close the box around a header whose mark is about to go.
+///
+/// delta sized the box with the mark in it, so the side would stand `removed`
+/// columns inside the corners. With `box ul` the lower line runs on to the edge
+/// of the rendering, and that end has to stay where it is.
+fn close_box(rows: &mut [Line], header: usize, removed: usize) {
+    if removed == 0 {
+        return;
+    }
+    // No other header has a corner above it, whatever text it quotes.
+    let Some(top) = header.checked_sub(1).filter(|top| is_box_top(&rows[*top])) else { return };
+    let corner = rows[top].plain_text().chars().count() - 1;
+    let height = rows[header..].iter().take_while(|row| row.plain_text().ends_with(['│', '┃'])).count();
+    let bottom = header + height;
+    let lower: Vec<char> = rows.get(bottom).map(|row| row.plain_text().chars().collect()).unwrap_or_default();
+    let Some(&lower_corner) = lower.get(corner) else { return };
+    if height == 0 || corner <= removed || !matches!(lower_corner, '┘' | '┛' | '┴' | '┻') {
+        return;
+    }
+    if height > 1 {
+        // Too long for one row, so the box is as wide as the rendering.
+        if let Some(side) = rows[header].spans.last_mut().map(|span| &mut span.text) {
+            let end = side.trim_end_matches(['│', '┃']).len();
+            side.insert_str(end, &" ".repeat(removed));
+        }
+        return;
+    }
+    for border in [top, bottom] {
+        trim_leading_chars(&mut rows[border], removed);
+    }
+    let rule = match lower_corner {
+        '┴' => Some('─'),
+        '┻' => Some('━'),
+        _ => lower.get(corner + 1).copied(),
+    };
+    if let Some(rule) = rule
+        && let Some(end) = rows[bottom].spans.last_mut()
+    {
+        end.text.extend(std::iter::repeat_n(rule, removed));
+    }
+}
+
+fn trim_leading_chars(row: &mut Line, mut count: usize) {
+    while count > 0 && !row.spans.is_empty() {
+        let len = row.spans[0].text.chars().count();
+        if len <= count {
+            count -= len;
+            row.spans.remove(0);
+        } else {
+            let split = row.spans[0].text.char_indices().nth(count).map_or(row.spans[0].text.len(), |(i, _)| i);
+            row.spans[0].text.drain(..split);
+            break;
+        }
+    }
+}
+
+fn is_box_top(row: &Line) -> bool {
+    row.plain_text().ends_with(['┐', '┓'])
+}
+
+/// Whether `row` directly above a kept header is that header's own top border
+/// or overline rule (and therefore belongs to that hunk, not the previous one).
+fn is_header_top_decoration(row: &Line) -> bool {
+    if is_box_top(row) {
+        return true;
+    }
+    let plain = row.plain_text();
+    let trimmed = plain.trim();
+    !trimmed.is_empty() && trimmed.chars().all(|c| matches!(c, '─' | '━' | '═'))
+}
+
+/// Remove `HUNK_LABEL` and at most one separator space after it, returning how
+/// many display columns were removed.
+fn strip_label(row: &mut Line) -> usize {
+    let Some(first) = row.spans.first() else { return 0 };
+    let Some(rest) = first.text.strip_prefix(HUNK_LABEL) else { return 0 };
+    if rest.is_empty() {
+        row.spans.remove(0);
+        if let Some(next) = row.spans.first_mut()
+            && let Some(after) = next.text.strip_prefix(' ')
+        {
+            if after.is_empty() {
+                row.spans.remove(0);
+            } else {
+                next.text = after.to_string();
+            }
+            return 2;
+        }
+        1
+    } else if let Some(after) = rest.strip_prefix(' ') {
+        if after.is_empty() {
+            row.spans.remove(0);
+        } else {
+            row.spans[0].text = after.to_string();
+        }
+        2
+    } else {
+        row.spans[0].text = rest.to_string();
+        1
+    }
+}
+
 /// The worker owns these rows and can remove markers without cloning every
 /// span and hyperlink in the comparison.
 pub(crate) fn prepare(
@@ -89,31 +191,41 @@ pub(crate) fn prepare(
     keep_marked_rows: bool,
 ) -> Option<Vec<Range<usize>>> {
     let mut spans = locate(rows, hunks)?;
-    rows.retain_mut(|row| {
-        let Some(first) = row.spans.first() else { return true };
-        let Some(rest) = first.text.strip_prefix(HUNK_LABEL) else { return true };
-        if !keep_marked_rows {
-            return false;
+    let mut top_decorations = Vec::with_capacity(spans.len());
+    if keep_marked_rows {
+        let blank = |row: &Line| row.spans.is_empty() && row.fill_to_eol.is_none();
+        for span in &spans {
+            let header = span.start - 1;
+            let has_top = header > 0 && is_header_top_decoration(&rows[header - 1]);
+            top_decorations.push(has_top);
         }
-        // delta writes the label as a span of its own followed by a space.
-        if rest.trim().is_empty() {
-            row.spans.remove(0);
-            if row.spans.first().is_some_and(|s| s.text.trim().is_empty()) {
-                row.spans.remove(0);
+        // Pull each hunk's end back before the next hunk's top border and any
+        // blank separator rows above it.
+        for (index, span) in spans.iter_mut().enumerate() {
+            if top_decorations.get(index + 1).copied() == Some(true) {
+                let mut end = span.end.saturating_sub(1);
+                while end > span.start && blank(&rows[end - 1]) {
+                    end -= 1;
+                }
+                span.end = end;
             }
-        } else {
-            row.spans[0].text = rest.to_string();
         }
-        true
-    });
+        for span in &spans {
+            let header = span.start - 1;
+            let removed = strip_label(&mut rows[header]);
+            close_box(rows, header, removed);
+        }
+    } else {
+        rows.retain(|row| !row.spans.first().is_some_and(|s| s.text.starts_with(HUNK_LABEL)));
+    }
 
     // Dropping a marker can expose a blank context row at either edge.
     let body = crate::ansi::body_range(rows);
     rows.truncate(body.end);
     rows.drain(..body.start);
     for (index, span) in spans.iter_mut().enumerate() {
-        // A kept marker is the hunk's header. Dropping it also shifts the
-        // hunk by all preceding markers, one for each previous hunk.
+        // A kept marker is the hunk's header. Dropping markers shifts each hunk
+        // by all preceding markers.
         let dropped = if keep_marked_rows { 0 } else { index + 1 };
         let header = usize::from(keep_marked_rows);
         span.start = (span.start - dropped - header).saturating_sub(body.start).min(rows.len());

@@ -86,14 +86,34 @@ guards it.
 | `$HOME/.gitconfig` `[delta]` | yes, even outside a repo |
 | repo-local `.git/config` `[delta]` | yes, when cwd is inside that repo |
 | `DELTA_FEATURES` | yes |
+| `BAT_THEME` | yes, when no argument or config names a syntax theme |
 | `GIT_CONFIG_GLOBAL` | **no** |
-| `--no-gitconfig` | clean opt-out |
+| `--no-gitconfig` | shuts out gitconfig, but not the two variables |
 
 Two consequences. delta's output depends on the **working directory**, so
 `Options::working_dir` is an explicit choice rather than an accident. And since
-`GIT_CONFIG_GLOBAL` is ignored, the only way to sandbox delta for reproducible
-tests is `--no-gitconfig` (or overriding `HOME`) — which is why every test in
-`fidelity.rs` sets `inherit_gitconfig: false`.
+`GIT_CONFIG_GLOBAL` is ignored, the only way to keep gitconfig out of a
+reproducible test is `--no-gitconfig` (or overriding `HOME`) — which is why every
+test in `fidelity.rs` sets `inherit_gitconfig: false`. The two variables have to be
+removed separately: delta 0.25.0 read both of them with that flag.
+
+Measured again on 2026-12-22 with delta 0.25.0, one source at a time and with a log of the files that
+delta opens. "Git" is what `git config` reports.
+
+| source | delta | Git |
+| --- | --- | --- |
+| `~/.gitconfig` and `~/.config/git/config`, or the one in `XDG_CONFIG_HOME` | yes | yes |
+| the repository's `.git/config`, from a subfolder too, and its `config.worktree` | yes | yes |
+| `include.path` and `includeIf` in those files | yes | yes |
+| `/etc/gitconfig` | yes | Homebrew's Git reads `/opt/homebrew/etc/gitconfig` instead |
+| `git -c`, which arrives as `GIT_CONFIG_PARAMETERS` | yes | yes |
+| `GIT_CONFIG_COUNT` with its keys and values | **no** | yes |
+| `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG` | **no** | yes |
+| `GIT_DIR` | **no** | yes |
+
+`config::discover` therefore takes the last three rows away from Git before it asks for the presets, and
+`-c` too, because delgui does not pass that on to delta. `the_listed_presets_are_those_that_delta_reads`
+holds the list to what delta draws.
 
 ## 5. Size limits are lower than they look
 
@@ -105,7 +125,8 @@ tests is `--no-gitconfig` (or overriding `HOME`) — which is why every test in
 | 2.3 MB | 0.02 s | **0.84 s** | 8.5 MB | 30 k |
 | 19 MB | 0.16 s | **6.6 s** | 69 MB | 240 k |
 
-delta is the bottleneck, not git, and it amplifies its input roughly sevenfold.
+delta is the bottleneck, not git, and its output is almost four times the input.
+A pair that differs in more of its lines takes several times as long (§20).
 Since **every width change re-runs delta**, debouncing resize is a correctness
 requirement at a few MB, not polish. `MAX_PANEL_BYTES` is set to 4 MB.
 
@@ -118,12 +139,14 @@ nothing; `Delta::discover` enforces it and reports the version in the UI.
 
 ## 7. Assorted fidelity details
 
-- delta expands tabs itself, so the renderer needs no tab-stop logic.
-- CJK is padded by display width. A GUI font must therefore render CJK at exactly
-  two cells or side-by-side columns will drift. **egui's default font has no CJK
-  glyphs at all**, and §14 measures what the installed ones do instead.
+- delta expands tabs itself, so the renderer needs no tab-stop logic. It writes a fixed number
+  of spaces for each, wherever the tab begins: `tabs` from the gitconfig, or 8. The panels show
+  the tabs themselves, so they have to be given the same number.
+- CJK is padded by display width. The text after it is only in its column if the app puts it
+  there, because the font does not (§14, §23). **egui's default font has no CJK glyphs at all.**
 - `\ No newline at end of file` is emitted normally and needs no special casing.
-- Wrapping is on by default; `--wrap-max-lines=0` truncates instead.
+- Wrapping is on by default; `--wrap-max-lines=0` truncates instead. §22 has where delta cuts a
+  line that is longer than its limits.
 - `delta A B` is byte-identical to `git diff --no-index A B | delta`, and shells
   out to git (falling back to `diff`) to get there. Both must be reachable from
   the child process.
@@ -140,10 +163,11 @@ filters events back down by name. `survives_an_atomic_rename_save` performs two
 consecutive rename-saves and fails if the second goes unnoticed.
 
 Two consequences worth knowing. macOS FSEvents delivers with latency and will
-report writes from just *before* the watch was established, so the first poll
-after registering has to be discarded or the app re-diffs spuriously on startup.
-And a save is rarely a single event, while a file caught mid-write reads as
-truncated -- so events are coalesced for 180 ms before re-reading.
+report writes from just *before* the watch was established, while a save between
+reading a file and watching it has no event at all. So following starts with one
+more look at the file, and a file with the same text starts no comparison. And a
+save is rarely a single event, while a file caught mid-write reads as truncated
+-- so events are coalesced for 180 ms before re-reading.
 
 ## 9. Prior art
 
@@ -191,7 +215,27 @@ markers. Everything else is truecolor or the 256-cube. The other fifteen are sti
 a gitconfig that names colours (`--minus-style "normal red"` emits `SGR 41`), so the palette keeps
 all sixteen -- but index 4 is the one that has to agree with the app's accent.
 
-`appearance_picks_delta_s_colour_scheme` pins the backgrounds.
+**A theme delta does not know is replaced by its dark default, under `--light` too**: exit 0, one
+line on stderr. (0.18.2 on a Mac goes by the system's appearance instead, whatever `--dark` or
+`--light` says.) Names are case-sensitive. Contrast of ordinary code against the unchanged
+background, with the theme as asked for and with delta's default for that background:
+
+| window | theme asked for | as asked | delta's default |
+| --- | --- | --- | --- |
+| light | Dracula | 1.07:1 | 12.63:1 |
+| dark | GitHub | 1.52:1 | 17.99:1 |
+
+**delta's line numbers are its faintest text.** Contrast on the window's background, in delta's
+own colours and in the red, green and bright black that `LINE_NUMBER_STYLES` asks for:
+
+| line | dark, delta's | dark, ours | light, delta's | light, ours |
+| --- | --- | --- | --- | --- |
+| unchanged | 1.97:1 | 5.00:1 | 1.36:1 | 4.80:1 |
+| removed | 1.85:1 | 4.68:1 | 5.44:1 (red) | the same |
+| added | 4.08:1 | 8.58:1 | 5.40:1 (green) | the same |
+
+`appearance_picks_delta_s_colour_scheme` pins the backgrounds,
+`the_default_theme_is_the_one_delta_picks_for_the_background` the two defaults.
 
 ## 12. Empty stdout means two different things
 
@@ -222,6 +266,28 @@ Leaking them instead is worse. Two descriptors per render, one render per keystr
 broke permanently after **123 renders**, roughly two minutes of typing, and every later render
 failed with "Too many open files". Both failure modes now have a test.
 
+The same complaint has a second cause on macOS, with every descriptor held open as it should be. Each
+process has its own `/dev/fd`, yet `stat` and `lstat` on `/dev/fd/N` can fail with `EBADF` while
+*another* process asks about the same number. Among four processes that kept asking about one number,
+about 6% of the calls failed. With a number each, none did. `open` never failed, and what `stat` did
+report was always a pipe.
+
+Before it opens its two inputs, Git calls `stat` and then `lstat` on both. A failed `lstat` ends it with
+exit 1, no patch and "Could not access '/dev/fd/N'":
+
+| neighbours asking about the same numbers | failed `git diff` runs |
+| --- | --- |
+| none | 0 of 60 |
+| 2 | 23 of 400 |
+| 6 | 301 of 1,500 |
+
+Git has read nothing by then, so a new run over new pipes has the same chance as the first.
+`over_two_inputs` allows five. Two tests that render many times show the difference. Each ran 80 times,
+three copies at once, next to three programs that kept asking about the same numbers. With one start per
+diff, `concurrent_renders_do_not_race_over_dev_fd_numbers` failed 5 times and
+`rendering_repeatedly_does_not_leak_descriptors` 7 times. With up to five, neither failed. The three
+programs only make it frequent: without them, four copies of the first test still failed once in 80 runs.
+
 ## 14. egui 0.36 font facts
 
 egui 0.36 rasterises through `skrifa`/`harfrust`/`vello_cpu`, **not `ab_glyph`**: `.ttc`
@@ -231,11 +297,13 @@ as a collection.
 - The bundled families are `Ubuntu-Light` (proportional) and `Hack-Regular` (monospace), plus two
   emoji fonts. Between them they have **no `⏎`, `⌫`, `✕`, and no `→` in the proportional chain** --
   all four were on screen as tofu boxes, including in the primary button. `Hack` is not in the
-  proportional fallback chain by default; adding it fixes the arrows and box-drawing.
+  proportional fallback chain by default; adding it fixes the arrows and box-drawing. It has to
+  come after `Ubuntu-Light`, or it draws the letters as well.
 - **There is no bold face in the binary**, and `RichText::strong()` resolves to a *colour*, not a
   weight. A weight hierarchy needs a font file. macOS's `/System/Library/Fonts/SFNS.ttf` is a
   variable font with `wght` 1-1000, so one file registered twice at different `FontTweak::coords`
-  gives real weights.
+  gives real weights. It also has `opsz` 17-96 and starts out at 28, which is drawn for headlines:
+  labels come out about 12 % narrower than at 17, the cut for text.
 - `Fonts::has_glyph` is unusable as a coverage check: it compares against the replacement face and
   so reports *every* glyph as missing whenever the chosen font also supplies `◻`. `glyph_width > 0`
   is the reliable signal.
@@ -243,7 +311,12 @@ as a collection.
   with the font size -- which is why a font-size slider has to go through the resize debounce.
 - CJK, measured as `width('中') / width(' ')` at 13pt: Maple Mono NF CN **2.000**, Hiragino Sans GB
   1.661, STHeiti Light 1.661, AppleSDGothicNeo 1.437, no fallback at all 0 (drawn as a one-column
-  box). delta pads CJK to two columns, so nothing but exactly 2.0 stays aligned.
+  box). delta pads CJK to two columns, so nothing but exactly 2.0 stays aligned by itself (§23).
+- Most installed fonts are not for a diff. Of 322 families on one Mac 158 have all of A-Z and a-z, and
+  19 of those are fixed width. The others are for symbols, Braille, emoji or a single script. Looking at
+  the character table and nine widths of every face takes about 0.1 s after fontdb's own 0.3 to 0.4 s
+  (test profile). To draw a name in its own font takes 2 ms, once only that face is read out of a
+  collection: `Iosevka.ttc` is 488 MB with 324 faces, and one of them is 11 to 14 MB.
 
 ## 15. Building a result: the structure has to come from the diff, not the render
 
@@ -311,10 +384,10 @@ programmatic write is what stops one ⌘Z throwing a merge away.
 ## 16. One render path, and what it buys
 
 `delta a b` is documented as `diff -u a b | delta`, and it is: piping our own `git diff --no-index`
-into `delta` produces **byte-identical** output for every mode the app offers, for buffers and for
-real paths alike (`patch_path_matches_two_file_mode`). The one thing that differs is not the
-rendering — under `--color-only` delta passes Git's `diff --git a/dev/fd/7 …` header straight
-through, and two spawns get two descriptor numbers.
+into `delta` produces **byte-identical** output for every mode the app offers
+(`patch_path_matches_two_file_mode`). What differs is not the rendering but the names of the inputs:
+under `--color-only` delta passes Git's `diff --git a/dev/fd/7 …` header straight through, and for
+pipes Git writes no `index` line below it.
 
 So the app runs the diff step itself for *every* render, not only while merging. What that buys is
 everything decided before delta sees a patch, none of which reaches delta's argv or can be read back
@@ -324,8 +397,8 @@ out of the rendering:
   *Invalid value for width: "a" is not an integer*. `git diff --no-index -w … | delta` suppresses a
   whitespace-only change exactly as expected. Same for `--ignore-blank-lines`,
   `--ignore-cr-at-eol` and `--ignore-matching-lines`.
-- **Context width**, hence "changes only / some context / whole file".
-- **Hunk ranges**, hence Previous/Next change outside merge mode.
+- **Context width**, hence "differences only / some context / whole file".
+- **Hunk ranges**, hence Previous/Next difference outside merge mode.
 
 What it costs is one process spawn, not a second diff — delta was already shelling out to Git.
 
@@ -343,8 +416,23 @@ mid-comment instead of whole:
  +static void brand_new()     +static void brand_new()
 ```
 
-`--no-ext-diff`, `--no-textconv` and `--no-color` are unconditional: they are safety and
-parseability, not shape.
+`--no-ext-diff`, `--no-textconv`, `--no-color`, `--text` and `-O/dev/null` are unconditional: they are
+safety and parseability, not shape.
+
+**Where Git runs matters too.** delta's two-file mode runs it in the current folder, and `--no-index`
+does not stop Git from reading the repository there. Measured with Git 2.56.1 on 2026-12-22:
+
+| in the folder | the comparison |
+| --- | --- |
+| `.gitattributes` or `.git/info/attributes` with `* binary` or `* -diff` | "Binary files differ" |
+| a damaged `.git/config`, or a mistyped `diff.algorithm` in it | Git exits 128 |
+| `diff.orderFile = name`, in a subfolder | Git exits 128 |
+| a worktree whose main repository is gone | Git exits 128 |
+
+Running Git in `/` with `--text` cures all of these from a terminal. `git difftool` starts its tool with
+`GIT_DIR` and `GIT_WORK_TREE=.`, which bring the repository back, so both have to go. `git mergetool`
+sets neither. A relative `diff.orderFile` in the user's own gitconfig is looked up from `/` and fails
+there, hence `-O/dev/null`.
 
 ## 17. Marking every hunk is free, or nearly
 
@@ -356,9 +444,10 @@ header style is in force — not only to `line-number`. Two cases, both measured
   `--hunk-header-style=omit`, in unified and side-by-side, at `-U0` and `-U3`
   (`dropping_the_marked_rows_restores_the_unmarked_rendering`).
 - **Header on.** Keep delta's configured style, add the label, and take the mark off the front of
-  the row. Everything is identical except the decoration rule, which delta sizes to the header
-  text and so draws two characters wider: `─────┐` where it was `───┐`
-  (`a_kept_marked_row_is_the_header_without_its_mark`).
+  the row. delta sizes the box around the header to its text, mark included, so `markers` takes
+  the same two columns out of the rules above and below. The result is what delta draws without a
+  label (`a_kept_header_is_the_one_delta_draws_without_a_mark`), with one exception: a header too
+  long for one row was broken with the mark in it, so its first row ends two columns early.
 
 Dropping a marker can expose a blank *context* line the marker was hiding, which `ansi::body_range`
 would then trim — silently shifting every span by one. `merge::prepare_rows` re-trims and
@@ -410,6 +499,25 @@ in their gitconfig on purpose, and it is not what the control is about. The coro
 gitconfig `max-line-distance = 0` leaves the control nothing to size — the same way any other
 inherited `[delta]` key wins, and only while gitconfig inheritance is on to say so.
 
+**No token may end inside a character.** Measured on 2026-12-22 with delta 0.25.0. What the pattern
+does not match is compared by character, as a reader counts them (`graphemes` in `edits.rs`, in
+0.18.2 as well). `.` matches everything but the end of a line, so every skin tone, joiner and accent
+was a token of its own, and with `\w+` so is the invisible end of `✔️`. The mark on half an emoji is
+the lesser harm. Side by side, delta breaks a long line twice, by the colours of its syntax and by its
+changes, and a boundary inside a character can make it break the two at different places. Then it
+panics, with exit status 101 and "String mismatch encountered while superimposing style sections".
+
+Of 500 random pairs of three long lines, code in eleven languages with emoji and words of nine
+scripts anywhere in it, 338 ended that way with `.` and 300 with `\w+`. With `[^\s\S]`, which matches
+nothing, and `\w+` without accents and joiners at its beginning, 188 did. There the boundary is one
+of the syntax: the digit of `1️⃣` is a number in TOML and JSON, and a JavaScript template string is cut
+inside most emoji that consist of several characters, although both parts then get the same colour.
+Without syntax colours none of 700 such pairs panicked with either pattern. It can still happen:
+where an invisible character such as U+200B or U+00AD stands before a wide one, both have become a
+word, and a row ends exactly there, delta panics with any pattern and without colours. That was 1 of
+1,400 other random drawings. In text without such characters nothing changes: 150 random pairs, and
+twelve with every kind of line ending, gave the same bytes with `.` and with `[^\s\S]`.
+
 Character granularity is the default. A one-character change — a `<` that became `<=`, one letter
 in an identifier — is the one a reader is most likely to miss, and word granularity hides it inside
 a marked word that looks like any other marked word.
@@ -450,13 +558,28 @@ machine for this change, was worse and superlinear: 1.9 s at 1 MB, 3.8 s at 2 MB
 and **29.8 s at 8 MB** (pair sizes). These generators did not reproduce that curve, so it stands
 as the worst case seen rather than a law.
 
+**Size does not tell how long a comparison takes.** Measured on 2026-12-22 against **delta 0.25.0**
+on an Apple M4 that was busy with other work, so each time is the fastest of 46 runs of `git diff`
+and delta together. The input is the example file repeated, side by side at 150 columns.
+
+| both panels together | changed lines | time |
+| --- | --- | --- |
+| 0.5 MB | a third | 0.43 s |
+| 2 MB | one | 0.04 s |
+| 2 MB | 0.5% | 0.09 s |
+| 8 MB | one | 0.06 s |
+
+A limit in bytes alone made the last three wait for Compare after every edit, and re-ran the first
+one at every pause. Hence `QUICK_COMPARISON`: over `AUTO_RENDER_BYTES`, the time of the last
+comparison decides whether the next one waits to be asked.
+
 **The timeout scales with the input.** A fixed 15 s failed exactly the inputs `MAX_PANEL_BYTES`
 admits. `ProcessLimits::for_input` now gives each child 15 s plus `TIMEOUT_PER_MEGABYTE` — 8 s —
 for every megabyte it is handed: both panels for the diff step, the patch for delta. Two dense
 4 MB panels make a 6.9 MB patch and get 70 s, nine times the slowest run measured here and well
 over twice the 29.8 s case; a 50 KB pair gets 15.4 s where it had 15. Because delta's allowance
 follows the patch, shrinking the patch shrinks the allowance too — but the 15 s floor does not
-shrink, so a smaller patch still clears it, and the timeout banner says so: choosing *Changes
+shrink, so a smaller patch still clears it, and the timeout banner says so: choosing *Differences
 only* took the sparse 4 MB pair from 3.2 s at whole-file context to 0.42 s, and the busy one from
 4.2 s to 2.7 s.
 
@@ -465,9 +588,9 @@ every result in the cache, and the next frame laid it out on the UI thread — m
 for 1 MB and 0.7 s for 4 MB — only for it to be replaced by the render the edit had already
 scheduled. During steady typing that was a freeze per keystroke that outran a render. It is now
 discarded unseen whenever a replacement follows: another render is in flight, one has been asked
-for, or the pair is under `AUTO_RENDER_BYTES` and `tick` will start one once typing settles. Over
-that ceiling nothing follows until Compare, so the result is kept: it is the newest diff there
-will be, and dropping it would make the Compare that started it look like it did nothing.
+for, or the pair is compared by itself and `tick` will start one once typing settles. Otherwise
+nothing follows until Compare, so the result is kept: it is the newest diff there will be, and
+dropping it would make the Compare that started it look like it did nothing.
 
 A failure is dropped by the same rule, and that does not reopen the respawn loop of the
 "attributable failure" constraint. `failed` exists so that `schedule`, which only ever starts the
@@ -506,20 +629,21 @@ abandoned process group can outlive its replacement's spawn by one poll, about 1
   combined). Such a pair renders in 40 to 70 ms end to end, so the wait was most of the latency,
   and a render started between letters is cheap to throw away. Pasted snippets live here.
 - *Resize*, `RESIZE_DEBOUNCE`, 120 ms, unchanged. A window drag delivers a new width every frame,
-  16 ms at 60 Hz; seven frames of stillness coalesces a drag into one render at its end.
+  16 ms at 60 Hz; seven frames of stillness coalesces a drag into one render at its end. The first
+  width a window measures is not a resize, so a window opened with files compares in its first frame.
 - *Watch*, `WATCH_DEBOUNCE`, 180 ms, unchanged. An editor's save is a burst of events — write,
   rename, attribute change — and a file read mid-write is truncated (§8).
 
 ## 21. Shaping follows the viewport, not the diff
 
 Measured on 2026-10-10 on an Apple M4 against **delta 0.20.1**, release build, egui 0.36.1, with
-`large_diff_frame_cost` — an `#[ignore]`d test in `app.rs` that renders through `render_job` and
-times `diff_area` on a 1,600 × 1,000 window. The input is the example pair repeated, every line
-tagged with its copy: four independent changes per thirteen lines, side by side at 160 columns.
-At the default context that is one hunk covering the file; building a result diffs at zero
-context, so it is a difference per change. Resident memory is from `ps`, one size per process —
-the allocator keeps what an earlier size freed. The frame time excludes tessellation and
-presenting, which the app pays on top.
+`large_diff_frame_cost` — an `#[ignore]`d test in `app/tests/comparison.rs` that renders through
+`render_job` and times `diff_area` on a 1,600 × 1,000 window. The input is the example pair
+repeated, every line tagged with its copy: four independent changes per thirteen lines, side by
+side at 160 columns. At the default context that is one hunk covering the file; building a result
+diffs at zero context, so it is a difference per change. Resident memory is from `ps`, one size
+per process — the allocator keeps what an earlier size freed. The frame time excludes tessellation
+and presenting, which the app pays on top.
 
 | pair, per side | rows | first frame before | after | resident before | after | later frames before | after |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -593,20 +717,175 @@ example. The 252 MB that remains is not the diff — the harness attributes +7 M
 likely the two input panels' text editors, which lay out their whole buffers; that was not
 measured here.
 
+## 22. Long lines: where delta cuts them, and what showing more costs
+
+Measured on 2026-12-21 and 2026-12-22 on an Apple M4: CPU seconds of delta 0.25.0, best of five, the
+characters that differ marked, and of **delta 0.18.2** where it is named, one run each.
+
+**The rule.** Side by side, a line continues on `--wrap-max-lines` further rows. Every row but the
+last gives one column to the wrap mark, so N extra rows hold a line of (N + 1) × (columns − 1) + 1.
+The columns are half of the width, the odd one going to the right, less the number format, whose
+digits follow the last line number of the hunk. A wide character that does not fit moves to the
+next row; a tab is eight spaces. `--max-line-length` counts before that, a tab as one, and applies
+to one column as it stands. Side by side delta raises it, but only to what the rows hold in a
+terminal of 80 columns, so a wider window has to state it as well.
+
+**Side by side, the cost is the rows drawn**, about 0.05 s for a thousand, at 160 columns:
+
+| changed lines | 8 rows | 20 | 40 | 60 | no limit |
+| --- | --- | --- | --- | --- | --- |
+| one of 111 KB | 0.04 s | | | 0.02 s | 5.8 s |
+| 200 of 4,500 characters | 0.31 s | 0.55 s | 0.73 s | 1.38 s | |
+
+So one minified line can have sixty rows for nothing, and many of them cannot. `fit` allows the
+longest changed line up to 60, as long as all lines together take no more than 10,000 rows beyond
+the first eight each.
+
+**In one column, drawing is cheap and comparing is not.** One line of 111 KB takes 0.02 to 0.03 s
+however much of it is drawn. But delta compares a removed with an added line token by token, and how
+that ends depends on the version. 0.18.2 keeps a table of every token against every other, 24 bytes
+each. 0.25.0 needs 0.05 s and 26 MB at most, and gives up when more than 3,097 tokens lie between two
+changes: it treats the pair as unrelated, marks nothing in either line, and side by side draws them
+below each other. What counts is the number of tokens, and `--word-diff-regex` decides that:
+
+| one pair of lines | token | delta 0.18.2 |
+| --- | --- | --- |
+| 3,000 characters, delta's own limit | a character | 0.13 s, 231 MB |
+| 8,000 characters | a character | 1.3 s, 1,554 MB |
+| 8,000 of minified code | `\w+`, and each character between words | 0.32 s, 510 MB |
+| 8,000 of digits and commas | the same | 0.84 s, 1,553 MB |
+| 6,000 of minified code | a word with what follows it | 0.04 s, 47 MB |
+| 6,000 of digits and commas | the same | 0.10 s, 232 MB |
+| 3,000 of digits and tabs | a character, of 13,500 after the tabs | 2.4 s, 4,390 MB |
+| 6,000 of digits and tabs | a word with what follows it | 0.11 s, 237 MB |
+
+| two changes, 100 characters from either end | last marked by 0.25.0 at: a character | `\w+` | a word with what follows it |
+| --- | --- | --- | --- |
+| prose | 3,250 | 7,750 | 15,000 |
+| minified code | 3,250 | 5,500 | 16,000 |
+| digits and commas | 3,250 | 3,250 | 6,250 |
+
+Hence `LONG_LINE_TOKENS`, a word with what follows it. Only the first and the last token can be
+shorter than two characters, so a line of 6,000 has no more of them than one of 3,000 has. At that
+length 0.18.2 has no more to do than at its own limit, 0.25.0 still marks everything that changed,
+and neither depends on what the line holds. That makes 6,000 the cap, and 3,000 × 3,000 characters,
+tabs counted as the spaces they become, the size from which a pair is compared this way.
+
+The window adds about 0.13 µs and 200 bytes for each column it lays out, which is why many long
+lines share 500,000 columns.
+
+## 23. The app puts characters on delta's columns, not the font
+
+Measured on 2026-12-22 on an Apple M4 with **delta 0.25.0** and egui 0.36.2, in the bundled fonts at
+12.5 pt.
+
+delta fills the left half of a side-by-side diff with spaces up to a number of columns. What it counts
+for a character shows in where it puts the `│` after it:
+
+| characters | columns |
+| --- | --- |
+| Latin, Greek, Cyrillic, Hebrew and Thai letters, half-width `ｱ`, `→ ① ★ ± ❤` | 1 |
+| Chinese, Japanese and Korean characters, full-width signs, most emoji | 2 |
+| accents, vowel signs, joiners, U+200B, U+FEFF | 0 |
+| a sequence: `👍🏽`, `👨‍👩‍👧`, `🏃‍♀️`, `🇩🇪`, `1️⃣`, `❤️` | 2 in all |
+
+These are the numbers of the `unicode-width` crate, which the app uses as well. delta 0.18.2, the
+oldest that is supported, is built with an older version of it. Of the characters above it differs
+in the sequences of two emoji and more: it adds up their parts, 4 columns for `👍🏽` and `👩‍💻`. The
+app does not follow it there, so with that version the right half of such a row starts two columns
+too far left. Nor does it in one column, where a tab is one column of `--max-line-length` to 0.25.0
+and none to 0.18.2.
+
+**delta measures each span by itself.** A colour that covers a part of a sequence makes the line wider
+or narrower than its text is. In TOML and JSON the digit of `1️⃣` is a number for the syntax, and its
+colour ends before the invisible characters that make it an emoji: 1 column instead of 2. A highlight
+did the same as long as delta compared by code point (§19): of a `👩‍💻` that had become `👨‍💻`, only the
+first of its two emoji was marked, and each counted for itself. So a column can only be found with
+the spans, not in the text of a row alone.
+
+**Hardly any font keeps to that.** The bundled `😀` is 2.11 columns wide, `★` is 1.66, and a character
+that no font has is a box of its own width. Of the CJK fonts in §14 only the one made for terminals is
+right. So every such character moved the rest of its row, the right half included.
+
+**Moving the characters after shaping is enough.** `grid::Cells` takes the row epaint has shaped, and
+moves each piece of it to its columns: the glyph, its picture and its box, which is what a click, a
+drag and *Copy* go by. The piece is one character with its accents, a whole emoji sequence, or a word
+of a script whose letters are joined or stacked. So ligatures, accents and Arabic stay as the shaper
+made them, which a layout with one piece of text per cell would lose. What is too wide for its
+columns is drawn smaller.
+
+A row of plain ASCII is on its columns already and is not looked at, up to 1,000 characters. epaint
+adds up their widths and rounds each sum, and over a long stretch always to the same side: at 11 pt
+and 1× the end of 30,000 characters stood 43 px too far right, more than six columns. In longer rows
+every 20 characters are moved to their columns.
+
+**epaint finds a character by the number of its glyph.** For a ligature it adds empty glyphs, which
+keeps that true, but there are more of them than characters in a word that runs from right to left,
+and in a letter that a font only has in parts: 62 of them in Hack, `ạ` for one, and `ำ` in many Thai
+fonts. A font without a space gives a joiner none at all. One glyph too many or too few, and all
+characters behind it are found in the wrong place. So `Cells::place` leaves exactly one for each. For
+that it has to know which section of the text a glyph belongs to, and epaint does not say. But it does
+keep the line height, so each section of such a row gets one that differs in the last bits.
+
+**The first letter of a section decides its direction.** A number next to a Hebrew word was turned
+round with it, so each such word is a section of its own. So is every sign of these scripts that stands
+outside of a word, a vowel point or the invisible Arabic letter mark, and every Arabic digit: numbers
+run from left to right in Arabic as well.
+
+**Lines and colours belong to the cell as well.** At 12.5 pt Hack draws `│` 14.6 pt tall in a row of
+17, so every rule had a gap in each row. The 80 box-drawing characters that consist of plain lines are
+drawn as rectangles on whole pixels, from edge to edge of their cells. The rest are the font's
+pictures, stretched to half a pixel beyond the cell, because their edges are soft. epaint draws the
+colour behind a text 1 pt larger than the text on all sides, which put it beside its column and 2 pt
+over the height of a row. The app draws it from column to column, the tail of `ESC[K` included.
+
+**It costs nothing.** `shaping_frame_cost`, a probe that was not kept, shaped 192 rows of an 80-column
+line that egui had not seen before. Release build, fastest of 60 passes, a load of 9 to 12 on 10 cores:
+
+| rows | as the font has them | on delta's columns |
+| --- | --- | --- |
+| ASCII, one panel | 2.3 ms | 1.8 ms |
+| ASCII, side by side | 2.6 ms | 2.2 ms |
+| Japanese and an emoji in one half | 2.7 ms | 2.5 ms |
+
+Two things are not in that table: that each span is measured by itself, and that each character has
+exactly one glyph. They take 3 % more instructions in rows like the lower two, 4 % in rows of CJK
+characters and none in rows of ASCII. A row of 6,000 plain characters, which has to be moved to its
+columns too, takes 12 % more. That is the fewest of 6 rounds, with both versions in one test binary at
+opt-level 3: the computer was too busy to go by the time. Counted in cycles, which vary more, rows of
+6,000 CJK characters took 15 to 22 % more.
+
+A chunk no longer goes through egui's galley cache, which would keep a second copy of rows that are
+changed after shaping. The chunk is its own cache (§21).
+
 ## Open items
 
-- **CJK/wide-glyph fidelity.** Measured in §14: no stock macOS CJK font is double-width, so no
-  automatic fallback fixes this. `fonts::probe` now reports the ratio and the settings panel warns;
-  the actual fix is a dual-width font such as Maple Mono NF CN or an Iosevka CJK build.
+- **File reads run on the UI thread.** So do reloads and saves. Reloading a panel took 9 ms at 50 KB
+  and 12 ms at 4 MB in the test profile, from a warm local disk. Before moving that to a worker,
+  measure a release build with several followed files and slower storage. A read that finishes later
+  has to check the document, its revision and the file it is bound to before it replaces any text.
+- **The window waits for four programs.** Before it opens, `main` asks delta for its version and its
+  themes, tries Git with two pipes and reads the gitconfig. One after another the four took 34 ms,
+  all at once 15 ms: the fastest of 182 rounds on an Apple M4 that was busy with other work. What
+  remains is the slowest of the four, the theme list, which a window could also open without.
+- **Typing in one very long line is slow.** egui lays a paragraph out as a whole, so one more
+  character took 37 ms in a 500 KB line and 73 ms in a 1 MB one, against 3 and 6 ms in lines of
+  100 bytes. A [prototype that split the line](coverage-and-performance-plan.md#long-line-prototype)
+  was fast but moved the cursor and the line breaks. Another attempt has to keep the positions of
+  the whole paragraph.
+- **CJK glyph coverage.** The default fonts have no Chinese, Japanese or Korean characters, so
+  these are boxes, on the right columns, until the user picks a font that has them. An installed
+  font behind the default ones would fix it. That means finding one for the reader's language, and
+  reading some 50 MB.
 - **Per-line takes.** A difference is git's unit, and at zero context that is one contiguous
   change — which is fine until two edits land on the same line. The result panel is a text field,
   so the answer for now is to take the difference and then type; a finer unit would mean deciding
   what a hunk is, which is the line this app does not cross.
-- **Stepping inside a Whole file block.** The counter says how many changes one block holds
-  ("3 changes in 1 block"), but Previous/Next move by Git's hunks, and **Whole file** view has
-  one. Stepping between the changes inside it would mean knowing where each was drawn: in the
-  two-column layout delta decides which rows a change occupies, and the app reads nothing back
-  out of the rendering beyond the one marked row per hunk (§17).
+- **Stepping inside a Whole file block.** The counter says how many differences one block holds
+  ("3 differences in 1 block"), but Previous/Next move by Git's hunks, and **Whole file** view
+  has one. Stepping between the differences inside it would mean knowing where each was drawn: in
+  the two-column layout delta decides which rows a difference occupies, and the app reads nothing
+  back out of the rendering beyond the one marked row per hunk (§17).
 - **cwd policy.** When a panel is bound to a file inside a repo with its own
   `[delta]` config, should delta run there? Currently `working_dir` is unset. `--mergetool` makes
   this sharper rather than answering it: Git launches the tool at the repo root, so the process

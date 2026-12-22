@@ -17,7 +17,7 @@ delgui_profile &
 
 ## Walkthrough
 
-1. Run `printf "$old_text" | copy` and paste into A. Run `printf "$new_text" | copy` and paste into B. Choose **Compare**. The diff should show the token and the scope as changed.
+1. Run `printf "$old_text" | copy` and paste into A. Run `printf "$new_text" | copy` and paste into B. The diff should appear by itself and show the token and the scope as changed.
 2. With the diff on screen, search the process list and the temporary directories for the marker.
 
    ```sh
@@ -29,7 +29,7 @@ delgui_profile &
 3. Open Settings, change **Diff size** by one step, and close Settings. Open Find with `⌘F` or `Ctrl+F` and search for `CANARY`. Wait 40 seconds, which is longer than the preferences autosave interval, then run `grep -rl 'CANARY-7f3a91' "$profile"`. It should print nothing while the window is still open.
 4. Choose **Copy diff**. This is the one deliberate copy: the clipboard should now hold the diff, marker included. Overwrite the clipboard afterwards with `printf 'cleared' | copy`.
 5. Choose **Combine…**, start the result from A, and take the token difference from B. Save the result as `result.txt` inside `$profile/out`. Then run `ls -a "$profile/out"`. The directory should contain `result.txt` and nothing else, with no leftover partial file beside it.
-6. Close the window. A dialog should say that panels contain text that exists only in delgui. Choose **Discard and quit**, then run `grep -rl 'CANARY-7f3a91' "$profile"`. The only file listed should be `out/result.txt`.
+6. Close the window. It should not ask anything, because the result is saved and the panels hold only pasted text. Then run `grep -rl 'CANARY-7f3a91' "$profile"`. The only file listed should be `out/result.txt`.
 7. Run `delgui_profile` again. Both panels and the find field should be empty, and the diff size you chose should have been kept. Quit and remove `$profile`.
 
 **Evidence to keep.** Keep the output of each search command with the step it belongs to. If the marker turns up anywhere unexpected, keep the path and note what you had just done in the window.

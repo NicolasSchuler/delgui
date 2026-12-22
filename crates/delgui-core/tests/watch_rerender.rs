@@ -1,7 +1,7 @@
-//! A real filesystem notification followed by a direct path render through delta.
+//! A real filesystem notification followed by a render of what the files hold then.
 //!
-//! The core reads both paths afresh for each render. The GUI has a separate
-//! debounce, buffer reload, cache invalidation and rendering path.
+//! The GUI has a separate debounce, buffer reload, cache invalidation and
+//! rendering path.
 
 use std::time::{Duration, Instant};
 
@@ -33,12 +33,8 @@ fn a_saved_file_changes_what_delta_renders() {
         ..Options::default()
     };
     let render = |d: &Delta| {
-        d.render(
-            &Input::Path(left.clone()),
-            &Input::Path(right.clone()),
-            &opts,
-        )
-        .expect("render")
+        let read = |path| Input::new(std::fs::read(path).expect("read a followed file"));
+        d.render(&read(&left), &read(&right), &opts).expect("render")
     };
 
     let before = visible(&render(&d));

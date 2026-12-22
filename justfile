@@ -2,6 +2,11 @@
 # Note: The tree is deliberately hand-formatted with no `rustfmt.toml`, so
 # `cargo fmt` is intentionally omitted from every recipe.
 
+# delta takes its syntax theme from this variable even under `--no-gitconfig`,
+# and warns when it does not know the theme. The tests, the probes and coverage
+# must see the same delta in every shell.
+unexport BAT_THEME
+
 # List available recipes.
 default:
     @just --list
@@ -65,3 +70,26 @@ bench-probes:
     cargo test --release --locked -p delgui --bin delgui many_hunks_frame_cost -- --ignored --nocapture
     cargo test --release --locked -p delgui --bin delgui editor_frame_cost -- --ignored --nocapture
     cargo test --release --locked -p delgui --bin delgui panel_update_frame_cost -- --ignored --nocapture
+    cargo test --release --locked -p delgui --bin delgui large_diff_frame_cost -- --ignored --nocapture
+
+# Build target/delgui.app for this Mac, to start from Finder, the Dock or Spotlight.
+[macos]
+app:
+    cargo build --release --locked -p delgui --bin delgui
+    scripts/macos-app.sh target/release/delgui target/delgui.app
+
+# Trim stale Cargo build artifacts without a full `cargo clean`.
+cache-sweep days="3" max_size="2GB":
+    @target_dir="${CARGO_TARGET_DIR:-target}"; \
+    if [ -d "$target_dir" ]; then \
+        find "$target_dir" -mindepth 3 -maxdepth 3 -path "$target_dir/*/incremental/*" -type d -mtime "+{{days}}" -exec rm -rf -- {} + 2>/dev/null || true; \
+    fi
+    @if command -v cargo-sweep >/dev/null 2>&1; then \
+        cargo sweep --time "{{days}}"; \
+        cargo sweep --maxsize "{{max_size}}"; \
+    fi
+
+# Remove all local Cargo build and coverage artifacts.
+clean:
+    cargo clean
+    rm -rf *.profraw *.profdata

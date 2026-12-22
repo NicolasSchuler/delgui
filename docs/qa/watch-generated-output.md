@@ -24,7 +24,7 @@ delgui --watch "$watch_dir/expected.txt" "$watch_dir/actual.txt" &
 
    When the window settles, B should show `failed=5`. It should not be left showing an earlier version or an empty panel.
 4. Change the expected side: `report 125 0 green > "$watch_dir/expected.txt"`. A is followed too, so the diff should now also show `total` as changed.
-5. Delete the generated report with `rm "$watch_dir/actual.txt"`. B should keep its last content, its header should say **reload failed**, and a message should explain that the previous snapshot is still shown. The diff should be marked as out of date with a reload failure, and **Copy diff** should be unavailable.
+5. Delete the generated report with `rm "$watch_dir/actual.txt"`. B should keep its last content, its header should say **reload failed**, and a message should explain that the previous snapshot is still shown. The diff should be marked **Out of date**, and **Copy diff** should be unavailable.
 6. Generate it again: `report 125 0 green > "$watch_dir/actual.txt"`. B should pick up the new file by itself and return to **following**, and the window should report that the two reports are identical.
 7. Type `# note to self` at the end of B. B's header should say **edited** and **follow paused**. Rewrite the file with `report 125 2 red > "$watch_dir/actual.txt"`. B should keep your typed line, and its header should add **changed on disk**. Press `⌘Enter` on macOS or `Ctrl+Enter` on Linux. Compare should keep the edit rather than re-read B from disk, because an edited panel's text is what gets compared.
 8. Choose B's **⋯ → Discard my edits** and confirm. B should show two failures and return to **following**.

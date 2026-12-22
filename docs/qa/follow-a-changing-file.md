@@ -41,15 +41,15 @@ printf '%s\n' "$scratch"
    mv "$scratch/live.next" "$scratch/live.rs"
    ```
 
-   B should retain the last readable snapshot, show **reload failed**, and explain what happened. Check that the comparison marks the retained output as stale.
-6. Uncheck **Follow changes on disk** on B so you can exercise manual recovery. Restore a readable file and choose B's **⋯ → Reload from disk**.
+   B should retain the last readable snapshot and show **reload failed**. A message above the diff should explain what happened and offer **Reload from disk**. Check that the diff is marked **Out of date** and still follows **Side by side**.
+6. Uncheck **Follow changes on disk** on B so you can exercise manual recovery. Restore a readable file and choose **Reload from disk** beside the message, or in B's **⋯** menu.
 
    ```sh
    sed 's/"hi"/"recovered on disk"/' "$scratch/baseline.rs" > "$scratch/live.next"
    mv "$scratch/live.next" "$scratch/live.rs"
    ```
 
-   B and its diff should show `recovered on disk`, with the failed and stale indicators cleared. Close the window and remove the scratch directory when finished.
+   B and its diff should show `recovered on disk`, with the message and the failed and stale indicators cleared. Close the window and remove the scratch directory when finished.
 
 ## Success and evidence
 

@@ -118,7 +118,7 @@ fn enter_shortcuts_do_not_activate_a_focused_toolbar_button() {
                 },
             ]);
             assert_eq!(app.panels[app.reference].text, if taking { "b\n" } else { "a\n" });
-            assert!(!app.show_help, "Enter shortcut also activated {focused}");
+            assert!(!matches!(app.dialog, Some(Dialog::Help)), "Enter shortcut also activated {focused}");
             assert!(!ctx.input(|input| input.key_pressed(Key::Enter)));
             if taking {
                 // No release: egui derives repeat=true for a held chord.
@@ -128,7 +128,7 @@ fn enter_shortcuts_do_not_activate_a_focused_toolbar_button() {
                         key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers,
                     },
                 ]);
-                assert!(!app.show_help, "held Take activated {focused}");
+                assert!(!matches!(app.dialog, Some(Dialog::Help)), "held Take activated {focused}");
                 assert!(!ctx.input(|input| input.key_pressed(Key::Enter)));
             }
         }
@@ -182,23 +182,23 @@ fn loaded_large_inputs_explain_compare_without_starting_an_automatic_render() {
         Settings::default(),
         Launch { files: vec![left, right], ..Launch::default() },
     );
-    assert!(large.compared);
+    assert!(large.compares());
     assert!(large.pair_bytes() > AUTO_RENDER_BYTES);
-    let mut paste = test_app();
-    paste.panels[0].text = "left\n".into();
-    paste.panels[1].text = "right\n".into();
+    let mut half = test_app();
+    half.panels[0].text = "left\n".into();
     let mut rendering = test_app();
     rendering.panels[0].text = "left\n".into();
+    rendering.panels[1].text = "right\n".into();
     rendering.renders.simulate_running(rendering.current_key(), Duration::ZERO);
     let ctx = egui::Context::default();
     ctx.set_fonts(crate::fonts::test_definitions());
     ctx.enable_accesskit();
     ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
     for (mut app, title, explanation, pending) in [
-        (test_app(), "Nothing to compare yet", "Put text in two panels", false),
-        (paste, "Ready to compare", "Choose Compare", false),
-        (large, "Ready to compare", "Automatic comparison is paused for large inputs", false),
-        (rendering, "Comparing…", "Preparing the differences", true),
+        (Box::new(test_app()), "Nothing to compare yet", "Put text in two panels", false),
+        (Box::new(half), "Add the other version", "Panel B is still empty", false),
+        (Box::new(large), "Ready to compare", "Automatic comparison is paused for large inputs", false),
+        (Box::new(rendering), "Comparing…", "Preparing the differences", true),
     ] {
         ctx.memory_mut(|m| *m = Default::default());
         crate::theme::install(&ctx, crate::settings::DEFAULT_UI_PT, app.preferences.settings.mono_pt);
@@ -237,14 +237,14 @@ fn the_empty_screen_opens_the_shortcuts_overlay_and_explains_the_baseline() {
     let link = tree.nodes.iter().find(|(_, node)| {
         node.role() == egui::accesskit::Role::Link && node.label() == Some("keyboard shortcuts")
     }).expect("the shortcuts row is a link").0;
-    assert!(!app.show_help);
+    assert!(!matches!(app.dialog, Some(Dialog::Help)));
     app_ui_test_pass(&mut app, &ctx, vec![egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
         action: egui::accesskit::Action::Click,
         target_tree: egui::accesskit::TreeId::ROOT,
         target_node: link,
         data: None,
     })]);
-    assert!(app.show_help, "clicking the shortcuts row did not open the overlay");
+    assert!(matches!(app.dialog, Some(Dialog::Help)), "clicking the shortcuts row did not open the overlay");
 }
 
 #[test]
@@ -307,11 +307,11 @@ fn native_panel_paste_leaves_modal_and_focus_loss_events_alone() {
         (false, vec![Event::ModifiersChanged(shifted), Event::WindowFocused(false),
                      Event::WindowFocused(true), Event::Paste("regular paste".into())]),
     ] {
-        app.show_help = modal;
+        app.dialog = modal.then_some(Dialog::Help);
         let mut input = egui::RawInput { events: events.clone(), ..Default::default() };
         eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
         assert_eq!(input.events, events);
-        assert!(app.pending_panel_pastes.is_empty());
+        assert!(app.panel_pastes.take().is_empty());
     }
 }
 
@@ -324,7 +324,7 @@ fn editor_shortcuts_keep_newlines_undo_and_same_frame_save_correct() {
     app.renders.cache.get_mut(&1).unwrap().lines = ansi::parse(b"-result\n+candidate\n").into();
     app.panels[0].text = "source\n".into();
     let result = app.result_panel().unwrap();
-    assert!(app.save_result_to(result, saved.clone(), SaveAction::SaveAs));
+    assert_eq!(app.save_result_to(result, saved.clone(), SaveAction::SaveAs), SaveOutcome::Saved);
     app.renders.simulate_running(app.current_key(), Duration::ZERO);
     let ctx = egui::Context::default();
     ctx.set_fonts(crate::fonts::test_definitions());

@@ -72,8 +72,8 @@ pub(super) fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command,
                 break;
             }
             Some(Flag::MergeTool) => {
-                if paste || !files.is_empty() {
-                    return Err("--mergetool cannot follow --paste or other files".into());
+                if paste || combine || !files.is_empty() {
+                    return Err("--mergetool cannot follow --paste, --combine or other files".into());
                 }
                 // Git can pass a literal "--version" as MERGED. Treating it as
                 // an option would exit successfully and stage an unresolved file.
@@ -137,7 +137,7 @@ mod tests {
 
     #[test]
     fn git_inputs_cannot_share_slots_with_ordinary_inputs() {
-        for prefix in ["earlier", "--paste"] {
+        for prefix in ["earlier", "--paste", "--combine"] {
             assert!(command(&[prefix, "--mergetool", "base", "local", "remote", "out"]).is_err());
         }
     }

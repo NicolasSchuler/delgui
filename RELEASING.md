@@ -64,8 +64,10 @@ Before tagging:
 
 - CI is green on **both** macOS and Linux for the exact commit being tagged. The
   Linux job is the one that catches a macOS-only import.
-- Check [installation](docs/install.md) against the release assets. Update the version
-  notes in the [manual](docs/README.md), [Git setup](docs/git.md) and [model guide](llms.txt).
+- Check [installation](docs/install.md) against the release assets. If someone upgrading
+  has to do or know something, add it to the
+  [upgrade section](docs/install.md#upgrading-from-020) there. The other pages describe only
+  the version they come with, and a test fails when one names an older release.
   Run `just docs-check` and check the README and model links in an unpacked archive.
 - If the UI visibly changed, refresh the screenshots
   ([CONTRIBUTING.md](CONTRIBUTING.md#updating-screenshots) says how).
@@ -107,6 +109,22 @@ dist init --yes      # after a dist version bump
 dist generate        # after any config change
 ```
 
+The workflow names its actions by commit, because the release job holds the
+write tokens and a tag can be moved. The commits are in `dist-workspace.toml`
+under `[dist.github-action-commits]`, so Dependabot does not update them. Check
+all four pinned actions (`actions/checkout`, `actions/upload-artifact`,
+`actions/download-artifact`, `actions/attest`) whenever you raise the dist
+version:
+
+```sh
+git ls-remote --tags https://github.com/actions/checkout 'refs/tags/v7*'
+git ls-remote --tags https://github.com/actions/upload-artifact 'refs/tags/v7*'
+git ls-remote --tags https://github.com/actions/download-artifact 'refs/tags/v8*'
+git ls-remote --tags https://github.com/actions/attest 'refs/tags/v4*'
+```
+
+If a tag is listed twice, take the commit from the line that ends in `^{}`.
+
 The generated workflow runs `dist plan` on every pull request (a tag runs
 `dist host` instead), and that fails if the committed workflow does not match
 the config. A config change pushed straight to `main` is checked by nothing
@@ -116,10 +134,19 @@ before the tag, which is why step 3 above runs `dist plan` locally.
 
 - **Windows.** Panel buffers reach delta as `/dev/fd/N` pipes and subprocess
   teardown kills a process group; both are `#[cfg(unix)]`.
-- **A macOS `.app` bundle.** A Finder-launched GUI inherits launchd's `PATH`
-  (`/usr/bin:/bin:/usr/sbin:/sbin`), which excludes `/opt/homebrew/bin`, so
-  `Delta::discover`'s plain `PATH` lookup would report delta missing for most
-  Homebrew users. Teaching `discover` to probe the usual prefixes comes first.
+- **A macOS app to download.** `just app` builds `target/delgui.app` from the
+  release binary, for the Mac it runs on. [`scripts/macos-app.sh`](scripts/macos-app.sh)
+  writes the property list with the version from `Cargo.toml`, makes the icon
+  from `docs/images/delgui-icon.png` and signs the bundle ad hoc. That signature
+  names nobody, so macOS blocks the app on any Mac that downloaded it. A
+  download would still need:
+  - an Apple Developer account, and its "Developer ID Application" certificate
+    and notarisation credentials as Actions secrets;
+  - that certificate in place of the ad-hoc signature, with the hardened runtime
+    (`codesign --options runtime --timestamp`), then `xcrun notarytool submit
+    --wait` and `xcrun stapler staple`;
+  - a job that does this and uploads the result for both Mac targets, because
+    the generated `release.yml` packs the command and not an app.
 - **crates.io.** Both crates carry the package metadata, but `delgui` cannot be
   packaged yet: the workspace dependency `delgui-core = { path =
   "crates/delgui-core" }` in `Cargo.toml` has no version, and `cargo package -p

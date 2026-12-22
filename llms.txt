@@ -2,26 +2,24 @@
 
 > delgui is a desktop app for comparing and combining text on macOS and Linux. It uses Git to find changes and the installed delta binary to highlight them.
 
-Run `delgui --version` and `delgui --help` to check the installed build. This guide describes delgui 0.3.1 (installable via Homebrew `brew install NicolasSchuler/tap/delgui`, the shell installer, or release archives). For 0.2.0, use its tagged reference and Git recipe. That older release has binary archives only, no shell installer or Homebrew formula, no `--` path separator and no **Save disk copy…** command, and its **Copy diff** copies the rendered layout instead of a unified patch.
+Run `delgui --version` and `delgui --help` to check the installed build. This guide describes the version it comes with. Install delgui with Homebrew (`brew install NicolasSchuler/tap/delgui`), the shell installer or a release archive.
 
-delgui requires delta 0.18 or newer and Git 2.42 or newer with named pipe support on `PATH`. A Git repository is optional for everyday comparisons. Launch from a terminal, including on macOS.
+delgui requires delta 0.18 or newer and Git 2.42 or newer with named pipe support, on `PATH` or where Homebrew, MacPorts and Cargo install them, or in `~/.local/bin`. A Git repository is optional for everyday comparisons. Launch from a terminal, or on macOS build a local `delgui.app` bundle with `just app`.
 
-- `delgui` opens two editable panels. Paste the original into A and a revision into B, then choose **Compare**.
+- `delgui` opens two editable panels. Paste the original into A and a revision into B. The diff appears as soon as both hold text.
 - `delgui a.txt b.txt c.txt` compares each candidate with a single baseline. Switch tabs to change candidates.
 - `delgui --paste new.txt` compares clipboard text with a file. `--hotkey` enables global capture while running on macOS or Linux with X11. On Wayland, paste with the app focused.
 - `delgui --watch a.txt b.txt` reloads files on save. Editing a panel pauses following for that panel.
 - `delgui --combine a.txt b.txt` starts a result from A. Take selected changes, then edit, copy or save the result. **Copy diff** copies the remaining patch.
-- There are six panels including the result, up to 4 MB per panel. Above 1 MB combined input, choose **Compare** after edits. Inputs are text files or buffers. Directory comparisons are unsupported.
-- Git mergetool binds `BASE LOCAL REMOTE MERGED` in order. Review both sides and save to `MERGED`. A separate export does not resolve a conflict. Quitting unresolved can restore Git’s backup over a working file.
-- On 0.2.0, paste into an empty panel to preserve selected text. Save before closing a hidden window. On macOS, Dock Quit during an unsaved merge can report success to Git. Use the visible window’s close button and inspect `git diff --cached`.
+- There are six panels including the result, up to 4 MB per panel. Above 1 MB combined input, choose **Compare** once, and after each edit if comparing takes longer than half a second. Inputs are text files or buffers. Directory comparisons are unsupported.
+- Git mergetool binds `BASE LOCAL REMOTE MERGED` in order. The result starts with every change that only one side made. Decide the conflicts that are left and save to `MERGED`. A separate export does not resolve a conflict. Quitting unresolved can restore Git’s backup over a working file.
 - Comparisons use local pipes. Input edits stay in the window. Preferences include ignore patterns. Clipboard history and Git backups can retain text. Redact diagnostics before sharing.
 
 ## Start here
 
-- [Installation, platforms and dependencies](docs/install.md)
+- [Installation, platforms, dependencies and upgrading](docs/install.md)
 - [First comparison and selective merge](docs/guide.md)
 - [User documentation by task](docs/README.md)
-- [Release 0.2.0 reference and Git setup](https://raw.githubusercontent.com/NicolasSchuler/delgui/v0.2.0/docs/reference.md)
 
 ## Workflows
 

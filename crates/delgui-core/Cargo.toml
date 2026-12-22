@@ -17,6 +17,7 @@ anstyle-parse.workspace = true
 libc = "0.2"
 memchr = "2"
 notify = "8"
+unicode-width.workspace = true
 
 [lints]
 workspace = true

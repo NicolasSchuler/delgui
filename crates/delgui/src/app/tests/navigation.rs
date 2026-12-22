@@ -10,9 +10,9 @@ fn navigation_clamps_a_cursor_left_over_from_a_longer_render() {
 fn clipboard_diff_labels_the_pair_and_preserves_the_filtered_signed_hunks() {
     let mut app = test_app();
     let delta = Delta::discover().expect("the test suite needs delta");
-    app.preferences.opts.inherit_gitconfig = false;
+    app.preferences.settings.inherit_gitconfig = false;
     app.preferences.settings.context = Context::Tight;
-    app.preferences.opts.whitespace = Whitespace::All;
+    app.preferences.settings.whitespace = Whitespace::All;
     app.reference = 1;
     app.shown = 0;
     app.panels[1].text = "x = 1\nunchanged\nMeet Tuesday".into();
@@ -32,11 +32,46 @@ fn clipboard_diff_labels_the_pair_and_preserves_the_filtered_signed_hunks() {
     assert_eq!(app.clipboard_diff(), None);
 }
 
+/// The signs are part of delta's rows there. What is found, copied and counted
+/// is still the text of the panels.
+#[test]
+fn signs_in_front_of_the_lines_change_neither_find_nor_copy_nor_navigation() {
+    let delta = Delta::discover().expect("the test suite needs delta");
+    let mut app = test_app();
+    app.preferences.settings.inherit_gitconfig = false;
+    app.preferences.settings.side_by_side = false;
+    app.preferences.settings.context = Context::Tight;
+    app.panels[0].text = "one\nkeep\ntwo\n".into();
+    app.panels[1].text = "ONE\nkeep\nTWO\n".into();
+    app.show_find = true;
+    app.find_query = "TWO".into();
+    let ctx = diff_test_context(&app);
+    find_test_pass(&mut app, &ctx, Vec::new()); // settles the column count
+    let mut seen = Vec::new();
+    for line_numbers in [true, false] {
+        app.preferences.settings.line_numbers = line_numbers;
+        render_test_pair(&mut app, &delta);
+        find_test_pass(&mut app, &ctx, Vec::new());
+        let cached = app.shown_diff().unwrap();
+        assert_eq!(cached.problem, None);
+        let rows = cached.lines.iter().map(|line| line.plain_text().trim_end().to_owned()).collect::<Vec<_>>();
+        let hunks = cached.hunks.iter().map(|(_, span)| rows[span.clone()].to_vec()).collect::<Vec<_>>();
+        if !line_numbers {
+            assert_eq!(hunks, [["-one", "+ONE"], ["-two", "+TWO"]]);
+        }
+        seen.push((
+            hunks.len(), app.find_matches.as_ref().unwrap().places.clone(), app.clipboard_diff().expect("a current diff"),
+        ));
+    }
+    assert_eq!(seen[0], seen[1]);
+    assert_eq!(seen[0].1.len(), 1, "Find has to see the candidate's line once");
+}
+
 #[test]
 fn find_can_expand_a_miss_to_whole_file_without_retyping() {
     let mut app = test_app();
-    app.preferences.opts.inherit_gitconfig = false;
-    app.preferences.opts.side_by_side = true;
+    app.preferences.settings.inherit_gitconfig = false;
+    app.preferences.settings.side_by_side = true;
     app.preferences.settings.context = Context::Tight;
     app.panels[0].text = "retry_delay=20\nretry_limit=3\n".into();
     app.panels[1].text = "retry_delay=20\nretry_limit=5\n".into();
@@ -54,7 +89,7 @@ fn find_can_expand_a_miss_to_whole_file_without_retyping() {
     let delta = Delta::discover().expect("the test suite needs delta");
     render_test_pair(&mut app, &delta);
     let tree = pass(&mut app, screen_input(screen));
-    assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("No matches · Changes only")));
+    assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("No matches · Differences only")));
     let button = tree.nodes.iter().find(|(_, n)| n.label() == Some("Search whole file")).unwrap().0;
     let mut input = screen_input(screen);
     input.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
@@ -65,7 +100,7 @@ fn find_can_expand_a_miss_to_whole_file_without_retyping() {
     assert!(app.renders.requested);
     assert_eq!(app.preferences.settings.context, Context::Whole);
     let waiting = pass(&mut app, screen_input(screen));
-    assert!(waiting.nodes.iter().any(|(_, n)| n.label() == Some("No matches · Changes only")));
+    assert!(waiting.nodes.iter().any(|(_, n)| n.label() == Some("No matches · Differences only")));
     render_test_pair(&mut app, &delta);
     let whole = pass(&mut app, screen_input(screen));
     assert_eq!(app.find_query, "retry_delay");
@@ -76,7 +111,7 @@ fn find_can_expand_a_miss_to_whole_file_without_retyping() {
     app.result.building = true;
     render_test_pair(&mut app, &delta);
     let merge = pass(&mut app, screen_input(screen));
-    assert!(merge.nodes.iter().any(|(_, n)| n.label() == Some("No matches · Changes only")));
+    assert!(merge.nodes.iter().any(|(_, n)| n.label() == Some("No matches · Differences only")));
     assert!(!merge.nodes.iter().any(|(_, n)| n.label() == Some("Search whole file")));
 }
 
@@ -90,15 +125,20 @@ fn refining_find_targets_the_current_query_and_keeps_navigation_working() {
             _ => format!("row {i}\n"),
         })
         .collect::<String>();
+    ask_for_the_pair(&mut app);
     app.renders.cache.insert(app.shown, Cached {
         patch: Box::default(),
         key: app.current_key(),
         lines: ansi::parse(text.as_bytes()).into(),
         columns: app.columns,
+        options: Options::default(),
         hunks: Vec::new(),
         problem: None,
         warnings: Vec::new(),
         changes: 0,
+        effects: None,
+        fit: Default::default(),
+        took: Duration::ZERO,
     });
     app.show_find = true;
     app.find_query = "a".into();
@@ -123,19 +163,20 @@ fn refining_find_targets_the_current_query_and_keeps_navigation_working() {
     ]);
     assert_eq!(app.find_query, "ab");
     let row_height = app.preferences.settings.mono_pt * 1.36;
+    // Three rows of what comes before stay in view above the match.
     assert_eq!(app.navigation.restore_offset, None);
-    assert_eq!(app.navigation.diff_offset, 80.0 * row_height);
+    assert_eq!(app.navigation.diff_offset, 77.0 * row_height);
 
     app.navigation.pending_find_move = -1;
     find_test_pass(&mut app, &ctx, Vec::new());
     assert_eq!(app.navigation.find_cursor, 1);
     assert_eq!(app.navigation.restore_offset, None);
-    assert_eq!(app.navigation.diff_offset, 120.0 * row_height);
+    assert_eq!(app.navigation.diff_offset, 117.0 * row_height);
     app.navigation.pending_find_move = 1;
     find_test_pass(&mut app, &ctx, Vec::new());
     assert_eq!(app.navigation.find_cursor, 0);
     assert_eq!(app.navigation.restore_offset, None);
-    assert_eq!(app.navigation.diff_offset, 80.0 * row_height);
+    assert_eq!(app.navigation.diff_offset, 77.0 * row_height);
 }
 
 #[test]
@@ -144,22 +185,25 @@ fn find_reuses_matches_until_the_layout_or_query_changes() {
     app.show_find = true;
     app.find_query = "target".into();
     let key = app.current_key();
+    ask_for_the_pair(&mut app);
     app.renders.cache.insert(app.shown, Cached {
         patch: Box::default(),
         key, lines: ansi::parse(b"target\nother\ntarget\n").into(),
-        columns: app.columns, hunks: Vec::new(), problem: None, warnings: Vec::new(), changes: 0,
+        columns: app.columns, options: Options::default(), hunks: Vec::new(), problem: None, warnings: Vec::new(), changes: 0, effects: None, fit: Default::default(),
+        took: Duration::ZERO,
     });
     let ctx = egui::Context::default();
     ctx.set_fonts(crate::fonts::test_definitions());
     crate::theme::install(&ctx, crate::settings::DEFAULT_UI_PT, app.preferences.settings.mono_pt);
     find_test_pass(&mut app, &ctx, Vec::new());
-    let first = app.find_matches.as_ref().unwrap().1.as_ptr();
-    assert_eq!(app.find_matches.as_ref().unwrap().1.len(), 2);
+    let places = |app: &App| app.find_matches.as_ref().unwrap().places.as_ptr_range();
+    let first = places(&app);
+    assert_eq!(app.find_matches.as_ref().unwrap().places.len(), 2);
     find_test_pass(&mut app, &ctx, Vec::new());
-    assert_eq!(app.find_matches.as_ref().unwrap().1.as_ptr(), first);
+    assert_eq!(places(&app), first);
     app.find_query = "other".into();
     find_test_pass(&mut app, &ctx, Vec::new());
-    assert_eq!(app.find_matches.as_ref().unwrap().1.len(), 1);
+    assert_eq!(app.find_matches.as_ref().unwrap().places.len(), 1);
     app.renders.cache.remove(&app.shown);
     find_test_pass(&mut app, &ctx, Vec::new());
     assert!(app.find_matches.is_none());
@@ -170,10 +214,12 @@ fn find_feedback_is_a_polite_accessibility_status() {
     let mut app = test_app();
     app.show_find = true;
     app.find_query = "absent".into();
+    ask_for_the_pair(&mut app);
     app.renders.cache.insert(app.shown, Cached {
         patch: Box::default(),
         key: app.current_key(), lines: ansi::parse(b"present\n").into(),
-        columns: app.columns, hunks: Vec::new(), problem: None, warnings: Vec::new(), changes: 0,
+        columns: app.columns, options: Options::default(), hunks: Vec::new(), problem: None, warnings: Vec::new(), changes: 0, effects: None, fit: Default::default(),
+        took: Duration::ZERO,
     });
     let ctx = egui::Context::default();
     ctx.set_fonts(crate::fonts::test_definitions());
@@ -220,10 +266,12 @@ fn find_in_a_result_uses_the_drawn_body_after_hunk_controls() {
         app.navigation.find_jump = true;
         find_test_pass(&mut app, &ctx, Vec::new());
         let (top, total) = app.hunk_boxes[40];
-        let body_height = 2.0 * mono_pt * 1.36;
-        let expected = top + total - body_height;
+        let row_height = mono_pt * 1.36;
+        let above = (top + total - 2.0 * row_height - app.navigation.diff_offset) / row_height;
         assert_eq!(app.navigation.restore_offset, None);
-        assert!((app.navigation.diff_offset - expected).abs() < 1.0);
+        assert_eq!(app.navigation.hunk_cursor, 40, "what is found is what the keyboard takes");
+        // Three rows, or half of what is left in a view with fewer than seven.
+        assert!((2.0..3.1).contains(&above), "{above} rows are in view above the match");
     }
 }
 
@@ -283,7 +331,7 @@ fn find_and_next_change_land_on_rows_that_were_never_shaped() {
     app.navigation.find_jump = true;
     find_test_pass(&mut app, &ctx, Vec::new());
     assert_eq!(app.navigation.restore_offset, None);
-    assert_eq!(app.navigation.diff_offset, 12_345.0 * line_height);
+    assert_eq!(app.navigation.diff_offset, 12_342.0 * line_height);
     assert!(shaped_chunks(&app).contains(&(12_288..12_480)));
 }
 
@@ -338,12 +386,12 @@ fn merge_mode_draws_only_the_controls_near_the_viewport() {
         update = pass(&mut app);
     }
     assert_eq!(app.navigation.hunk_cursor, target);
-    assert!((app.navigation.diff_offset - app.hunk_boxes[target].0).abs() < 0.5);
+    assert!((app.navigation.diff_offset - (app.hunk_boxes[target].0 - 3.0 * line_height)).abs() < 0.5);
     assert!(
         take_controls(&update)
             .iter()
             .any(|label| label.contains(&format!("at {location} —"))),
-        "the control for difference {target} is not drawn where Next change went"
+        "the control for difference {target} is not drawn where Next difference went"
     );
 }
 

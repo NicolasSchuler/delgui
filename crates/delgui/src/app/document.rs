@@ -1,6 +1,6 @@
 //! One editable document. Panel order is presentation state, never document identity.
 
-use std::borrow::Cow;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,15 +8,141 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use delgui_core::{Input, language};
 
 use super::files::{matches_snapshot, same_entry};
-use super::{ReadFailure, SavedFileStamp, read_panel_text, saved_file_stamp};
+use super::{MAX_PANEL_BYTES, ReadFailure, SavedFileStamp, read_panel_text, saved_file_stamp};
 
+/// What a panel was filled with: one paste, or one file however often it is read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct SourceId(u64);
+
+/// One text in a panel, through all its edits. Reading a file again gives a new
+/// one, so that undo and the previous diff end with the text they belong to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(super) struct DocumentId(u64);
+pub(super) struct DocumentId {
+    source: SourceId,
+    reading: u64,
+}
 
 impl DocumentId {
     fn new() -> Self {
+        let reading = Self::next();
+        Self { source: SourceId(reading), reading }
+    }
+
+    fn read_again(self) -> Self {
+        Self { reading: Self::next(), ..self }
+    }
+
+    fn next() -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(super) fn source(self) -> SourceId {
+        self.source
+    }
+}
+
+/// A text by its length and hash: enough to know it again without keeping a copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TextStamp {
+    bytes: usize,
+    hash: u64,
+}
+
+impl TextStamp {
+    pub(super) fn of(text: &str) -> Self {
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        Self { bytes: text.len(), hash: hasher.finish() }
+    }
+
+    /// The stamp that a copy of `text` has once it is pasted. egui-winit pastes every
+    /// `\r\n` as `\n`.
+    pub(super) fn of_copy(text: &str) -> Self {
+        Self::of(&text.replace("\r\n", "\n"))
+    }
+
+    /// Hashes only a text of the right length, so this costs nothing while someone types.
+    pub(super) fn matches(self, text: &str) -> bool {
+        self.bytes == text.len() && self == Self::of(text)
+    }
+}
+
+/// An edit would have made a panel larger than [`MAX_PANEL_BYTES`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TooLarge;
+
+/// What reading a panel's file again came to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reload {
+    /// A comparison of the panel still describes its file.
+    Same,
+    Changed,
+    /// The file could not be read. `Panel::disk_stale` says why.
+    Failed,
+}
+
+/// What the header of a panel can say about its text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tag {
+    Baseline,
+    Edited,
+    Following,
+    FollowPaused,
+    ChangedOnDisk,
+    RemovedOnDisk,
+    ReloadFailed,
+    NotText,
+}
+
+impl Tag {
+    /// In the order they are drawn in. One that is missing here is never used, which
+    /// the compiler reports.
+    pub(crate) const ALL: [Self; 8] = [
+        Self::Baseline,
+        Self::Edited,
+        Self::Following,
+        Self::FollowPaused,
+        Self::ChangedOnDisk,
+        Self::RemovedOnDisk,
+        Self::ReloadFailed,
+        Self::NotText,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline",
+            Self::Edited => "edited",
+            Self::Following => "following",
+            Self::FollowPaused => "follow paused",
+            Self::ChangedOnDisk => "changed on disk",
+            Self::RemovedOnDisk => "removed on disk",
+            Self::ReloadFailed => "reload failed",
+            Self::NotText => "not text",
+        }
+    }
+
+    /// Its tooltip, and what the reference says about it.
+    pub(crate) fn meaning(self) -> &'static str {
+        match self {
+            Self::Baseline => "Every other panel is compared against this one.",
+            Self::Edited => "The text here no longer matches the file. What you see is what gets compared.",
+            Self::Following => "Changes saved to this file on disk are reloaded automatically.",
+            Self::FollowPaused => {
+                "Following is paused while this panel has edits, so a disk change cannot overwrite them."
+            }
+            Self::ChangedOnDisk => {
+                "The file was written to after you edited this panel. Your text is what gets compared; Discard my edits loads the newer file."
+            }
+            Self::RemovedOnDisk => {
+                "The file was removed or is no longer reachable while you edited this panel. Your text here may be the only copy left."
+            }
+            // The header has the reason at hand and says that instead.
+            Self::ReloadFailed => {
+                "The file could not be read again. The text here stays as it was; Reload from disk tries again."
+            }
+            Self::NotText => "Git handed over a file that is not text, so there is nothing to show on this side.",
+        }
     }
 }
 
@@ -29,8 +155,14 @@ pub(super) struct Panel {
     /// Git's source when there is no editable file binding, including its
     /// `/dev/null` sentinel for an absent input.
     pub(super) git_diff_source: Option<PathBuf>,
+    /// The file this panel holds a version of, when `path` is a copy with a name
+    /// of its own: for `Cargo.lock`, `git mergetool` writes `Cargo_LOCAL_123.lock`.
+    pub(super) version_of: Option<PathBuf>,
     /// The buffer has drifted from the file it came from.
     pub(super) edited: bool,
+    /// Every text that one paste has filled this panel with. Undo can bring back
+    /// an earlier one.
+    pasted: Vec<TextStamp>,
     /// Syntax sniffed from the panel's own content, recomputed only on edit.
     /// `None` means "this looks like prose", which is a perfectly good answer.
     pub(super) detected: Option<&'static str>,
@@ -38,11 +170,11 @@ pub(super) struct Panel {
     pub(super) language: Option<String>,
     /// Re-read and re-diff when the bound file changes on disk.
     pub(super) watch: bool,
-    /// A requested or watched reload could not be read. The previous buffer is
-    /// preserved, but it must not continue supporting a "fresh" or
-    /// "identical" claim until a reload succeeds or the user takes local
-    /// control by editing it.
-    pub(super) disk_stale: bool,
+    /// Why a requested or watched reload could not be read, if it could not. The
+    /// previous buffer is preserved, but it must not continue supporting a
+    /// "fresh" or "identical" claim until a reload succeeds or the user takes
+    /// local control by editing it.
+    pub(super) disk_stale: Option<String>,
     /// The file as it was when its text was last read into this panel: how a
     /// buffer typed back to what was loaded, and a file rewritten under an
     /// edited panel, are both recognised without keeping a second copy of the
@@ -53,6 +185,9 @@ pub(super) struct Panel {
     /// this a paused panel still in step with its file and one that is not look
     /// the same.
     pub(super) changed_on_disk: bool,
+    /// The followed file disappeared while this panel was edited, so Discard my
+    /// edits cannot load a newer file and this buffer may be the last copy.
+    pub(super) removed_on_disk: bool,
     /// The name of the file Git handed over for this side of a difftool pair,
     /// when its bytes are not text -- an image, say. The panel keeps its label
     /// so the window still names the file, and the pair is never rendered: the
@@ -101,13 +236,16 @@ impl Panel {
             path: None,
             git_diff_label: None,
             git_diff_source: None,
+            version_of: None,
             edited: false,
+            pasted: Vec::new(),
             detected: None,
             language: None,
             watch: false,
-            disk_stale: false,
+            disk_stale: None,
             loaded: None,
             changed_on_disk: false,
+            removed_on_disk: false,
             not_text: None,
             result: false,
             saved_to: None,
@@ -141,37 +279,45 @@ impl Panel {
 
     /// The worker must compare these bytes even if a bound file changes on disk.
     pub(super) fn snapshot(&self) -> Input {
-        Input::Buffer(self.text.as_bytes().to_vec())
+        Input::new(self.text.as_bytes())
     }
 
+    /// Start again with a text that came in one piece, the way a paste does.
     pub(super) fn replace(&mut self, text: String) {
         self.clear();
         self.text = text;
+        self.came_by_paste();
         self.resniff();
     }
 
-    /// Stage only actual edits. A paste can delete a selection before inserting
-    /// its replacement, so rejecting just the insertion would lose text.
-    pub(super) fn edit(
-        &mut self,
-        ui: &mut egui::Ui,
-        notice: &mut Option<String>,
-        editor: impl for<'a> FnOnce(&'a mut dyn egui::TextBuffer, egui::Id) -> egui::TextEdit<'a>,
-    ) -> (egui::Response, bool) {
-        let id = self.editor_id();
-        let mut text = Cow::Borrowed(self.text.as_str());
-        let response = ui.add(editor(&mut text, id));
-        if response.changed() && let Cow::Owned(text) = text {
-            if text.len() > super::MAX_PANEL_BYTES {
-                *notice = Some(super::panel_limit_notice());
-                super::forget_text_undo(ui.ctx(), id);
-                ui.ctx().request_repaint();
-            } else {
-                self.text = text;
-                return (response, true);
-            }
+    /// One paste brought the whole text.
+    pub(super) fn came_by_paste(&mut self) {
+        self.pasted.push(TextStamp::of(&self.text));
+    }
+
+    /// The whole text was moved here out of one that was made in this window.
+    pub(super) fn came_from_here(&mut self) {
+        self.pasted.clear();
+    }
+
+    /// Whether this input holds text that was typed or edited in it. What was only
+    /// pasted or opened can be had again where it came from.
+    pub(super) fn made_here(&self) -> bool {
+        if self.path.is_some() {
+            self.edited
+        } else {
+            !self.text.is_empty() && !self.pasted.iter().any(|pasted| pasted.matches(&self.text))
         }
-        (response, false)
+    }
+
+    /// Take over the text an editor has made of this one, unless that is more
+    /// than a panel may hold. The panel then keeps the text it had.
+    pub(super) fn accept_edit(&mut self, text: String) -> Result<(), TooLarge> {
+        if text.len() > MAX_PANEL_BYTES {
+            return Err(TooLarge);
+        }
+        self.text = text;
+        Ok(())
     }
 
     pub(super) fn resniff(&mut self) {
@@ -186,8 +332,10 @@ impl Panel {
     /// What this panel would tell delta about its own syntax, in order of how
     /// much we trust it. A path still speaks even once the buffer has been
     /// edited -- the bytes then travel as a pipe, so `--default-language` is
-    /// what carries the extension across.
-    pub(super) fn language_hint(&self) -> Option<String> {
+    /// what carries the file name across.
+    ///
+    /// `known` are the names delta lists, or none while it has not answered.
+    pub(super) fn language_hint(&self, known: &[String]) -> Option<String> {
         if let Some(explicit) = self
             .language
             .as_ref()
@@ -196,15 +344,32 @@ impl Panel {
         {
             return Some(explicit.to_string());
         }
-        for path in [self.path.as_ref(), self.saved_to.as_ref()]
-            .into_iter()
-            .flatten()
-        {
-            if let Some(ext) = path.extension() {
-                return Some(ext.to_string_lossy().into_owned());
+        self.language_of_file(known).or_else(|| self.detected.map(String::from))
+    }
+
+    /// The language a file name stands for, by delta's own rule: the whole name
+    /// if delta lists it, as it does `Makefile` and `Cargo.lock`, and else the
+    /// extension. delta leaves files with a bare name of up to four bytes plain
+    /// even if it lists the name, `make` for one.
+    pub(super) fn language_of_file(&self, known: &[String]) -> Option<String> {
+        [&self.version_of, &self.path, &self.saved_to].into_iter().flatten().find_map(|path| {
+            let (name, extension) = (path.file_name()?.to_string_lossy(), path.extension());
+            let looked_up = extension.is_some() || name.len() > 4;
+            if looked_up && known.binary_search(&name.to_lowercase()).is_ok() {
+                return Some(name.into_owned());
             }
-        }
-        self.detected.map(String::from)
+            Some(extension?.to_string_lossy().into_owned())
+        })
+    }
+
+    pub(super) fn has_file(&self) -> bool {
+        self.path.is_some() || self.saved_to.is_some()
+    }
+
+    /// The input file bound to this panel, including a non-text Git difftool
+    /// source so saving a result cannot overwrite it.
+    pub(super) fn input_path(&self) -> Option<&Path> {
+        self.path.as_deref().or(self.git_diff_source.as_deref())
     }
 
     /// Free to be filled by a paste or a dropped file.
@@ -244,6 +409,27 @@ impl Panel {
         )
     }
 
+    /// What to say about a file that could not be read again.
+    pub(super) fn unreadable(&self) -> Option<String> {
+        let reason = self.disk_stale.as_ref()?;
+        let shown = if self.edited { "Your edits are still here." } else { "The last version that could be read is still shown." };
+        Some(format!("{reason} {shown}"))
+    }
+
+    /// What the header says about this panel.
+    pub(super) fn tags(&self, is_baseline: bool) -> impl Iterator<Item = Tag> {
+        Tag::ALL.into_iter().filter(move |tag| match tag {
+            Tag::Baseline => is_baseline,
+            Tag::Edited => self.edited,
+            Tag::Following => self.watch && !self.edited && self.disk_stale.is_none(),
+            Tag::FollowPaused => self.watch && self.edited,
+            Tag::ChangedOnDisk => self.watch && self.edited && self.changed_on_disk,
+            Tag::RemovedOnDisk => self.watch && self.edited && self.removed_on_disk,
+            Tag::ReloadFailed => self.disk_stale.is_some(),
+            Tag::NotText => self.not_text.is_some(),
+        })
+    }
+
     /// The one-line subtitle under the name. Lines, not bytes: a diff is counted
     /// in lines, and `2097152 bytes` was never a sentence anyone read.
     pub(super) fn detail(&self) -> Option<String> {
@@ -258,22 +444,28 @@ impl Panel {
         // Reported rather than swallowed: `unwrap_or_default` here produced a
         // panel that looked empty but still handed delta the real file, so the
         // panel and the diff disagreed about what was being compared.
+        // Snapshot the stamp *before* reading so a concurrent write looks
+        // changed rather than already loaded.
+        let stamp = saved_file_stamp(&path);
         let text = read_panel_text(&path)?;
-        self.hold(path, text);
+        self.hold(path, text, stamp);
         Ok(())
     }
 
     /// Become the file at `path`, whose text has just been read.
-    fn hold(&mut self, path: PathBuf, text: String) {
+    fn hold(&mut self, path: PathBuf, text: String, stamp: Option<SavedFileStamp>) {
         self.id = DocumentId::new();
         self.text = text;
-        self.loaded = saved_file_stamp(&path);
+        self.loaded = stamp;
         self.changed_on_disk = false;
+        self.removed_on_disk = false;
+        self.pasted.clear();
         self.path = Some(path);
         self.git_diff_label = None;
         self.git_diff_source = None;
+        self.version_of = None;
         self.edited = false;
-        self.disk_stale = false;
+        self.disk_stale = None;
         self.not_text = None;
         self.language = None;
         self.resniff();
@@ -294,8 +486,9 @@ impl Panel {
             // match the index. Only the comparison direction is unambiguous.
             let role = if side == 0 { "Before" } else { "After" };
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let stamp = saved_file_stamp(&path);
             match read_panel_text(&path) {
-                Ok(text) => self.hold(path, text),
+                Ok(text) => self.hold(path, text, stamp),
                 // Still Git's file and still changed, so it keeps its label. It
                 // used to fall through as an error, which left two panels
                 // reading "Empty" under the first-run text -- an image looked
@@ -312,27 +505,35 @@ impl Panel {
         Ok(())
     }
 
-    /// Return whether the comparison needs refreshing. An atomic save can
-    /// replace the file without changing the text, so always update the stamp.
-    pub(super) fn reload(&mut self) -> Result<bool, String> {
+    /// Read the file again. An atomic save can replace the file without changing
+    /// the text, so always update the stamp.
+    pub(super) fn reload(&mut self) -> Reload {
         let Some(path) = self.path.clone() else {
-            return Ok(false);
+            return Reload::Same;
         };
-        let text = read_panel_text(&path)?;
+        let stamp = saved_file_stamp(&path);
+        let text = match read_panel_text(&path) {
+            Ok(text) => text,
+            Err(reason) => {
+                self.disk_stale = Some(reason.into());
+                return Reload::Failed;
+            }
+        };
         // Compare also reloads unchanged files. Keep focus and the cursor in
         // that case, but never let undo restore a version we discarded.
         let replaced = self.edited || self.text != text;
         if replaced {
-            self.id = DocumentId::new();
+            self.id = self.id.read_again();
             self.text = text;
             self.resniff();
         }
-        let refresh = replaced || self.disk_stale;
-        self.loaded = saved_file_stamp(&path);
+        let refresh = replaced || self.disk_stale.is_some();
+        self.loaded = stamp;
         self.changed_on_disk = false;
+        self.removed_on_disk = false;
         self.edited = false;
-        self.disk_stale = false;
-        Ok(refresh)
+        self.disk_stale = None;
+        if refresh { Reload::Changed } else { Reload::Same }
     }
 
     /// The buffer was typed into: decide again whether it has left its file.
@@ -345,7 +546,7 @@ impl Panel {
         // from disk, which `edited` and `follow paused` say; it is no longer
         // pretending a failed disk reload succeeded. And typed text is text,
         // whatever Git's file was.
-        self.disk_stale = false;
+        self.disk_stale = None;
         self.not_text = None;
         // Editing a file-backed panel detaches the buffer from the file.
         // Anything else means delta renders the file while the panel shows
@@ -357,6 +558,7 @@ impl Panel {
         if !self.edited {
             self.loaded = matching_stamp;
             self.changed_on_disk = false;
+            self.removed_on_disk = false;
         }
     }
 

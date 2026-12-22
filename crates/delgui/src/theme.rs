@@ -41,6 +41,9 @@ pub struct Tokens {
     pub accent: Color32,
     pub accent_hover: Color32,
     pub accent_solid: Color32,
+    /// The blue button under the pointer. Darker in both themes: `accent_solid`
+    /// is already as light as white text on it allows.
+    pub accent_solid_hover: Color32,
     pub accent_quiet: Color32,
     pub on_accent: Color32,
     pub diff_selection: Color32,
@@ -79,6 +82,7 @@ impl Tokens {
             accent: rgb(0x4c, 0x8d, 0xf6),
             accent_hover: rgb(0x6f, 0xa8, 0xff),
             accent_solid: rgb(0x36, 0x70, 0xce),
+            accent_solid_hover: rgb(0x2a, 0x5c, 0xb0),
             accent_quiet: rgb(0x1b, 0x27, 0x40),
             on_accent: rgb(0xff, 0xff, 0xff),
             diff_selection: rgb(0x3a, 0x4a, 0x63),
@@ -87,9 +91,9 @@ impl Tokens {
             danger: rgb(0xe0, 0x65, 0x5f),
             danger_quiet: rgb(0x2a, 0x14, 0x14),
             warning: rgb(0xd9, 0xa4, 0x41),
-            // Index 4 is the chrome accent on purpose: it is the only palette
-            // entry delta reaches for by default, so its hunk rules and column
-            // divider come out the same blue as the app's own accent.
+            // Index 4 is a blue that goes with the accent: it is the only palette entry
+            // delta reaches for by default, so its hunk rules and column divider look
+            // like a part of the app.
             ansi16: [
                 rgb(0x12, 0x14, 0x1a), // black
                 rgb(0xd2, 0x54, 0x4f), // red
@@ -99,7 +103,7 @@ impl Tokens {
                 rgb(0xb9, 0x8a, 0xe0), // magenta
                 rgb(0x54, 0xb5, 0xb5), // cyan
                 rgb(0xc7, 0xcb, 0xd1), // white
-                rgb(0x4b, 0x53, 0x5e),
+                rgb(0x7a, 0x83, 0x8f), // bright black -- numbers of unchanged lines
                 rgb(0xe0, 0x65, 0x5f),
                 rgb(0x88, 0xd4, 0x8f),
                 rgb(0xe8, 0xc0, 0x6a),
@@ -130,6 +134,7 @@ impl Tokens {
             accent: rgb(0x25, 0x63, 0xc7),
             accent_hover: rgb(0x1e, 0x54, 0xac),
             accent_solid: rgb(0x25, 0x63, 0xc7),
+            accent_solid_hover: rgb(0x1d, 0x50, 0xa4),
             accent_quiet: rgb(0xe8, 0xef, 0xfc),
             on_accent: rgb(0xff, 0xff, 0xff),
             diff_selection: rgb(0xcd, 0xdd, 0xf5),
@@ -150,13 +155,13 @@ impl Tokens {
                 rgb(0x82, 0x50, 0xa8),
                 rgb(0x0f, 0x72, 0x85),
                 rgb(0x5a, 0x62, 0x6c),
-                rgb(0x8a, 0x92, 0x9d),
-                rgb(0xe0, 0x55, 0x48),
-                rgb(0x2e, 0x9c, 0x4a),
-                rgb(0xa9, 0x74, 0x00),
-                rgb(0x3a, 0x7f, 0xd8),
-                rgb(0x9c, 0x68, 0xc0),
-                rgb(0x15, 0x9a, 0xb0),
+                rgb(0x6a, 0x73, 0x80), // bright black -- numbers of unchanged lines
+                rgb(0xc8, 0x37, 0x2d), // bright red
+                rgb(0x1c, 0x7d, 0x35), // bright green
+                rgb(0x92, 0x62, 0x00), // bright yellow
+                rgb(0x24, 0x66, 0xbd), // bright blue
+                rgb(0x85, 0x4f, 0xab), // bright magenta
+                rgb(0x0c, 0x76, 0x8a), // bright cyan
                 rgb(0x2b, 0x31, 0x38),
             ],
             dark: false,
@@ -177,6 +182,8 @@ impl Tokens {
 pub mod radius {
     use egui::CornerRadius;
     pub const CHIP: CornerRadius = CornerRadius::same(4);
+    /// A button inside a track, whose own corners are two points rounder.
+    pub const SEGMENT: CornerRadius = CornerRadius::same(5);
     pub const CONTROL: CornerRadius = CornerRadius::same(6);
     pub const CARD: CornerRadius = CornerRadius::same(10);
 }
@@ -258,9 +265,10 @@ pub fn spacing(s: &mut Style) {
     sp.item_spacing = egui::vec2(8.0, 8.0);
     // egui defaults to one pixel of vertical padding, which is most of why
     // stock egui reads as a debug tool. `button_style` subtracts the border
-    // width again, so this lands on a visual 10x6 and a ~28px control.
+    // width again, so this lands on a visual 10x6. The height that goes with it
+    // follows the text: see `control_height`.
     sp.button_padding = egui::vec2(11.0, 7.0);
-    sp.interact_size = egui::vec2(48.0, 28.0);
+    sp.interact_size.x = 48.0;
     sp.window_margin = Margin::same(20);
     sp.menu_margin = Margin::same(6);
     sp.menu_spacing = 4.0;
@@ -273,21 +281,50 @@ pub fn spacing(s: &mut Style) {
     sp.text_edit_width = 200.0;
     sp.tooltip_width = 340.0;
     sp.indent_ends_with_horizontal_line = false;
-    // A solid scrollbar takes width away from the diff, which changes the
-    // column count the moment content overflows and re-runs delta for it.
+    // A scrollbar takes width away from the diff, a floating one too. The diff keeps
+    // that much free at all times (`App::diff_area`), or the column count would change
+    // the moment content overflows and re-run delta for it. So the bar is a thin one.
     sp.scroll = egui::style::ScrollStyle {
         bar_width: 8.0,
+        // A long diff shrinks the handle to egui's 12 points, too short to see
+        // or to catch.
+        handle_min_length: 24.0,
+        // Drawn in the text colour. egui's other choice is the fill of a
+        // button, which on this app's surfaces is a shade away in dark and the
+        // very same white in light. The track is left out: in dark it would be
+        // the darker of the two and pass for the handle.
+        foreground_color: true,
+        dormant_background_opacity: 0.0,
+        active_background_opacity: 0.0,
+        interact_background_opacity: 0.0,
+        // Clears 3.0:1 non-text contrast on both dark and light surfaces at rest.
+        dormant_handle_opacity: 0.67,
+        active_handle_opacity: 0.78,
+        interact_handle_opacity: 0.92,
         ..egui::style::ScrollStyle::thin()
     };
 }
 
+/// How tall a button comes out around a line of `line` points, and therefore
+/// how tall a row has to start.
+///
+/// egui centres each item on the height its row has when the item is added. A
+/// row that starts lower than its buttons grows at the first one, and everything
+/// before that button stays too high.
+pub fn control_height(style: &Style, line: f32) -> f32 {
+    (line + 2.0 * style.spacing.button_padding.y).ceil().max(28.0)
+}
+
 /// The type scale. `ui_pt` and `mono_pt` come from the user's settings; the rest
-/// are derived so a size change moves the whole scale together.
+/// are shares of `ui_pt`, so a title stands out as much at 20 points as at 10.
+/// The two smallest stop shrinking where they stop being readable.
 pub fn type_scale(s: &mut Style, ui_pt: f32, mono_pt: f32) {
     use egui::FontFamily::{Monospace, Proportional};
     use egui::{FontId, TextStyle};
+    let small = (ui_pt * 0.85).round().max(10.0);
+    let micro = (ui_pt * 0.77).round().max(9.0);
     s.text_styles = [
-        (TextStyle::Heading, FontId::new(ui_pt + 2.0, Proportional)),
+        (TextStyle::Heading, FontId::new((ui_pt * 1.3).round(), crate::fonts::strong_family())),
         (TextStyle::Body, FontId::new(ui_pt, Proportional)),
         // `TextStyle::Button` never actually reaches a `Button` in egui 0.36 --
         // `AtomLayout::fallback_font` overwrites it with `Body` -- but it does
@@ -295,7 +332,7 @@ pub fn type_scale(s: &mut Style, ui_pt: f32, mono_pt: f32) {
         // outcome the same either way.
         (TextStyle::Button, FontId::new(ui_pt, Proportional)),
         // egui's default is 9pt, which reads as leftover debug output.
-        (TextStyle::Small, FontId::new(ui_pt - 2.0, Proportional)),
+        (TextStyle::Small, FontId::new(small, Proportional)),
         (TextStyle::Monospace, FontId::new(mono_pt, Monospace)),
         (
             TextStyle::Name(STRONG.into()),
@@ -303,16 +340,30 @@ pub fn type_scale(s: &mut Style, ui_pt: f32, mono_pt: f32) {
         ),
         (
             TextStyle::Name(MICRO.into()),
-            FontId::new(ui_pt - 3.0, crate::fonts::strong_family()),
+            FontId::new(micro, crate::fonts::strong_family()),
         ),
         (
             TextStyle::Name(CHORD.into()),
             // Not `Monospace`: that chain has no `⌥`. See `fonts::chord_family`.
-            FontId::new(ui_pt - 2.0, crate::fonts::chord_family()),
+            FontId::new(small, crate::fonts::chord_family()),
         ),
     ]
     .into();
     s.override_text_valign = Some(egui::Align::Center);
+    // An estimate, for the frame before the font itself can be measured.
+    s.spacing.interact_size.y = control_height(s, ui_pt * 1.2);
+}
+
+/// Give rows the height of the buttons in them, now that the interface font can
+/// be asked for its own line. Faces of one size differ by a fifth there.
+pub fn fit_rows(ctx: &egui::Context) {
+    let style = ctx.global_style();
+    let line = ctx.fonts_mut(|fonts| fonts.row_height(&egui::TextStyle::Body.resolve(&style)));
+    let height = control_height(&style, line);
+    if style.spacing.interact_size.y != height {
+        ctx.all_styles_mut(|s| s.spacing.interact_size.y = height);
+        ctx.request_repaint();
+    }
 }
 
 /// Install both themes at once, so a later switch to the other one does not
@@ -332,14 +383,11 @@ pub fn install(ctx: &egui::Context, ui_pt: f32, mono_pt: f32) {
     });
 }
 
+/// How far apart two opaque colours are, as WCAG measures it: 1 for equal ones, 21
+/// for black on white. Text needs 4.5 to be read, any other mark 3 to be seen.
 #[cfg(test)]
-mod tests {
-    use egui::style::ScrollAnimation;
-    use egui::{Color32, Theme};
-
-    use super::{Tokens, install};
-
-    fn luminance(color: Color32) -> f64 {
+pub(crate) fn contrast(a: Color32, b: Color32) -> f64 {
+    let luminance = |color: Color32| {
         let linear = |channel: u8| {
             let channel = f64::from(channel) / 255.0;
             if channel <= 0.04045 {
@@ -349,16 +397,22 @@ mod tests {
             }
         };
         0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
-    }
+    };
+    let (light, dark) = if luminance(a) >= luminance(b) {
+        (luminance(a), luminance(b))
+    } else {
+        (luminance(b), luminance(a))
+    };
+    (light + 0.05) / (dark + 0.05)
+}
 
-    fn contrast(a: Color32, b: Color32) -> f64 {
-        let (light, dark) = if luminance(a) >= luminance(b) {
-            (luminance(a), luminance(b))
-        } else {
-            (luminance(b), luminance(a))
-        };
-        (light + 0.05) / (dark + 0.05)
-    }
+#[cfg(test)]
+mod tests {
+    use delgui_core::delta::LINE_NUMBER_STYLES;
+    use egui::style::ScrollAnimation;
+    use egui::{Style, TextStyle, Theme};
+
+    use super::{CHORD, MICRO, STRONG, Tokens, contrast, install, type_scale};
 
     #[test]
     fn muted_text_clears_normal_text_contrast_on_every_background() {
@@ -382,8 +436,73 @@ mod tests {
     #[test]
     fn primary_text_clears_normal_text_contrast() {
         for (name, tokens) in [("dark", Tokens::dark()), ("light", Tokens::light())] {
-            let ratio = contrast(tokens.on_accent, tokens.accent_solid);
-            assert!(ratio >= 4.5, "{name} primary text contrast was {ratio:.3}:1");
+            for fill in [tokens.accent_solid, tokens.accent_solid_hover] {
+                let ratio = contrast(tokens.on_accent, fill);
+                assert!(ratio >= 4.5, "{name} primary text contrast was {ratio:.3}:1");
+            }
+            let step = contrast(tokens.accent_solid, tokens.accent_solid_hover);
+            assert!(step >= 1.3, "{name} the button under the pointer differs by only {step:.3}:1");
+        }
+    }
+
+    /// The ring around a focused control, the handle in use and the red words of a
+    /// button that throws work away, on everything they are drawn on.
+    #[test]
+    fn the_accent_can_be_seen_and_red_words_can_be_read_on_every_surface() {
+        for (name, tokens) in [("dark", Tokens::dark()), ("light", Tokens::light())] {
+            for surface in [tokens.surface_sunken, tokens.surface, tokens.surface_raised, tokens.surface_overlay] {
+                let ring = contrast(tokens.accent, surface);
+                assert!(ring >= 3.0, "{name} accent contrast was {ring:.3}:1");
+                let words = contrast(tokens.danger, surface);
+                assert!(words >= 4.5, "{name} danger text contrast was {words:.3}:1");
+            }
+            let words = contrast(tokens.danger, tokens.danger_quiet);
+            assert!(words >= 4.5, "{name} danger text under the pointer was {words:.3}:1");
+            let diff_sel = contrast(tokens.text_primary, tokens.diff_selection);
+            assert!(diff_sel >= 4.5, "{name} diff selection contrast was {diff_sel:.3}:1");
+            let rail = contrast(tokens.text_muted, tokens.surface_raised);
+            assert!(rail >= 3.0, "{name} slider rail contrast was {rail:.3}:1");
+        }
+    }
+
+    #[test]
+    fn the_type_scale_keeps_its_steps_at_every_interface_size() {
+        let (smallest, largest) = (*crate::settings::UI_PT.start(), *crate::settings::UI_PT.end());
+        for ui_pt in (smallest as u8..=largest as u8).map(f32::from) {
+            let mut style = Style::default();
+            type_scale(&mut style, ui_pt, 12.5);
+            let size = |text: TextStyle| text.resolve(&style).size;
+            let named = |name: &str| size(TextStyle::Name(name.into()));
+            assert!(size(TextStyle::Heading) >= 1.25 * ui_pt, "a title at {ui_pt} is {}", size(TextStyle::Heading));
+            assert_eq!((size(TextStyle::Body), named(STRONG)), (ui_pt, ui_pt));
+            assert_eq!(named(CHORD), size(TextStyle::Small), "a shortcut stands beside its description");
+            let (small, micro) = (size(TextStyle::Small), named(MICRO));
+            assert!(9.0 <= micro && micro <= small && small <= ui_pt, "at {ui_pt}: small {small}, micro {micro}");
+            // The smallest text grows with the rest instead of falling behind it.
+            assert!(micro >= 0.72 * ui_pt && small >= 0.8 * ui_pt, "at {ui_pt}: small {small}, micro {micro}");
+        }
+    }
+
+    #[test]
+    fn line_numbers_clear_normal_text_contrast_on_the_diff_background() {
+        for (name, tokens) in [("dark", Tokens::dark()), ("light", Tokens::light())] {
+            for (option, style) in LINE_NUMBER_STYLES {
+                let color = match style {
+                    "red" => tokens.ansi16[1],
+                    "green" => tokens.ansi16[2],
+                    "brightblack" => tokens.ansi16[8],
+                    other => panic!("{option} is {other}, which this palette does not name"),
+                };
+                let ratio = contrast(color, tokens.surface_sunken);
+                assert!(ratio >= 4.5, "{name} {option} contrast was {ratio:.3}:1");
+            }
+            // All non-black foreground palette entries in light mode clear 4.5:1 on white.
+            if !tokens.dark {
+                for (index, color) in tokens.ansi16.iter().enumerate() {
+                    let ratio = contrast(*color, tokens.surface_sunken);
+                    assert!(ratio >= 4.5, "light ansi16[{index}] contrast was {ratio:.3}:1");
+                }
+            }
         }
     }
 
