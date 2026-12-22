@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-22
+
 ### Added
 
 - A Git merge starts with every change that only one side made. The result says how many changes
@@ -112,6 +114,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Each stable release opens a pull request on the Homebrew tap. It used to push
   a generated formula over the maintained one. `brew` installs the new version
   after the pull request is merged.
+- Updated dependencies (`global-hotkey` 0.11, `anstyle-parse` 1.0.1, `memchr` 2.8.4, `serde` 1.0.230).
 - (Rust API) Breaking: `Input` is now a byte-buffer newtype (`Input::new`, `Input::as_bytes -> &[u8]`)
   and can no longer name a file; `Delta::syntax_themes`, `Delta::languages` and `config::discover`
   now return `Result<_, DeltaError>` and replace the `try_` functions; `Options::ignore` groups the
@@ -516,7 +519,8 @@ repository at the commit linked below.
 - Rust 1.87 to build (`std::io::pipe`).
 - macOS and Linux. Windows is not supported.
 
-[Unreleased]: https://github.com/NicolasSchuler/delgui/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/NicolasSchuler/delgui/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/NicolasSchuler/delgui/releases/tag/v0.4.0
 [0.3.1]: https://github.com/NicolasSchuler/delgui/releases/tag/v0.3.1
 [0.3.0]: https://github.com/NicolasSchuler/delgui/releases/tag/v0.3.0
 [0.2.0]: https://github.com/NicolasSchuler/delgui/releases/tag/v0.2.0
