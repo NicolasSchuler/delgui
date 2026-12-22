@@ -77,3 +77,19 @@ bench-probes:
 app:
     cargo build --release --locked -p delgui --bin delgui
     scripts/macos-app.sh target/release/delgui target/delgui.app
+
+# Trim stale Cargo build artifacts without a full `cargo clean`.
+cache-sweep days="3" max_size="2GB":
+    @target_dir="${CARGO_TARGET_DIR:-target}"; \
+    if [ -d "$target_dir" ]; then \
+        find "$target_dir" -mindepth 3 -maxdepth 3 -path "$target_dir/*/incremental/*" -type d -mtime "+{{days}}" -exec rm -rf -- {} + 2>/dev/null || true; \
+    fi
+    @if command -v cargo-sweep >/dev/null 2>&1; then \
+        cargo sweep --time "{{days}}"; \
+        cargo sweep --maxsize "{{max_size}}"; \
+    fi
+
+# Remove all local Cargo build and coverage artifacts.
+clean:
+    cargo clean
+    rm -rf *.profraw *.profdata

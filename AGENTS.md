@@ -33,7 +33,7 @@ Before editing code for changes touching multiple modules, public `delgui-core` 
 ## Architectural Triggers
 
 - **Branching:** Extract a `trait` (open extension seam) or closed `enum` (bounded internal variants) on the 3rd `if/else if` or `match` dispatch switching on a mode, backend, or strategy.
-- **Boundary:** Keep `delgui-core` free of GUI (`egui`/`eframe`), `serde`, and CLI dependencies. Keep its pure domain modules (`ansi`, `merge`, `markers`, `language`) free of subprocess, filesystem, or OS I/O; wire I/O and UI adapters at the composition root (`main.rs`, `app.rs`, `process.rs`).
+- **Boundary:** Keep `delgui-core` free of GUI (`egui`/`eframe`), `serde`, and CLI dependencies. Keep its pure domain modules (`ansi`, `merge`, `markers`, `language`, `fit`) free of subprocess, filesystem, or OS I/O; wire I/O and UI adapters at the composition root (`main.rs`, `app.rs`, `process.rs`).
 - **Data clumps:** Group 3+ recurring co-traveling parameters into a cohesive domain struct.
 - **Visibility:** Default to private, then `pub(super)` / `pub(crate)`; expose `pub` only on `delgui-core`'s documented API or intentional crate boundaries.
 - **Anti-bloat:** Do not introduce speculative traits, wrappers, or abstractions outside the extension axes declared in [ARCHITECTURE.md](ARCHITECTURE.md).
@@ -70,3 +70,4 @@ Before editing code for changes touching multiple modules, public `delgui-core` 
 ## Verification Gate
 
 - Run `just check` before finishing any change (and `just bless-docs` first if flags, options, or keybindings changed).
+- **Build artifact cleanup:** Run `just clean` when finishing work and local build artifacts are no longer needed (global `sccache` keeps rebuilds fast), or `just cache-sweep` to trim stale Cargo artifacts during active multi-turn iteration.

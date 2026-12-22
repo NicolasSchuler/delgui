@@ -183,7 +183,8 @@ app to download, because macOS blocks one that isn’t signed with an Apple Deve
 
 Anything started from Finder, the Dock or another launcher gets a shorter `PATH` than your
 terminal has. delgui then also looks for delta and Git where Homebrew, MacPorts and Cargo
-install them. If yours are somewhere else, point the launcher at a script that sets `PATH` first.
+install them, and in `~/.local/bin`. If yours are somewhere else, point the launcher at a script
+that sets `PATH` first.
 
 ```sh
 #!/bin/sh

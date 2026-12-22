@@ -109,16 +109,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `main`. The manual describes only the version it comes with; what to know when you come from
   0.2.0 is in the install guide.
 - The released program is about 29% smaller.
-- (Rust API) `Input` holds bytes and is made with `Input::new`; it can no longer name a file, and
-  `Input::as_bytes` always has them. `Delta::syntax_themes`, `Delta::languages` and
-  `config::discover` return a `Result` and replace the `try_` functions. `Options::ignore` holds
-  the ignore rules as `IgnoreRules`, and `IgnoreRules::describe` replaces `Options::ignoring`.
-  `WRAP_MAX_LINES` is now `fit::MIN_WRAP_LINES`. `DeltaError::TooOld` has the `path` of the program.
-- (Rust API) New: the module `fit`, `Comparison::fit`, `comparison::exact_hunks`,
-  `Options::{limits, inherited, tab_width}`, `DeltaConfig::{bat_theme, inherited_by}`,
-  `config::is_builtin_feature`, `DeltaError::GitTooOld`, `MINIMUM_GIT_VERSION`, `INSTALL_FOLDERS`
-  and `DEFAULT_TAB_WIDTH`. For a merge, `merge::independent` finds what each side changed alone,
-  `Changes::outstanding` what a result still lacks, and `merge::effect` what a take does to it.
+- (Rust API) Breaking: `Input` is now a byte-buffer newtype (`Input::new`, `Input::as_bytes -> &[u8]`)
+  and can no longer name a file; `Delta::syntax_themes`, `Delta::languages` and `config::discover`
+  now return `Result<_, DeltaError>` and replace the `try_` functions; `Options::ignore` groups the
+  ignore flags into `IgnoreRules` (`IgnoreRules::describe` replaces `Options::ignoring`);
+  `WRAP_MAX_LINES` moved to `fit::MIN_WRAP_LINES`; `DeltaError::TooOld` now includes `path`.
+- (Rust API) New: the `fit` module (`Fit`, `LineLimits`, `LONG_LINE_TOKENS`, `MIN_WRAP_LINES`,
+  `MAX_WRAP_LINES`, `MIN_LINE_LENGTH`, `MAX_LINE_LENGTH`), `Comparison::fit`,
+  `comparison::{exact_hunks, text_columns, HunksError, WITHOUT_SYNTAX}`,
+  `Options::{limits, inherited, tab_width}`, `Appearance::default_syntax_theme`,
+  `Delta::{locate, syntax_themes_at}`, `DeltaConfig::{bat_theme, inherited_by}`,
+  `config::is_builtin_feature`, `DeltaError::GitTooOld`, `MINIMUM_GIT_VERSION`, `INSTALL_FOLDERS`,
+  `LINE_NUMBER_STYLES`, `UNIFIED_LEFT_FORMAT` and `DEFAULT_TAB_WIDTH`. For merges: `merge::{Changes,
+  Effect, Outstanding, Side, as_exact, effect, hunks_containing, independent, replaced, runs,
+  shares_lines, take_all, undisputed}` and `Changes::{conflict_at, outstanding}`.
 
 ### Fixed
 
@@ -205,6 +209,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The preferences file is written only after a change, not every 30 seconds.
 - The first tutorial, the reference and the Git page match what the window shows and what the
   program does.
+- Copying another text or a failed clipboard copy no longer marks an unsaved result as safely
+  copied; closing prompts now warn when a copied result was overwritten or when a copy failed.
+- A followed panel with local edits whose backing file is deleted now displays **Removed on disk**
+  instead of **Changed on disk**, and clearing a panel whose disk file was deleted or saved by Git
+  asks before discarding it.
+- Exporting a merge copy directly over a file that Git's `MERGED` symlink points to, or saving a
+  result over a non-text difftool input, is refused.
+- `--combine --mergetool` is rejected on the command line, and a failed first file no longer
+  auto-starts an empty `--combine` result.
+- Horizontal arrow keys scroll wide single-column diffs, side-by-side take buttons remain reachable
+  with Tab while scrolled horizontally, and Find highlights wrap cleanly across continuation rows
+  without matching punctuation false positives or undrawn lines.
+- Closing stdout on `--help` or `--version` exits cleanly instead of panicking on a broken pipe.
 
 ## [0.3.1] - 2026-12-19
 

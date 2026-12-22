@@ -27,6 +27,9 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+[profile.dev.build-override]
+debug = false
+
 # Optimize only the small CPU-hot UI, glyph-shaping, rasterization, and ANSI
 # crates so debug runs stay smooth without paying -O2/-O3 compile time on
 # `wgpu`, `naga`, `objc2`, or `syn`.

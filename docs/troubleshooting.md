@@ -17,7 +17,7 @@
 delgui prints this and exits before opening a window:
 
 ```text
-delgui: `delta` was not found on PATH or where Homebrew, MacPorts and Cargo install it.
+delgui: `delta` was not found on PATH or where Homebrew, MacPorts, Cargo and ~/.local/bin install it.
 delgui renders diffs with the real delta binary and does not
 substitute its own renderer.
 
@@ -48,7 +48,7 @@ Run `which -a delta` and `delta --version`: the right one prints `delta` and a v
 ## `git` was not found on PATH
 
 ```text
-delgui: `git` was not found on PATH or where Homebrew and MacPorts install it.
+delgui: `git` was not found on PATH or where Homebrew, MacPorts, Cargo and ~/.local/bin install it.
 delgui runs `git diff --no-index` before every delta render,
 so it needs Git too.
 ```

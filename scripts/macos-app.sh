@@ -10,19 +10,30 @@
 
 set -euo pipefail
 
-if [ "$#" -ne 2 ] || [ "${2%.app}" = "$2" ]; then
+if [ "$#" -ne 2 ]; then
     echo "usage: scripts/macos-app.sh <delgui binary> <delgui.app>" >&2
     exit 2
 fi
 binary=$1
-app=$2
+app=${2%/}
+if [ "${app%.app}" = "$app" ] || [ "$(basename -- "$app")" = ".app" ]; then
+    echo "usage: scripts/macos-app.sh <delgui binary> <delgui.app>" >&2
+    exit 2
+fi
 if [ "$(uname -s)" != Darwin ]; then
     echo "macos-app.sh: this needs the tools that come with macOS; run it on a Mac" >&2
     exit 1
 fi
+if [ ! -f "$binary" ] || [ ! -x "$binary" ]; then
+    echo "macos-app.sh: $binary is not an executable file" >&2
+    exit 1
+fi
+binary="$(cd -- "$(dirname -- "$binary")" && pwd -P)/$(basename -- "$binary")"
 
 root="$(cd -- "$(dirname -- "$0")/.." && pwd -P)"
 version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' "$root/Cargo.toml")
+# CFBundleVersion requires dotted numeric components (strip any -prerelease/+build).
+bundle_version=${version%%[-+]*}
 # A binary left over from another version would go out under this one's number.
 built=$("$binary" --version)
 if [ "$built" != "delgui $version" ]; then
@@ -30,12 +41,15 @@ if [ "$built" != "delgui $version" ]; then
     exit 1
 fi
 
-# The old app is replaced only when the new one is complete.
-work=$(mktemp -d "${TMPDIR:-/tmp}/delgui-app.XXXXXXXX")
-trap 'rm -rf "$work"' EXIT
+# The old app is replaced only when the new one is complete, using a staging
+# directory beside the target so the final move stays on the same filesystem.
+parent=$(dirname -- "$app")
+mkdir -p -- "$parent"
+work=$(mktemp -d "$parent/.delgui-app.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
 contents="$work/delgui.app/Contents"
-mkdir -p "$contents/MacOS" "$contents/Resources" "$work/delgui.iconset"
-cp "$binary" "$contents/MacOS/delgui"
+mkdir -p -- "$contents/MacOS" "$contents/Resources" "$work/delgui.iconset"
+install -m 755 -- "$binary" "$contents/MacOS/delgui"
 
 cat >"$contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -59,7 +73,7 @@ cat >"$contents/Info.plist" <<EOF
     <key>CFBundleShortVersionString</key>
     <string>$version</string>
     <key>CFBundleVersion</key>
-    <string>$version</string>
+    <string>$bundle_version</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.developer-tools</string>
     <key>NSHighResolutionCapable</key>
@@ -82,10 +96,12 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns -o "$contents/Resources/delgui.icns" "$work/delgui.iconset"
 
+xattr -cr "$work/delgui.app"
 codesign --force --sign - "$work/delgui.app"
 codesign --verify --strict "$work/delgui.app"
 
-mkdir -p "$(dirname -- "$app")"
-rm -rf "$app"
-mv "$work/delgui.app" "$app"
+if [ -e "$app" ]; then
+    mv -- "$app" "$work/previous.app"
+fi
+mv -- "$work/delgui.app" "$app"
 echo "$app is delgui $version"

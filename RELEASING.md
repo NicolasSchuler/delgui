@@ -98,11 +98,16 @@ dist generate        # after any config change
 
 The workflow names its actions by commit, because the release job holds the
 write tokens and a tag can be moved. The commits are in `dist-workspace.toml`
-under `[dist.github-action-commits]`, so Dependabot does not update them. Look
-at them whenever you raise the dist version:
+under `[dist.github-action-commits]`, so Dependabot does not update them. Check
+all four pinned actions (`actions/checkout`, `actions/upload-artifact`,
+`actions/download-artifact`, `actions/attest`) whenever you raise the dist
+version:
 
 ```sh
-git ls-remote --tags https://github.com/actions/checkout 'refs/tags/v6*'
+git ls-remote --tags https://github.com/actions/checkout 'refs/tags/v7*'
+git ls-remote --tags https://github.com/actions/upload-artifact 'refs/tags/v7*'
+git ls-remote --tags https://github.com/actions/download-artifact 'refs/tags/v8*'
+git ls-remote --tags https://github.com/actions/attest 'refs/tags/v4*'
 ```
 
 If a tag is listed twice, take the commit from the line that ends in `^{}`.
