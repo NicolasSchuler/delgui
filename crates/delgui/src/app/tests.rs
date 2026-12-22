@@ -214,6 +214,7 @@ fn cache_long_diff(app: &mut App, rows: usize, hunks: Vec<(Hunk, Range<usize>)>)
         warnings: Vec::new(),
         changes: 0,
         fit: Default::default(),
+        took: Duration::ZERO,
     });
 }
 
@@ -302,6 +303,7 @@ fn rendered_for(key: RenderKey) -> Cached {
         changes: 0,
         fit: Default::default(),
         columns: 120,
+        took: Duration::ZERO,
     }
 }
 
@@ -329,6 +331,7 @@ fn merging_app(base: &str, cand: &str, hunks: Vec<(Hunk, Range<usize>)>) -> App 
             warnings: Vec::new(),
             changes: 0,
             fit: Default::default(),
+            took: Duration::ZERO,
         },
     );
     app

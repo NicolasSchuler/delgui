@@ -801,8 +801,8 @@ pub fn reference() -> String {
          is set |\n\n",
     );
     d.push_str(
-        "It is a plain-text RON file, written when you quit and every 30 seconds while delgui \
-         runs. Window size and position are kept beside it in `window.ron`. An empty `app.lock` \
+        "It is a plain-text RON file. If you changed a setting, delgui writes it within 30 seconds \
+         or when you quit. Window size and position are kept beside it in `window.ron`. An empty `app.lock` \
          beside them stops two windows from saving at the same time.\n\n\
          **To reset every preference**, quit delgui, then move `app.ron` aside. Move `window.ron` \
          too to forget the window's size and position. The next start uses the defaults.\n\n",
@@ -944,9 +944,11 @@ pub fn reference() -> String {
     );
     let _ = writeln!(
         d,
-        "| Automatic comparison | up to {} of combined input | Above this, loading and editing \
-         wait for **Compare**, so typing is not held up by renders. |",
-        bytes(app::AUTO_RENDER_BYTES)
+        "| Automatic comparison | up to {} of combined input, or if the last comparison took less \
+         than {} ms | How long delta takes depends on how much differs. A larger pair waits for \
+         **Compare** the first time, and after an edit if the last comparison was slow. |",
+        bytes(app::AUTO_RENDER_BYTES),
+        app::QUICK_COMPARISON.as_millis()
     );
     let _ = writeln!(
         d,
@@ -1118,7 +1120,7 @@ pub fn reference() -> String {
     let _ = writeln!(
         d,
         "| Resize debounce | {} ms | Every width change re-runs delta, so a resize has to settle \
-         first. |",
+         first. Opening a window is not one: files given to delgui are compared at once. |",
         app::RESIZE_DEBOUNCE.as_millis()
     );
     let _ = writeln!(
@@ -1143,7 +1145,7 @@ pub fn reference() -> String {
         app::ABANDON_AFTER.as_millis()
     );
     d.push_str("A child that outruns its [timeout](#limits), or a superseded render, is killed together with its whole process group.\n\n");
-    d.push_str("Rendering is single-flight: one render runs at a time, and one whose inputs change while it runs is abandoned as soon as a render of the current inputs is due to start. A result that arrives for inputs that have since changed is dropped without being drawn, unless the panels are over the automatic comparison limit and nothing will replace it until Compare. Only the rows on screen and about a screen above and below them are laid out for drawing, and while a result is being built only the take controls near the screen are drawn, so a long diff costs a frame and memory about what a short one does. Find and screen readers use the parsed rows. Copy diff uses the cached Git patch for the comparison on screen.\n\n");
+    d.push_str("Rendering is single-flight: one render runs at a time, and one whose inputs change while it runs is abandoned as soon as a render of the current inputs is due to start. A result that arrives for inputs that have since changed is dropped without being drawn, unless the panels hold a large pair that waits for Compare and nothing will replace it until then. Only the rows on screen and about a screen above and below them are laid out for drawing, and while a result is being built only the take controls near the screen are drawn, so a long diff costs a frame and memory about what a short one does. Find and screen readers use the parsed rows. Copy diff uses the cached Git patch for the comparison on screen.\n\n");
 
     // ---- Colophon -------------------------------------------------------------
     let _ = write!(
@@ -1158,7 +1160,7 @@ pub fn reference() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{App, Launch};
+    use crate::app::{App, Catalogs, Launch};
     use delgui_core::delta::Delta;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable as _;
@@ -1208,7 +1210,7 @@ mod tests {
         Harness::builder().with_size(size).with_os(egui::os::OperatingSystem::Mac).build_eframe(|cc| {
             cc.egui_ctx.set_fonts(crate::fonts::test_definitions());
             crate::theme::install(&cc.egui_ctx, settings.ui_pt, settings.mono_pt);
-            App::new(delta, settings, launch)
+            App::new(delta.clone(), Catalogs::look_up(&delta), settings, launch)
         })
     }
 

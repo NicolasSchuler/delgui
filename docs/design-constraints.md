@@ -98,16 +98,24 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
 - **Rendering is single-flight, debounced, and abandons stale work.** `App::schedule` starts a
   render only when none is running, and `poll` drops what comes back under a stale `RenderKey`, so a
   late answer neither replaces a newer diff nor reports an error for text that has changed since.
-  One stale result is shown: that of a large pair waiting for **Compare**, because no newer one is
-  on its way.
+  One stale result is shown: that of a large pair that waits for **Compare**, because no newer one
+  is on its way.
   A render whose key has gone stale is cancelled (`Cancel` in `process.rs` kills the process group
   the way a timeout does) so the replacement starts at once, but only once it has run for
   `ABANDON_AFTER`: holding ⌘⏎ or ⌘Z changes the key on every key repeat, and killing and
   restarting delta each time is the same twenty-five-processes-a-second problem single-flight
   exists to stop. Six call sites used to spawn freely behind one `bool`, so the visible diff could
   go backwards in time. Typing waits `edit_debounce()` — `SMALL_PAIR_EDIT_DEBOUNCE` under
-  `SMALL_PAIR_BYTES`, `EDIT_DEBOUNCE` otherwise — resizing waits `RESIZE_DEBOUNCE`, and a pair
-  over `AUTO_RENDER_BYTES` waits to be asked. The delta timeout is `ProcessLimits::for_input`, a
+  `SMALL_PAIR_BYTES`, `EDIT_DEBOUNCE` otherwise — and resizing waits `RESIZE_DEBOUNCE`, but not the
+  width a window opens with. `App::tick` measures these waits on egui's frame time and asks to be
+  woken after the *rest* of one: other frames are drawn during a wait and egui wakes the window a
+  frame early, so asking for the whole wait each time made it up to twice as long.
+- **A large pair is compared by itself only while that is quick.** Over `AUTO_RENDER_BYTES` it waits
+  to be asked, unless its last comparison took less than `QUICK_COMPARISON`. Nobody learns how long
+  an abandoned render would have taken, so abandoning one ends this too. The render that replaces it
+  is then left to finish, and its time decides. So a pair that has become slow costs two unasked
+  renders at most, and not one at every pause in typing. `Cached::took` is measured by the worker,
+  because a covered window looks at a result late. The delta timeout is `ProcessLimits::for_input`, a
   base plus `TIMEOUT_PER_MEGABYTE`, because dense diffs are not "a second per megabyte";
   `research.md` §20 has the measurements.
 - **A failed render must be attributable.** `RenderController` keeps the last failure under the

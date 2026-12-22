@@ -1,20 +1,19 @@
 //! Single-flight scheduling, cancellation and comparison cache.
 //! A displayable result can outlive an edit. Only an exact key authorizes a take.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
-#[cfg(test)]
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use delgui_core::comparison::{self, Mode};
 use delgui_core::delta::{Cancel, Delta, DeltaError, Input, Options};
 use delgui_core::fit::Fit;
 use delgui_core::{Hunk, Line};
 
-use super::{ABANDON_AFTER, Context, DocumentId, Panel};
+use super::document::SourceId;
+use super::{ABANDON_AFTER, Context, DocumentId, Panel, QUICK_COMPARISON};
 
 /// Identifies a rendered diff cheaply enough to rebuild every frame.
 ///
@@ -33,6 +32,23 @@ pub(super) struct RenderKey {
     /// Find searches the last rendered context while a replacement is in flight.
     pub(super) context: Context,
     pub(super) args: Vec<String>,
+}
+
+impl RenderKey {
+    fn sources(&self) -> SourcePair {
+        SourcePair::of(self.baseline.0, self.candidate.0)
+    }
+}
+
+/// Two panels' contents, whichever of them is the baseline.
+#[derive(PartialEq, Eq, Hash)]
+struct SourcePair(SourceId, SourceId);
+
+impl SourcePair {
+    fn of(a: DocumentId, b: DocumentId) -> Self {
+        let (a, b) = (a.source(), b.source());
+        Self(a.min(b), a.max(b))
+    }
 }
 
 pub(super) struct Cached {
@@ -60,6 +76,9 @@ pub(super) struct Cached {
     /// is not the same thing while a re-render is in flight, and padding the
     /// `ESC[K` fill to the wrong one is visible as a ragged right edge.
     pub(super) columns: usize,
+    /// How long Git and delta took. Measured by the worker, because a window
+    /// that is covered may look at the result much later.
+    pub(super) took: Duration,
 }
 
 pub(super) fn comparison_mode(merging: bool) -> Mode {
@@ -76,6 +95,7 @@ pub(super) fn render_job(
     merging: bool,
     cancel: &Cancel,
 ) -> Result<Cached, DeltaError> {
+    let started = Instant::now();
     let comparison = comparison::compare(delta, left, right, opts, comparison_mode(merging), cancel)?;
     let (hunks, problem) = match comparison.hunks {
         Ok(hunks) => (hunks, None),
@@ -91,6 +111,7 @@ pub(super) fn render_job(
         warnings: comparison.warnings,
         changes: comparison.changes,
         fit: comparison.fit,
+        took: started.elapsed(),
     })
 }
 
@@ -146,11 +167,13 @@ pub(super) struct RenderController {
     /// next frame would start the same one again.
     failed: Option<(RenderKey, String)>,
     pub(super) requested: bool,
+    /// The pairs whose last comparison took less than [`QUICK_COMPARISON`].
+    quick: HashSet<SourcePair>,
 }
 
 impl RenderController {
     pub(super) fn new() -> Self {
-        Self { cache: HashMap::new(), running: None, failed: None, requested: false }
+        Self { cache: HashMap::new(), running: None, failed: None, requested: false, quick: HashSet::new() }
     }
 
     pub(super) fn in_flight(&self) -> Option<&RenderKey> {
@@ -164,6 +187,13 @@ impl RenderController {
             panels.get(key.reference).is_some_and(|p| p.id() == key.baseline.0)
                 && panels.get(key.shown).is_some_and(|p| p.id() == key.candidate.0)
         });
+        let held = |source| panels.iter().any(|panel| panel.id().source() == source);
+        self.quick.retain(|SourcePair(a, b)| held(*a) && held(*b));
+    }
+
+    /// Whether the last comparison of these two, in either direction, was quick.
+    pub(super) fn was_quick(&self, a: DocumentId, b: DocumentId) -> bool {
+        self.quick.contains(&SourcePair::of(a, b))
     }
 
     pub(super) fn current(&self, key: &RenderKey) -> Option<&Cached> {
@@ -231,6 +261,9 @@ impl RenderController {
         // input may make it impossible to launch a new job.
         if let Some(active) = self.running.take() {
             active.cancel.cancel();
+            // It may have become slow, which nobody will find out now. The one
+            // that replaces it runs to its end and tells.
+            self.quick.remove(&active.key.sources());
         }
         let (answer, done) = channel();
         let running = Running::new(key, done);
@@ -253,14 +286,26 @@ impl RenderController {
     }
 
     /// Take in how the running job ended, and name the panel that has a new diff.
-    pub(super) fn poll(&mut self, current: &RenderKey, automatic: bool) -> Option<usize> {
+    /// `small` pairs are compared again by themselves, however long it takes.
+    pub(super) fn poll(&mut self, current: &RenderKey, small: bool) -> Option<usize> {
         let outcome = match self.running.as_ref()?.done.try_recv() {
             Ok(outcome) => outcome,
             Err(TryRecvError::Empty) => return None,
             // Waiting for a dead job would hold the only slot for good.
             Err(TryRecvError::Disconnected) => Err("The comparison stopped before it was finished.".into()),
         };
-        let key = self.running.take()?.key;
+        let Running { key, started, .. } = self.running.take()?;
+        match &outcome {
+            Ok(cached) if cached.took < QUICK_COMPARISON => {
+                self.quick.insert(key.sources());
+            }
+            // A refused option says nothing about how long a comparison takes.
+            Err(_) if started.elapsed() < QUICK_COMPARISON => {}
+            Ok(_) | Err(_) => {
+                self.quick.remove(&key.sources());
+            }
+        }
+        let automatic = small || self.quick.contains(&current.sources());
         // A large manual comparison may be the last one until Compare.
         // Keep it as stale only for the same two documents. Never replace
         // a current comparison or report a failure from an obsolete job.
@@ -312,7 +357,12 @@ impl RenderController {
     pub(super) fn complete(&mut self, key: &RenderKey, outcome: Outcome) {
         let (answer, done) = channel();
         answer.send(outcome).unwrap();
-        self.running = Some(Running::new(key.clone(), done));
+        let mut running = Running::new(key.clone(), done);
+        // What `simulate_running` said about how long it has been running stays.
+        if let Some(active) = self.running.take().filter(|active| active.key == *key) {
+            running.started = active.started;
+        }
+        self.running = Some(running);
     }
 }
 

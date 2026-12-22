@@ -280,7 +280,7 @@ Preferences include **Ignore lines matching**. [Check what goes to disk or the c
 | macOS | `~/Library/Application Support/delgui/app.ron` |
 | Linux | `~/.local/share/delgui/app.ron`, or `$XDG_DATA_HOME/delgui/app.ron` when that is set |
 
-It is a plain-text RON file, written when you quit and every 30 seconds while delgui runs. Window size and position are kept beside it in `window.ron`. An empty `app.lock` beside them stops two windows from saving at the same time.
+It is a plain-text RON file. If you changed a setting, delgui writes it within 30 seconds or when you quit. Window size and position are kept beside it in `window.ron`. An empty `app.lock` beside them stops two windows from saving at the same time.
 
 **To reset every preference**, quit delgui, then move `app.ron` aside. Move `window.ron` too to forget the window's size and position. The next start uses the defaults.
 
@@ -349,7 +349,7 @@ If either is missing or unsupported, delgui prints why to stderr and exits 1. St
 | Panel size | 4 MB | Beyond this delta is the bottleneck: two 2 MB panels took about 1 s when 5% of the lines differed and about 4 s when two thirds did. This limit also applies to edits, pastes, clipboard captures and taking differences. |
 | Git target verification | 16 MB | Allows all three inputs and conflict markers. A plain save requires a regular file within this limit or a target still missing since launch. |
 | Queued captures | 6 | Presses beyond the queue limit are skipped with a notice. |
-| Automatic comparison | up to 1 MB of combined input | Above this, loading and editing wait for **Compare**, so typing is not held up by renders. |
+| Automatic comparison | up to 1 MB of combined input, or if the last comparison took less than 500 ms | How long delta takes depends on how much differs. A larger pair waits for **Compare** the first time, and after an edit if the last comparison was slow. |
 | Rows for a long line, side by side | 8 to 60 below the first | With Wrap on, every comparison gets as many as its longest changed line needs. Many long lines share a budget, because each row takes delta time. A count beside the difference counter says how many changed lines are cut off even so. |
 | Length of a line, in one column | 3000 to 6000 characters | As many as the longest line needs. Beyond that, delta 0.18 takes too long to compare two lines, and newer versions no longer find what changed in them. Lines cut off are counted as they are side by side. |
 | Undo history | 100 takes or 64 MB | Snapshots of a result that may be megabytes, so it is bounded twice. |
@@ -447,14 +447,14 @@ delgui has no environment variable of its own: the `DELGUI_` variables in its so
 | what | value | why |
 | --- | --- | --- |
 | Typing debounce | 300 ms, or 150 ms below 50 KB combined | Long enough for a pause between words; a small comparison renders in tens of milliseconds, so it waits less. |
-| Resize debounce | 120 ms | Every width change re-runs delta, so a resize has to settle first. |
+| Resize debounce | 120 ms | Every width change re-runs delta, so a resize has to settle first. Opening a window is not one: files given to delgui are compared at once. |
 | Watch debounce | 180 ms | A save is rarely one filesystem event, and a file mid-write reads as truncated. |
 | Followed-folder check | 2 s | Removing or renaming a folder above a followed file's own is not reported by the filesystem watcher, so while a file is followed its folder is checked for still existing. |
 | Superseded render | abandoned after 250 ms | A render whose panels change while it runs is killed when a render of the current panels is due, provided it has run this long, and that render starts in its place. The floor stops a held key restarting delta at key-repeat rate. |
 
 A child that outruns its [timeout](#limits), or a superseded render, is killed together with its whole process group.
 
-Rendering is single-flight: one render runs at a time, and one whose inputs change while it runs is abandoned as soon as a render of the current inputs is due to start. A result that arrives for inputs that have since changed is dropped without being drawn, unless the panels are over the automatic comparison limit and nothing will replace it until Compare. Only the rows on screen and about a screen above and below them are laid out for drawing, and while a result is being built only the take controls near the screen are drawn, so a long diff costs a frame and memory about what a short one does. Find and screen readers use the parsed rows. Copy diff uses the cached Git patch for the comparison on screen.
+Rendering is single-flight: one render runs at a time, and one whose inputs change while it runs is abandoned as soon as a render of the current inputs is due to start. A result that arrives for inputs that have since changed is dropped without being drawn, unless the panels hold a large pair that waits for Compare and nothing will replace it until then. Only the rows on screen and about a screen above and below them are laid out for drawing, and while a result is being built only the take controls near the screen are drawn, so a long diff costs a frame and memory about what a short one does. Find and screen readers use the parsed rows. Copy diff uses the cached Git patch for the comparison on screen.
 
 ---
 

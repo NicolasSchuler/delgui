@@ -138,6 +138,7 @@ fn identical_then_edit_does_not_report_no_differences_from_stale_cache() {
             warnings: Vec::new(),
             changes: 0,
             fit: Default::default(),
+            took: Duration::ZERO,
         },
     );
     assert!(app.reports_no_differences());
@@ -383,7 +384,7 @@ fn a_failure_of_the_current_panels_is_still_attributed() {
     assert!(app.renders.in_flight().is_none(), "a failed render was started again unasked");
 }
 
-/// Over the auto-render ceiling nothing replaces an overtaken result until
+/// Nothing replaces an overtaken result of a large and slow pair until
 /// Compare, so it is the newest diff there will be: dropping it would make
 /// the Compare that started it look as if it had done nothing. Once a newer
 /// render has been asked for, it is overtaken after all.
@@ -398,7 +399,8 @@ fn an_overtaken_result_is_kept_when_nothing_will_replace_it() {
     let asked_for = app.current_key();
     app.panels[1].text.push_str("typed\n");
     app.touch_edit(1);
-    app.renders.complete(&asked_for, Ok(rendered_for(asked_for.clone())));
+    let slow = Cached { took: QUICK_COMPARISON, ..rendered_for(asked_for.clone()) };
+    app.renders.complete(&asked_for, Ok(slow));
     app.poll();
     assert_eq!(app.shown_diff().map(|c| &c.key), Some(&asked_for));
     assert!(!app.is_fresh(), "and it is still marked out of date");
@@ -469,27 +471,250 @@ fn a_timeout_says_what_to_try_instead() {
     assert_eq!(describe_render_failure(&refused), refused.to_string());
 }
 
-#[test]
-fn auto_render_waits_for_both_debounces_and_respects_the_size_limit() {
-    let small = AUTO_RENDER_BYTES - 1;
-    let large = AUTO_RENDER_BYTES + 1;
+/// What egui takes a display frame to last.
+const FRAME: f64 = 1.0 / 60.0;
 
-    assert!(
-        !should_auto_render(true, false, small),
-        "typing had not settled"
-    );
-    assert!(
-        !should_auto_render(false, true, small),
-        "resizing had not settled"
-    );
-    assert!(
-        should_auto_render(true, true, small),
-        "a settled small edit should render"
-    );
-    assert!(
-        !should_auto_render(true, true, large),
-        "large inputs require Compare"
-    );
+/// Draw a frame that begins at `now`, and say how soon the window wants another.
+fn frame_at(app: &mut App, ctx: &egui::Context, now: f64, width: f32, events: Vec<egui::Event>) -> Duration {
+    let mut input = screen_input(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 860.0)));
+    (input.time, input.events) = (Some(now), events);
+    drawn_frame(app, ctx, input).viewport_output[&egui::ViewportId::ROOT].repaint_delay
+}
+
+/// eframe draws a frame when egui asked for one, or for an event, and forgets
+/// what was asked for before. egui wants to be woken one frame early.
+#[test]
+fn a_comparison_starts_as_soon_as_the_documented_wait_is_over() {
+    let more_text = "a word\n".repeat(SMALL_PAIR_BYTES / 14 + 1);
+    let typed = || vec![egui::Event::Text("x".into())];
+    for (what, text, width, events, wait) in [
+        ("typing", "a word\n", 1240.0, typed(), SMALL_PAIR_EDIT_DEBOUNCE),
+        ("typing into more text", &more_text, 1240.0, typed(), EDIT_DEBOUNCE),
+        ("resizing", "a word\n", 1000.0, Vec::new(), RESIZE_DEBOUNCE),
+    ] {
+        let mut app = test_app();
+        for panel in &mut app.panels {
+            panel.replace(text.into());
+        }
+        let ctx = diff_test_context(&app);
+        for n in 0..3 {
+            frame_at(&mut app, &ctx, f64::from(n) * FRAME, 1240.0, Vec::new());
+        }
+        // Up to date, and without a worker that could wake the window.
+        let key = app.current_key();
+        app.renders.cache.insert(app.shown, rendered_for(key));
+        app.compared = true;
+
+        let changed = 1.0;
+        frame_at(&mut app, &ctx, changed, width, events);
+        // The pointer moves shortly before the wait is over.
+        let mut now = changed + wait.as_secs_f64() - 0.02;
+        loop {
+            let next = frame_at(&mut app, &ctx, now, width, Vec::new());
+            if app.renders.in_flight().is_some() {
+                break;
+            }
+            now += next.as_secs_f64().max(FRAME);
+            assert!(now < changed + 5.0, "{what}: the window went to sleep without a comparison");
+        }
+        let late = now - changed - wait.as_secs_f64();
+        assert!((0.0..2.0 * FRAME).contains(&late), "{what}: {:.0} ms late after waiting {wait:?}", late * 1e3);
+    }
+}
+
+/// `git difftool` opens one window per file, so a wait here is paid once a file.
+#[test]
+fn a_window_opened_with_files_compares_once_and_from_its_first_frame() {
+    let delta = Delta::discover().expect("these tests require `delta` on PATH");
+    let dir = tempfile::tempdir().unwrap();
+    let files = [("a.txt", "one\ntwo\n"), ("b.txt", "one\n2\n")]
+        .map(|(name, text)| super::window::file(dir.path(), name, text));
+    for (width, settings_open, combine) in [
+        (1240.0, false, false), (720.0, false, false), (1240.0, true, false), (1240.0, false, true),
+    ] {
+        let case = format!("{width} wide, Settings open: {settings_open}, combining: {combine}");
+        let settings = Settings { settings_open, inherit_gitconfig: false, ..Settings::default() };
+        let launch = Launch { files: files.to_vec(), combine, ..Launch::default() };
+        let mut app = test_app_with_launch(delta.clone(), settings, launch);
+        app.catalog_started = true;
+        let ctx = diff_test_context(&app);
+        frame_at(&mut app, &ctx, 0.0, width, Vec::new());
+        let asked_for = app.renders.in_flight().cloned().unwrap_or_else(|| panic!("{case}: nothing was started"));
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut now = 0.0;
+        while now < 1.0 || app.renders.in_flight().is_some() {
+            assert!(Instant::now() < deadline, "{case}: the comparison never ended");
+            std::thread::sleep(Duration::from_millis(5));
+            now += 0.1;
+            frame_at(&mut app, &ctx, now, width, Vec::new());
+            assert!(app.renders.in_flight().is_none_or(|key| *key == asked_for), "{case}: compared twice");
+        }
+        assert!(app.is_fresh() && app.shown_diff().is_some_and(|cached| cached.key == asked_for), "{case}");
+    }
+}
+
+/// More text than is compared unasked, compared by hand in `took`.
+fn large_pair(took: Duration) -> App {
+    let mut app = test_app();
+    for panel in &mut app.panels {
+        panel.replace("a line of text to compare\n".repeat(AUTO_RENDER_BYTES / 26));
+    }
+    app.compared = true;
+    assert!(!app.auto_renders(), "how long it takes was not known yet");
+    finish(&mut app, took);
+    app
+}
+
+/// The comparison that runs, or else one of the panels as they are, takes `took`.
+fn finish(app: &mut App, took: Duration) {
+    let key = match app.renders.in_flight() {
+        Some(_) => stand_in(app, took).0,
+        None => app.current_key(),
+    };
+    app.renders.simulate_running(key.clone(), took);
+    app.renders.complete(&key, Ok(Cached { took, ..rendered_for(key.clone()) }));
+    app.poll();
+}
+
+/// Put a comparison that never ends in place of the running one.
+fn stand_in(app: &mut App, elapsed: Duration) -> (RenderKey, Cancel) {
+    let key = app.renders.in_flight().cloned().expect("a comparison is running");
+    app.renders.running_cancel().cancel();
+    let cancel = app.renders.simulate_running(key.clone(), elapsed);
+    (key, cancel)
+}
+
+/// Type into B, and let the wait after it pass.
+fn type_and_pause(app: &mut App, ctx: &egui::Context) {
+    app.panels[1].text.push_str("typed\n");
+    app.touch_edit(1);
+    app.now += EDIT_DEBOUNCE.as_secs_f64();
+    app.tick(ctx);
+}
+
+#[test]
+fn a_large_pair_is_compared_again_by_itself_as_long_as_that_is_quick() {
+    let ctx = egui::Context::default();
+    for (took, again) in [(QUICK_COMPARISON - Duration::from_millis(1), true), (QUICK_COMPARISON, false)] {
+        let mut app = large_pair(took);
+        assert!(app.is_fresh());
+        type_and_pause(&mut app, &ctx);
+        assert_eq!(app.renders.in_flight(), again.then_some(&app.current_key()), "it had taken {took:?}");
+    }
+}
+
+/// Two slow comparisons are what one edit too many may cost. They must not go
+/// on at every pause in typing.
+#[test]
+fn a_large_pair_that_became_slow_waits_for_compare_again() {
+    let ctx = egui::Context::default();
+    let mut app = large_pair(Duration::from_millis(40));
+    type_and_pause(&mut app, &ctx);
+    let (_, slow) = stand_in(&mut app, ABANDON_AFTER);
+
+    type_and_pause(&mut app, &ctx);
+    assert!(slow.is_cancelled(), "an overtaken comparison ran on");
+    let (replacement, cancel) = stand_in(&mut app, ABANDON_AFTER);
+    assert_eq!(replacement, app.current_key());
+
+    type_and_pause(&mut app, &ctx);
+    assert!(!cancel.is_cancelled(), "another slow comparison was started unasked");
+    finish(&mut app, Duration::from_secs(4));
+    app.tick(&ctx);
+    assert!(app.renders.in_flight().is_none(), "another slow comparison was started unasked");
+    assert_eq!(app.shown_diff().map(|cached| &cached.key), Some(&replacement), "the newest diff there is was dropped");
+    assert!(!app.is_fresh());
+
+    // Compared by hand, it turns out to be quick again.
+    app.compare_now(&ctx);
+    finish(&mut app, Duration::from_millis(40));
+    type_and_pause(&mut app, &ctx);
+    assert_eq!(app.renders.in_flight(), Some(&app.current_key()));
+}
+
+/// No other comparison follows it, so its diff is the newest there will be.
+#[test]
+fn a_large_pair_shows_the_diff_that_turned_out_to_be_slow() {
+    let ctx = egui::Context::default();
+    let mut app = large_pair(Duration::from_millis(40));
+    type_and_pause(&mut app, &ctx);
+    let slow = app.renders.in_flight().cloned();
+    app.panels[1].text.push_str("typed\n");
+    app.touch_edit(1);
+    finish(&mut app, Duration::from_secs(4));
+    assert_eq!(app.shown_diff().map(|cached| &cached.key), slow.as_ref());
+    assert!(!app.is_fresh());
+}
+
+/// Typing can overtake a comparison that is still quick. That must not end in
+/// front of an old diff.
+#[test]
+fn a_quick_large_pair_catches_up_with_typing_that_overtook_it() {
+    let ctx = egui::Context::default();
+    let mut app = large_pair(Duration::from_millis(400));
+    type_and_pause(&mut app, &ctx);
+    stand_in(&mut app, ABANDON_AFTER);
+    type_and_pause(&mut app, &ctx);
+    stand_in(&mut app, ABANDON_AFTER);
+    type_and_pause(&mut app, &ctx);
+    assert_ne!(app.renders.in_flight(), Some(&app.current_key()));
+
+    finish(&mut app, Duration::from_millis(400));
+    app.tick(&ctx);
+    assert_eq!(app.renders.in_flight(), Some(&app.current_key()));
+}
+
+#[test]
+fn a_large_pair_stays_known_through_a_reload_and_a_swap_but_not_with_another_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "a line of text to compare\n".repeat(AUTO_RENDER_BYTES / 26);
+    let path = super::window::file(dir.path(), "b.txt", &text);
+    let mut app = test_app();
+    app.panels[0].replace(text.clone());
+    app.panels[1].bind(path.clone()).unwrap();
+    app.compared = true;
+    finish(&mut app, Duration::from_millis(40));
+    assert!(app.auto_renders());
+
+    std::fs::write(&path, format!("{text}saved again\n")).unwrap();
+    assert!(app.panels[1].reload() == Reload::Changed);
+    app.touch_panel(1);
+    assert!(app.auto_renders(), "a saved file is still the same file");
+    app.set_reference(1);
+    assert_eq!(app.pair(), (1, 0));
+    assert!(app.auto_renders(), "the other way round is still the same pair");
+
+    app.panels[1].bind(path).unwrap();
+    app.touch_panel(1);
+    assert!(!app.auto_renders(), "a file opened anew can hold anything");
+}
+
+#[test]
+fn a_failure_makes_a_large_pair_wait_only_if_it_took_long() {
+    let mut app = large_pair(Duration::from_millis(40));
+    for (took, by_itself) in [(Duration::from_millis(20), true), (Duration::from_secs(71), false)] {
+        app.panels[1].text.push_str("typed\n");
+        app.touch_edit(1);
+        let key = app.current_key();
+        app.renders.simulate_running(key.clone(), took);
+        app.renders.complete(&key, Err("delta exited with status 2".into()));
+        app.poll();
+        assert_eq!(app.auto_renders(), by_itself, "it had failed after {took:?}");
+    }
+}
+
+/// The window may be covered when a comparison ends, and look at it much later.
+#[test]
+fn a_comparison_carries_the_time_that_git_and_delta_took() {
+    let delta = Delta::discover().expect("these tests require `delta` on PATH");
+    let started = Instant::now();
+    let cached = render_job(
+        &delta, &Input::new("left\n"), &Input::new("right\n"),
+        &Options { inherit_gitconfig: false, ..Options::default() }, RenderKey::default(), false, &Cancel::default(),
+    ).unwrap();
+    let elapsed = started.elapsed();
+    assert!(!cached.took.is_zero() && cached.took <= elapsed, "{:?} of {elapsed:?}", cached.took);
 }
 
 /// A syntax theme delta does not know leaves the diff in delta's dark default,
@@ -586,6 +811,7 @@ fn opening_find_again_selects_the_query_so_typing_replaces_it() {
         warnings: Vec::new(),
         changes: 0,
         fit: Default::default(),
+        took: Duration::ZERO,
     });
     app.find_query = "ap-south".into();
     app.open_find();

@@ -109,6 +109,7 @@ fn a_failed_watched_reload_preserves_the_buffer_but_marks_the_diff_stale() {
             warnings: Vec::new(),
             changes: 0,
             fit: Default::default(),
+            took: Duration::ZERO,
         },
     );
     assert!(app.is_fresh());
@@ -226,6 +227,7 @@ fn a_followed_file_whose_folder_is_removed_ends_like_a_deleted_one() {
         warnings: Vec::new(),
         changes: 0,
         fit: Default::default(),
+        took: Duration::ZERO,
     });
     assert!(app.is_fresh() && app.reports_no_differences());
 

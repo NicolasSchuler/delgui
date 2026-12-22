@@ -136,7 +136,8 @@ filters. To share the complete text you assembled, use [Copy in the result panel
 
 **Re-rendering…** means delta is working. **Out of date** means the panels have changed, or
 that something failed and the message above the diff says what. **Copy diff** waits until the
-comparison is current. Above 1 MB of combined input, click **Compare** after each edit.
+comparison is current. Above 1 MB of combined input, click **Compare** the first time, and
+after each edit if comparing takes longer than half a second.
 
 ### When something goes wrong
 

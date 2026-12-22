@@ -168,9 +168,11 @@ impl App {
         // against and a mismatch shows up as a ragged right edge.
         const PAD: f32 = 12.0;
         let cols = (((ui.available_width() - 2.0 * PAD) / glyph).floor() as usize).clamp(20, 1000);
+        let opening = !std::mem::replace(&mut self.measured, true);
         if cols != self.columns {
             self.columns = cols;
-            self.pending_resize = Some(Instant::now());
+            // Nothing has been compared at another width yet when a window opens.
+            self.pending_resize = (!opening).then_some(self.now);
         }
 
         let font = self.mono_font();

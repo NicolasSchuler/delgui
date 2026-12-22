@@ -107,10 +107,10 @@ opening a file or dropping one compares straight away.
 ## A large pair does not compare by itself
 
 The diff area says **Ready to compare** and "Automatic comparison is paused for large inputs."
-Above 1 MB of text in the two panels together, delgui stops comparing on its own: delta can take
-seconds over input that size, and re-running it on every keystroke would get in your way. Press
-**Compare** (<kbd>⌘Enter</kbd> or <kbd>Ctrl+Enter</kbd>). After an edit, the diff is marked "Out of date" until you press it
-again.
+With more than 1 MB of text in the two panels together, comparing can take seconds. Press
+**Compare** (<kbd>⌘Enter</kbd> or <kbd>Ctrl+Enter</kbd>). If that took less than half a second, the
+diff follows your edits from then on. If it took longer, the diff is marked "Out of date" after an
+edit until you press **Compare** again.
 
 A panel over 4 MB is refused, with a message such as "Could not read export.csv: it is 5.2 MB.
 delgui stops at 4 MB so the GUI stays responsive." Compare smaller pieces instead.

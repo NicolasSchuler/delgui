@@ -529,6 +529,21 @@ machine for this change, was worse and superlinear: 1.9 s at 1 MB, 3.8 s at 2 MB
 and **29.8 s at 8 MB** (pair sizes). These generators did not reproduce that curve, so it stands
 as the worst case seen rather than a law.
 
+**Size does not tell how long a comparison takes.** Measured on 2026-12-22 against **delta 0.25.0**
+on an Apple M4 that was busy with other work, so each time is the fastest of 46 runs of `git diff`
+and delta together. The input is the example file repeated, side by side at 150 columns.
+
+| both panels together | changed lines | time |
+| --- | --- | --- |
+| 0.5 MB | a third | 0.43 s |
+| 2 MB | one | 0.04 s |
+| 2 MB | 0.5% | 0.09 s |
+| 8 MB | one | 0.06 s |
+
+A limit in bytes alone made the last three wait for Compare after every edit, and re-ran the first
+one at every pause. Hence `QUICK_COMPARISON`: over `AUTO_RENDER_BYTES`, the time of the last
+comparison decides whether the next one waits to be asked.
+
 **The timeout scales with the input.** A fixed 15 s failed exactly the inputs `MAX_PANEL_BYTES`
 admits. `ProcessLimits::for_input` now gives each child 15 s plus `TIMEOUT_PER_MEGABYTE` — 8 s —
 for every megabyte it is handed: both panels for the diff step, the patch for delta. Two dense
@@ -544,9 +559,9 @@ every result in the cache, and the next frame laid it out on the UI thread — m
 for 1 MB and 0.7 s for 4 MB — only for it to be replaced by the render the edit had already
 scheduled. During steady typing that was a freeze per keystroke that outran a render. It is now
 discarded unseen whenever a replacement follows: another render is in flight, one has been asked
-for, or the pair is under `AUTO_RENDER_BYTES` and `tick` will start one once typing settles. Over
-that ceiling nothing follows until Compare, so the result is kept: it is the newest diff there
-will be, and dropping it would make the Compare that started it look like it did nothing.
+for, or the pair is compared by itself and `tick` will start one once typing settles. Otherwise
+nothing follows until Compare, so the result is kept: it is the newest diff there will be, and
+dropping it would make the Compare that started it look like it did nothing.
 
 A failure is dropped by the same rule, and that does not reopen the respawn loop of the
 "attributable failure" constraint. `failed` exists so that `schedule`, which only ever starts the
@@ -585,7 +600,8 @@ abandoned process group can outlive its replacement's spawn by one poll, about 1
   combined). Such a pair renders in 40 to 70 ms end to end, so the wait was most of the latency,
   and a render started between letters is cheap to throw away. Pasted snippets live here.
 - *Resize*, `RESIZE_DEBOUNCE`, 120 ms, unchanged. A window drag delivers a new width every frame,
-  16 ms at 60 Hz; seven frames of stillness coalesces a drag into one render at its end.
+  16 ms at 60 Hz; seven frames of stillness coalesces a drag into one render at its end. The first
+  width a window measures is not a resize, so a window opened with files compares in its first frame.
 - *Watch*, `WATCH_DEBOUNCE`, 180 ms, unchanged. An editor's save is a burst of events — write,
   rename, attribute change — and a file read mid-write is truncated (§8).
 
@@ -731,11 +747,14 @@ lines share 500,000 columns.
 
 ## Open items
 
-- **File reads run on the UI thread.** So do reloads, saves and, at startup, the theme and gitconfig
-  lists. Reloading a panel took 9 ms at 50 KB and 12 ms at 4 MB in the test profile, from a warm
-  local disk. Before moving that to a worker, measure a release build with several followed files
-  and slower storage. A read that finishes later has to check the document, its revision and the
-  file it is bound to before it replaces any text.
+- **File reads run on the UI thread.** So do reloads and saves. Reloading a panel took 9 ms at 50 KB
+  and 12 ms at 4 MB in the test profile, from a warm local disk. Before moving that to a worker,
+  measure a release build with several followed files and slower storage. A read that finishes later
+  has to check the document, its revision and the file it is bound to before it replaces any text.
+- **The window waits for four programs.** Before it opens, `main` asks delta for its version and its
+  themes, tries Git with two pipes and reads the gitconfig. One after another the four took 34 ms,
+  all at once 15 ms: the fastest of 182 rounds on an Apple M4 that was busy with other work. What
+  remains is the slowest of the four, the theme list, which a window could also open without.
 - **Typing in one very long line is slow.** egui lays a paragraph out as a whole, so one more
   character took 37 ms in a 500 KB line and 73 ms in a 1 MB one, against 3 and 6 ms in lines of
   100 bytes. A [prototype that split the line](coverage-and-performance-plan.md#long-line-prototype)

@@ -171,10 +171,9 @@ fn shoot(theme: ThemeChoice, scene: Scene) -> Harness<'static, App> {
 /// Steps the app until its current comparison has been rendered and laid out.
 ///
 /// The app's own pipeline, not a render injected beside it: the first frame
-/// measures the columns, the resize debounce passes, `schedule` runs delta on
-/// its thread and `poll` lays the result out. Waiting on that result rather
-/// than for a fixed time is what keeps a slow machine from shooting an empty
-/// diff, and a fast one from waiting.
+/// measures the columns, `schedule` runs delta on its thread and `poll` lays the
+/// result out. Waiting on that result rather than for a fixed time is what keeps
+/// a slow machine from shooting an empty diff, and a fast one from waiting.
 fn settle(harness: &mut Harness<'static, App>) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {

@@ -442,8 +442,13 @@ fn preferences_that_cannot_be_saved_are_reported_once_until_they_can() {
     assert!(profile.exists());
     std::fs::remove_dir_all(profile.parent().unwrap()).unwrap();
     file(dir.path(), "a file", "");
+    app.preferences.settings.wrap = !app.preferences.settings.wrap;
     save(&mut app);
     assert_eq!(app.current_messages(), [failure], "a new failure is news");
+
+    app.preferences.settings.wrap = !app.preferences.settings.wrap;
+    save(&mut app);
+    assert_eq!(app.current_messages(), [], "nothing is left to save");
 }
 
 /// The window of a finished merge has one thing left to do.

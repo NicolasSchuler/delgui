@@ -167,9 +167,17 @@ impl ReplacedTheme<'_> {
     }
 }
 
-struct Catalogs {
-    themes: Result<Vec<(String, bool)>, DeltaError>,
-    config: Result<DeltaConfig, DeltaError>,
+/// What delta and Git have to offer in Settings. Asking either can fail, and the
+/// window opens all the same.
+pub(crate) struct Catalogs {
+    pub(crate) themes: Result<Vec<(String, bool)>, DeltaError>,
+    pub(crate) config: Result<DeltaConfig, DeltaError>,
+}
+
+impl Catalogs {
+    pub(crate) fn look_up(delta: &Delta) -> Self {
+        Self { themes: delta.syntax_themes(), config: config::discover(None) }
+    }
 }
 
 pub(super) struct Preferences {
@@ -286,10 +294,7 @@ impl Preferences {
         let delta = delta.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Catalogs {
-                themes: delta.syntax_themes(),
-                config: config::discover(None),
-            });
+            let _ = tx.send(Catalogs::look_up(&delta));
             ctx.request_repaint();
         });
         self.retry = Some(rx);

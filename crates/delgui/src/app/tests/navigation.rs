@@ -135,6 +135,7 @@ fn refining_find_targets_the_current_query_and_keeps_navigation_working() {
         warnings: Vec::new(),
         changes: 0,
         fit: Default::default(),
+        took: Duration::ZERO,
     });
     app.show_find = true;
     app.find_query = "a".into();
@@ -184,6 +185,7 @@ fn find_reuses_matches_until_the_layout_or_query_changes() {
         patch: Box::default(),
         key, lines: ansi::parse(b"target\nother\ntarget\n").into(),
         columns: app.columns, hunks: Vec::new(), problem: None, warnings: Vec::new(), changes: 0, fit: Default::default(),
+        took: Duration::ZERO,
     });
     let ctx = egui::Context::default();
     ctx.set_fonts(crate::fonts::test_definitions());
@@ -210,6 +212,7 @@ fn find_feedback_is_a_polite_accessibility_status() {
         patch: Box::default(),
         key: app.current_key(), lines: ansi::parse(b"present\n").into(),
         columns: app.columns, hunks: Vec::new(), problem: None, warnings: Vec::new(), changes: 0, fit: Default::default(),
+        took: Duration::ZERO,
     });
     let ctx = egui::Context::default();
     ctx.set_fonts(crate::fonts::test_definitions());

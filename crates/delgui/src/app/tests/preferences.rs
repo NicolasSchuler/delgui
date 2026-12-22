@@ -382,9 +382,63 @@ fn saving_rereads_the_preferences_file_another_window_wrote() {
         eframe::APP_KEY.to_owned(), ron::ser::to_string(&later).unwrap(),
     )]);
     std::fs::write(&file, ron::ser::to_string(&stored).unwrap()).unwrap();
+    app.preferences.settings.wrap = !app.preferences.settings.wrap;
     eframe::App::save(&mut app, &mut storage);
-    assert_eq!(Settings::load(Some(&file)).original.mono_pt, 11.0);
+    let saved = Settings::load(Some(&file)).original;
+    assert_eq!((saved.mono_pt, saved.wrap), (11.0, app.preferences.settings.wrap));
     std::fs::remove_dir_all(dir).ok();
+}
+
+fn app_with_profile(file: &Path) -> App {
+    let loaded = Settings::load(Some(file));
+    test_app_with_launch(test_delta(), loaded.settings, Launch {
+        settings_file: Some(file.into()),
+        settings_before_repairs: Some(loaded.original),
+        ..Launch::default()
+    })
+}
+
+#[test]
+fn a_save_without_a_change_leaves_the_file_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("app.ron");
+    let mut app = app_with_profile(&file);
+    for mono_pt in [20.0, 21.0] {
+        app.preferences.settings.mono_pt = mono_pt;
+        eframe::App::save(&mut app, &mut TestStorage::default());
+        assert_eq!(Settings::load(Some(&file)).original.mono_pt, mono_pt);
+        // Without the file, a second write cannot go unnoticed.
+        std::fs::remove_file(&file).unwrap();
+        eframe::App::save(&mut app, &mut TestStorage::default());
+        assert!(!file.exists(), "written again although nothing had changed");
+    }
+}
+
+#[test]
+fn a_save_that_failed_is_tried_again_without_another_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("delgui");
+    let file = folder.join("app.ron");
+    let mut app = app_with_profile(&file);
+    app.preferences.settings.mono_pt = 20.0;
+    std::fs::write(&folder, "in the way").unwrap();
+    eframe::App::save(&mut app, &mut TestStorage::default());
+    assert!(!file.exists());
+
+    std::fs::remove_file(&folder).unwrap();
+    eframe::App::save(&mut app, &mut TestStorage::default());
+    assert_eq!(Settings::load(Some(&file)).original.mono_pt, 20.0);
+}
+
+/// Left as it is, it would be reported at every start.
+#[test]
+fn an_unreadable_profile_is_replaced_by_the_first_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("app.ron");
+    std::fs::write(&file, "not a settings file").unwrap();
+    let mut app = app_with_profile(&file);
+    eframe::App::save(&mut app, &mut TestStorage::default());
+    assert!(Settings::load(Some(&file)).notices.is_empty());
 }
 
 #[test]

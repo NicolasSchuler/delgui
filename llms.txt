@@ -11,7 +11,7 @@ delgui requires delta 0.18 or newer and Git 2.42 or newer with named pipe suppor
 - `delgui --paste new.txt` compares clipboard text with a file. `--hotkey` enables global capture while running on macOS or Linux with X11. On Wayland, paste with the app focused.
 - `delgui --watch a.txt b.txt` reloads files on save. Editing a panel pauses following for that panel.
 - `delgui --combine a.txt b.txt` starts a result from A. Take selected changes, then edit, copy or save the result. **Copy diff** copies the remaining patch.
-- There are six panels including the result, up to 4 MB per panel. Above 1 MB combined input, choose **Compare** after edits. Inputs are text files or buffers. Directory comparisons are unsupported.
+- There are six panels including the result, up to 4 MB per panel. Above 1 MB combined input, choose **Compare** once, and after each edit if comparing takes longer than half a second. Inputs are text files or buffers. Directory comparisons are unsupported.
 - Git mergetool binds `BASE LOCAL REMOTE MERGED` in order. Review both sides and save to `MERGED`. A separate export does not resolve a conflict. Quitting unresolved can restore Git’s backup over a working file.
 - Comparisons use local pipes. Input edits stay in the window. Preferences include ignore patterns. Clipboard history and Git backups can retain text. Redact diagnostics before sharing.
 

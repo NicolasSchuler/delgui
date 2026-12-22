@@ -26,7 +26,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use delgui_core::ansi;
-use delgui_core::config::{self, DeltaConfig};
+use delgui_core::config::DeltaConfig;
 use delgui_core::delta::{Appearance, Delta, DeltaError, Options};
 use delgui_core::merge::Hunk;
 #[cfg(test)]
@@ -44,7 +44,7 @@ use merge_session::{MergeSession, SaveAction, SaveOutcome};
 use messages::{About, Message, Messages, Remedy};
 use navigation::Navigation;
 use preferences::{Languages, Preferences, render_context};
-pub(crate) use preferences::render_options;
+pub(crate) use preferences::{Catalogs, render_options};
 use render_controller::{Cached, RenderController, RenderKey, comparison_mode};
 #[cfg(test)]
 use render_controller::{describe_render_failure, render_job};
@@ -73,13 +73,22 @@ fn panel_limit_notice() -> String {
     format!("That change would exceed the {} MB panel limit. The previous text was kept.", MAX_PANEL_BYTES / 1_000_000)
 }
 
-/// Above this, editing stops re-rendering by itself and waits to be asked.
-/// delta takes well under a second per megabyte of a pair that barely differs
-/// and seconds per megabyte of one that mostly does (research.md §20), and a
-/// diff that recomputes while you type is worse than one you trigger.
+/// Up to this much text in the two panels together, comparing never waits to be
+/// asked. Above it, delta can take seconds, and nobody wants those after every
+/// pause in typing: see [`QUICK_COMPARISON`].
 pub(crate) const AUTO_RENDER_BYTES: usize = 1_000_000;
 
-/// Delta re-runs on every width change, so resizing has to settle first.
+/// A larger pair is compared by itself as long as its last comparison took less
+/// than this.
+///
+/// delta's time follows how much the two sides differ, not how much there is of
+/// them: 8 MB with one changed line were done in a seventh of the time that
+/// 0.5 MB with a third of the lines changed took (research.md §20). So only a
+/// comparison can tell.
+pub(crate) const QUICK_COMPARISON: Duration = Duration::from_millis(500);
+
+/// Delta re-runs on every width change, so resizing has to settle first. The
+/// width a window opens with is not a change.
 pub(crate) const RESIZE_DEBOUNCE: Duration = Duration::from_millis(120);
 
 /// Typing is a stream of changes, and each one would otherwise be a subprocess.
@@ -437,9 +446,15 @@ pub struct App {
     find_matches: Option<(String, Vec<usize>)>,
     messages: Messages,
 
+    /// When the frame being drawn began, in seconds on egui's clock.
+    now: f64,
     columns: usize,
-    pending_resize: Option<Instant>,
-    pending_edit: Option<Instant>,
+    /// Whether a frame has measured `columns` yet. Until then it is a default.
+    measured: bool,
+    /// When the width last changed and when text was last typed, on the same
+    /// clock, for as long as a comparison waits for more of it.
+    pending_resize: Option<f64>,
+    pending_edit: Option<f64>,
     following: Following,
     hotkey: Option<Result<Hotkey, String>>,
     /// Native shortcut payloads held until the focused editor has applied the
@@ -531,9 +546,8 @@ pub struct App {
 const SETTINGS_DRAWER_WIDTH: f32 = 400.0;
 
 impl App {
-    pub fn new(delta: Delta, settings: Settings, launch: Launch) -> Self {
-        let themes = delta.syntax_themes();
-        Self::with_catalogs(delta, settings, launch, themes, config::discover(None))
+    pub fn new(delta: Delta, catalogs: Catalogs, settings: Settings, launch: Launch) -> Self {
+        Self::with_catalogs(delta, settings, launch, catalogs.themes, catalogs.config)
     }
 
     #[cfg(test)]
@@ -689,7 +703,9 @@ impl App {
             prepared: None,
             find_matches: None,
             messages,
+            now: 0.0,
             columns: 120,
+            measured: false,
             pending_resize: None,
             pending_edit: None,
             following: Following::new(),
@@ -880,7 +896,7 @@ impl App {
     fn touch_edit(&mut self, i: usize) {
         self.touch_panel(i);
         self.messages.settle(&About::Paste);
-        self.pending_edit = Some(Instant::now());
+        self.pending_edit = Some(self.now);
     }
 
     fn pair(&self) -> (usize, usize) {
@@ -966,7 +982,7 @@ impl App {
     }
 
     fn poll(&mut self) {
-        let Some(panel) = self.renders.poll(&self.current_key(), self.auto_renders()) else { return };
+        let Some(panel) = self.renders.poll(&self.current_key(), self.is_small()) else { return };
         if panel == self.shown {
             self.navigation.restore_offset = self.navigation.pending_offset.take();
         }
@@ -1028,7 +1044,13 @@ impl App {
         [reference, shown].into_iter().find_map(|i| self.panels[i].not_text.as_deref())
     }
 
+    /// Whether the pair on screen is compared again without being asked.
     fn auto_renders(&self) -> bool {
+        let (a, b) = self.pair();
+        self.is_small() || self.renders.was_quick(self.panels[a].id(), self.panels[b].id())
+    }
+
+    fn is_small(&self) -> bool {
         self.pair_bytes() <= AUTO_RENDER_BYTES
     }
 
@@ -2408,29 +2430,27 @@ impl App {
         for i in reloads.changed {
             self.touch_panel(i);
         }
-        let settled = |at: &mut Option<Instant>, wait: Duration| -> bool {
-            match *at {
-                Some(t) if t.elapsed() >= wait => {
-                    *at = None;
-                    true
-                }
-                Some(_) => false,
-                None => true,
+        // Ask only for what is left of a wait. Other frames are drawn during it,
+        // and egui wakes the window a frame early, so asking for the whole of it
+        // each time would make it up to twice as long.
+        let now = self.now;
+        let settled = |since: &mut Option<f64>, wait: Duration| -> bool {
+            let Some(at) = *since else { return true };
+            let rest = wait.saturating_sub(Duration::try_from_secs_f64(now - at).unwrap_or_default());
+            if rest.is_zero() {
+                *since = None;
+            } else {
+                ctx.request_repaint_after(rest);
             }
+            rest.is_zero()
         };
         let edit_wait = edit_debounce(self.pair_bytes());
         let resized = settled(&mut self.pending_resize, RESIZE_DEBOUNCE);
         let typed = settled(&mut self.pending_edit, edit_wait);
-        if !resized {
-            ctx.request_repaint_after(RESIZE_DEBOUNCE);
-        }
-        if !typed {
-            ctx.request_repaint_after(edit_wait);
-        }
         // Every other change -- a toggle, a tab, a theme -- takes effect on its
-        // own. Only the two streams above wait, and only a big pair waits for
-        // the user to ask, since delta can take seconds per megabyte of it.
-        if self.renders.requested || should_auto_render(resized, typed, self.pair_bytes()) {
+        // own. Only the two streams above wait, and only a big pair that may be
+        // slow waits for the user to ask.
+        if self.renders.requested || (resized && typed && self.auto_renders()) {
             self.schedule(ctx);
         }
     }
@@ -2444,10 +2464,6 @@ fn moved_cursor(current: usize, len: usize, direction: isize) -> usize {
     } else {
         (current + 1) % len
     }
-}
-
-fn should_auto_render(resize_settled: bool, edit_settled: bool, pair_bytes: usize) -> bool {
-    resize_settled && edit_settled && pair_bytes <= AUTO_RENDER_BYTES
 }
 
 /// How far a panel editor's first text row sits below the top of its viewport:
@@ -2592,6 +2608,13 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         let ours = self.persisted();
+        // eframe asks every 30 seconds, and a save holds up the frame while the
+        // file is replaced on the disk.
+        if ours == self.last_saved {
+            // Also after a save that failed, if the change was taken back since.
+            self.messages.settle(&About::Preferences);
+            return;
+        }
         if let Some(file) = &self.settings_file {
             if let Err(error) = ours.save_to(file, &self.last_saved) {
                 let text = format!("Could not save preferences to {}: {error}", file.display());
@@ -2618,6 +2641,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
+        self.now = ctx.input(|input| input.time);
         self.sync_appearance(ctx);
         if !self.show_settings && self.preferences.commit_ignore() {
             self.touch();

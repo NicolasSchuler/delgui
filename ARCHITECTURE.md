@@ -25,7 +25,7 @@ crates/delgui-core  (zero GUI, serde, or CLI dependencies)
 
 crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
   Composition root & CLI:
-    main         CLI dispatch, delta/git startup check, exit status, settings/fonts/theme/hotkey/menu wiring
+    main         CLI dispatch, delta/git startup checks, exit status, settings/fonts/theme/hotkey/menu wiring
     cli          OS-string argument parser (literal paths, --, --mergetool)
   Application state & coordination:
     app          frame loop, UI composition, scheduling, focus, close guards (delegates state and views)
@@ -85,7 +85,7 @@ Extend along these seams without modifying unrelated core logic:
 
 - **Single patch truth:** Core runs `git diff --no-index` once and outside every repository, pipes that exact patch to `delta`, and derives equality, Copy diff, and verified merge hunks from it. Merge mode pins zero context, exact matching, and Myers without indent heuristic on a copy of preferences.
 - **Immutable snapshots & cheap keys:** GUI sends `Panel::snapshot()` via `/dev/fd/N` pipes; `RenderKey` tracks `(DocumentId, revision)` + `Options::fingerprint()`. Only an exact fresh match authorizes Take or Copy; cancelled/late worker results never overwrite newer state.
-- **Sync UI vs. background workers:** Each comparison runs Git and delta on a worker with `Cancel` and bounded limits. The language list, a retry of the theme and gitconfig lists, and the font scan have workers without `Cancel`, and file events arrive on the watcher's thread. The rest runs on the UI thread and can hold it up: the delta and Git checks before the window opens, the theme and gitconfig lists in `App::new`, and every file read, reload and save. `render` keeps drawing cheap by shaping only the 192-row chunks near the viewport.
+- **Sync UI vs. background workers:** Each comparison runs Git and delta on a worker with `Cancel` and bounded limits. The language list, a retry of the theme and gitconfig lists, and the font scan have workers without `Cancel`, and file events arrive on the watcher's thread. The rest runs on the UI thread and can hold it up: every file read, reload and save. Before the window opens, `main` checks delta and Git and reads the theme and gitconfig lists, all four at the same time, and waits for them. `render` keeps drawing cheap by shaping only the 192-row chunks near the viewport.
 - **Validation & safety boundaries:** Enforce `MAX_PANEL_BYTES` / `MAX_TARGET_BYTES` at ingress, validate user fonts with `read-fonts` before `epaint`, write files atomically, protect Git `MERGED` targets in `MergeSession`, and run close/Quit guards in `App::logic` (handling hidden windows and macOS `terminate:`).
 
 Measured justifications and test-pinned edge cases live in [docs/design-constraints.md](docs/design-constraints.md) and [docs/research.md](docs/research.md).

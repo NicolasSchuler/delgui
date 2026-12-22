@@ -47,10 +47,13 @@ opt-level = 2
 # The profile that 'dist' will build with. Cargo already strips debuginfo on
 # release profiles by default (since Rust 1.77), and stating it explicitly
 # keeps the archive size policy clear while preserving function names in crash
-# backtraces.
+# backtraces. Optimizing the whole program as one unit makes it 29% smaller
+# (17.2 MB to 12.2 MB, and the archive 6.5 MB to 5.4 MB) for a slower build,
+# which only releases pay for.
 [profile.dist]
 inherits = "release"
-lto = "thin"
+lto = "fat"
+codegen-units = 1
 strip = "debuginfo"
 
 # The documentation convention (RFC 1574 and the API guidelines' C-DOC items),

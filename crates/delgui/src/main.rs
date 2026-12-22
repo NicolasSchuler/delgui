@@ -42,8 +42,10 @@ use std::io::IsTerminal as _;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use delgui_core::config::{self, DeltaConfig};
 use delgui_core::delta::{self, Delta, DeltaError};
 
+use app::Catalogs;
 use cli::{Command, Inputs};
 
 /// What `git config` needs to make delgui Git's diff and merge tool.
@@ -183,8 +185,8 @@ fn run() -> End {
     // same reason -- every render runs `git diff --no-index` before delta sees
     // anything -- so it is asked for here rather than discovered by a diff that
     // fails on every keystroke.
-    let delta = match Delta::discover().and_then(|delta| delta::require_git().map(|()| delta)) {
-        Ok(delta) => delta,
+    let (delta, catalogs) = match check_programs() {
+        Ok(found) => found,
         Err(error) => return End::CannotStart(error),
     };
 
@@ -223,6 +225,7 @@ fn run() -> End {
             }));
             Ok(Box::new(app::App::new(
                 delta,
+                catalogs,
                 settings,
                 app::Launch {
                     preload,
@@ -243,6 +246,40 @@ fn run() -> End {
         Ok(()) => End::Done { merged: resolved.map(|resolved| resolved.load(Ordering::Relaxed)) },
         Err(error) => End::NoWindow(error),
     }
+}
+
+/// Ask delta and Git everything the window has to know before it opens.
+fn check_programs() -> Result<(Delta, Catalogs), DeltaError> {
+    let path = Delta::locate();
+    side_by_side(
+        || Delta::discover_at(&path),
+        delta::require_git,
+        || Delta::syntax_themes_at(&path),
+        || config::discover(None),
+    )
+}
+
+/// Run the four checks at the same time. Each one starts a program and waits for
+/// it, and none of them needs to know what another found.
+///
+/// # Errors
+///
+/// What is wrong with delta, or else with Git, whichever was noticed first. The
+/// two lists can fail without keeping the window from opening.
+fn side_by_side(
+    delta: impl FnOnce() -> Result<Delta, DeltaError> + Send,
+    git: impl FnOnce() -> Result<(), DeltaError> + Send,
+    themes: impl FnOnce() -> Result<Vec<(String, bool)>, DeltaError> + Send,
+    config: impl FnOnce() -> Result<DeltaConfig, DeltaError> + Send,
+) -> Result<(Delta, Catalogs), DeltaError> {
+    std::thread::scope(|scope| {
+        let (delta, git, themes) = (scope.spawn(delta), scope.spawn(git), scope.spawn(themes));
+        let config = config();
+        let (delta, git, themes) = (delta.join().unwrap(), git.join().unwrap(), themes.join().unwrap());
+        let delta = delta?;
+        git?;
+        Ok((delta, Catalogs { themes, config }))
+    })
 }
 
 /// Say why, where someone is looking: always on stderr, and in a dialog for
@@ -267,8 +304,10 @@ fn explain_failed_start(error: &DeltaError) {
 
 #[cfg(test)]
 mod tests {
-    use super::End;
-    use delgui_core::delta::DeltaError;
+    use std::sync::{Condvar, Mutex, mpsc};
+    use std::time::Duration;
+
+    use super::*;
 
     /// Git stages the file on a zero exit, conflict markers and all. A closed
     /// window without a saved merge is a real answer, "not resolved".
@@ -284,6 +323,62 @@ mod tests {
             assert_eq!(end.status(), status);
         }
         assert_eq!(End::Done { merged: None }.status(), 0, "outside a merge, closing the window is no failure");
+    }
+
+    fn some_delta() -> Delta {
+        Delta { path: "delta".into(), version: (0, 18, 2), version_string: "delta 0.18.2".into() }
+    }
+
+    /// Each takes about as long as a program takes to start, so one after another
+    /// they would hold up the window four times.
+    #[test]
+    fn the_checks_before_the_window_opens_run_at_the_same_time() {
+        let (running, another) = (Mutex::new(0), Condvar::new());
+        let until_all_run = || {
+            let mut running = running.lock().unwrap();
+            *running += 1;
+            another.notify_all();
+            let wait = another.wait_timeout_while(running, Duration::from_secs(20), |running| *running < 4);
+            assert!(!wait.unwrap().1.timed_out(), "one check waited for another to finish");
+        };
+        let found = side_by_side(
+            || { until_all_run(); Ok(some_delta()) },
+            || { until_all_run(); Ok(()) },
+            || { until_all_run(); Ok(vec![("GitHub".into(), false)]) },
+            || { until_all_run(); Ok(DeltaConfig::default()) },
+        );
+        assert!(found.is_ok());
+    }
+
+    #[test]
+    fn a_problem_with_delta_is_reported_before_one_with_git() {
+        // Git's problem is known first.
+        let (git_failed, hears_of_it) = mpsc::channel();
+        let both = side_by_side(
+            move || { hears_of_it.recv().unwrap(); Err(DeltaError::NotFound) },
+            move || { git_failed.send(()).unwrap(); Err(DeltaError::GitNotFound) },
+            || Err(DeltaError::NotFound),
+            || Err(DeltaError::GitNotFound),
+        );
+        assert!(matches!(both, Err(DeltaError::NotFound)));
+
+        let git = side_by_side(
+            || Ok(some_delta()), || Err(DeltaError::GitNotFound), || Ok(Vec::new()), || Ok(DeltaConfig::default()),
+        );
+        assert!(matches!(git, Err(DeltaError::GitNotFound)));
+
+        let lists = side_by_side(
+            || Ok(some_delta()), || Ok(()), || Err(DeltaError::NotFound), || Err(DeltaError::GitNotFound),
+        );
+        assert!(lists.is_ok_and(|(_, lists)| lists.themes.is_err() && lists.config.is_err()));
+    }
+
+    #[test]
+    fn the_checks_ask_the_installed_programs() {
+        let (delta, catalogs) = check_programs().expect("this test requires `delta` and `git` on PATH");
+        assert_eq!(delta.path, Delta::discover().unwrap().path);
+        assert!(!catalogs.themes.unwrap().is_empty());
+        assert!(catalogs.config.is_ok());
     }
 
     /// A flag the parser accepts and `--help` never mentions is a flag nobody

@@ -42,7 +42,7 @@ git difftool main...HEAD    # changes on this branch since it diverged from main
 ```
 
 Git opens one window per changed file. **A** is the old version and **B** is the new one.
-Close the window to move to the next file. For a large pair, click **Compare**.
+Close the window to move to the next file. If a file is large, click **Compare** first.
 [Read and navigate a diff](comparing.md#reading-the-diff).
 
 Git normally prompts before each file. Use `git difftool -y` to skip the prompt for one

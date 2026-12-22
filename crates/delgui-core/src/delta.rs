@@ -230,7 +230,13 @@ impl Delta {
     /// As [`Delta::discover_at`]; [`DeltaError::NotFound`] means that no folder
     /// has it.
     pub fn discover() -> Result<Self, DeltaError> {
-        Self::discover_at(&Folders::of_this_process().find("delta"))
+        Self::discover_at(&Self::locate())
+    }
+
+    /// The program that [`Delta::discover`] asks, for asking it something else at
+    /// the same time.
+    pub fn locate() -> PathBuf {
+        Folders::of_this_process().find("delta")
     }
 
     /// Probe the delta at `path` and check it against [`MINIMUM_VERSION`].
@@ -274,7 +280,18 @@ impl Delta {
     /// Returns [`DeltaError`] if the command fails, exceeds [`PROCESS_LIMITS`]
     /// or prints an unrecognized listing.
     pub fn syntax_themes(&self) -> Result<Vec<(String, bool)>, DeltaError> {
-        let output = probe_delta(&self.path, &["--no-gitconfig", "--list-syntax-themes"])?;
+        Self::syntax_themes_at(&self.path)
+    }
+
+    /// List the syntax themes of the delta at `path`, whose version may still be
+    /// unknown.
+    ///
+    /// # Errors
+    ///
+    /// As [`Delta::syntax_themes`], and [`DeltaError::NotFound`] if there is
+    /// no program at `path`.
+    pub fn syntax_themes_at(path: &Path) -> Result<Vec<(String, bool)>, DeltaError> {
+        let output = probe_delta(path, &["--no-gitconfig", "--list-syntax-themes"])?;
         let listing = String::from_utf8_lossy(&output);
         let themes = listing
             .lines()

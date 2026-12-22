@@ -71,8 +71,8 @@ pub(super) enum About {
 
 impl About {
     /// Whether the same words come back by themselves: delta repeats a warning
-    /// with every comparison, and the preferences are saved twice a minute. Once
-    /// closed, they stay closed.
+    /// with every comparison, and preferences that could not be saved are tried
+    /// again twice a minute. Once closed, they stay closed.
     fn repeats(&self) -> bool {
         matches!(self, Self::Delta | Self::Preferences)
     }

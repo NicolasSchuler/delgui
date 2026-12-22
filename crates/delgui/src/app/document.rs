@@ -10,13 +10,35 @@ use delgui_core::{Input, language};
 use super::files::{matches_snapshot, same_entry};
 use super::{ReadFailure, SavedFileStamp, read_panel_text, saved_file_stamp};
 
+/// What a panel was filled with: one paste, or one file however often it is read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct SourceId(u64);
+
+/// One text in a panel, through all its edits. Reading a file again gives a new
+/// one, so that undo and the previous diff end with the text they belong to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(super) struct DocumentId(u64);
+pub(super) struct DocumentId {
+    source: SourceId,
+    reading: u64,
+}
 
 impl DocumentId {
     fn new() -> Self {
+        let reading = Self::next();
+        Self { source: SourceId(reading), reading }
+    }
+
+    fn read_again(self) -> Self {
+        Self { reading: Self::next(), ..self }
+    }
+
+    fn next() -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(super) fn source(self) -> SourceId {
+        self.source
     }
 }
 
@@ -370,7 +392,7 @@ impl Panel {
         // that case, but never let undo restore a version we discarded.
         let replaced = self.edited || self.text != text;
         if replaced {
-            self.id = DocumentId::new();
+            self.id = self.id.read_again();
             self.text = text;
             self.resniff();
         }
