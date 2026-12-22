@@ -97,7 +97,7 @@ fn describe_action(action: Action) -> &'static str {
         Action::Find => "Searches [visible diff text](comparing.md#finding-text) with case-sensitive matching.",
         Action::NextMatch => "Also Return in Find. Wraps at the end.",
         Action::PreviousMatch => "Also Shift+Return in Find. Wraps at the start.",
-        Action::NextChange => "Use **Changes only** to separate [nearby changes](comparing.md#moving-between-differences).",
+        Action::NextChange => "Use **Differences only** to stop at [each one](comparing.md#moving-between-differences).",
         Action::PreviousChange => "",
         Action::AddPanel => "Adds an empty panel up to the [limit](#limits).",
         Action::RemovePanel => "Asks first if it holds unsaved text.",
@@ -120,16 +120,16 @@ fn describe_action(action: Action) -> &'static str {
 fn describe_context(context: Context) -> &'static str {
     match context {
         Context::Tight => {
-            "Only the changed lines, so each independent change is its own difference."
+            "Only the lines that differ, so Previous and Next stop at every difference."
         }
-        Context::Normal => "Unchanged lines around each change, as many as Git shows by default.",
-        Context::Whole => "The entire file, with the changes marked.",
+        Context::Normal => "Unchanged lines around each difference, as many as Git shows by default.",
+        Context::Whole => "The entire file, with the differences marked.",
     }
 }
 
 fn describe_whitespace(whitespace: Whitespace) -> (&'static str, &'static str) {
     match whitespace {
-        Whitespace::Exact => ("Exact", "Every space is a difference. Git's default."),
+        Whitespace::Exact => ("Exact", "Every difference in whitespace counts. Git's default."),
         Whitespace::Amount => (
             "Ignore amount",
             "Changed indentation and trailing spaces are not differences, but space added where there was none still is. Git's `-b` (`--ignore-space-change`).",
@@ -145,11 +145,11 @@ fn describe_granularity(granularity: Granularity) -> (&'static str, &'static str
     match granularity {
         Granularity::Character => (
             "Characters",
-            "Only the characters that actually differ are picked out, because a one-character change is the one a reader is most likely to miss. delta's `--word-diff-regex=.`.",
+            "Only the characters that actually differ are picked out, because a difference of one character is the one a reader is most likely to miss. delta's `--word-diff-regex=.`.",
         ),
         Granularity::Word => (
             "Words",
-            "A changed word is marked whole. delta's own default, `--word-diff-regex=\\w+`.",
+            "A word that differs is marked whole. delta's default, `--word-diff-regex=\\w+`.",
         ),
         Granularity::Line => (
             "Whole lines",
@@ -221,7 +221,7 @@ fn describe_error(error: &DeltaError) -> (&'static str, &'static str) {
         ),
         DeltaError::TimedOut { .. } => (
             "delta or Git takes longer than its [timeout](#limits)",
-            "The render is stopped and reported, suggesting Changes only or smaller inputs.",
+            "The render is stopped and reported, suggesting Differences only or smaller inputs.",
         ),
         DeltaError::OutputTooLarge { .. } => (
             "delta or Git produces more output than its [cap](#limits)",
@@ -389,8 +389,10 @@ pub fn reference() -> String {
          A **panel** holds editable text. You start with two panels and can have up to {}. \
          Choose a **baseline** by clicking its letter. Each other panel is a **candidate**. \
          A **comparison** shows the baseline against one candidate.\n\n\
-         A **difference** is one block of changes, called a *hunk* in Git. \
-         [Show](#differences) controls how much unchanged text surrounds each change.\n\n\
+         A **difference** is a run of lines in which the two texts are not the same. \
+         [Show](#differences) controls how much unchanged text surrounds each one. With text \
+         around them, differences close to each other join into one **block**, called a \
+         *hunk* in Git.\n\n\
          **Combine…** creates a **result** panel and makes it the baseline. A **take** \
          copies one difference from the selected candidate into the result. \
          [Try it with two snippets](guide.md#keep-only-the-longer-timeout).\n\n",
@@ -527,7 +529,7 @@ pub fn reference() -> String {
          one-click switch to match, rather than leaving a light diff on dark chrome. |\n",
         match syntax_theme {
             Some(t) => format!("{t} by default"),
-            None => "by default from your gitconfig, or delta's own default when gitconfig is \
+            None => "by default from your gitconfig, or delta's default when gitconfig is \
                      off"
                 .into(),
         }
@@ -560,8 +562,8 @@ pub fn reference() -> String {
     }
     let _ = writeln!(
         d,
-        "| Ignore blank lines | {} | A change that only adds or removes blank lines is not a \
-         difference. Git's `--ignore-blank-lines`. |",
+        "| Ignore blank lines | {} | A difference made up of blank lines alone does not count. \
+         Git's `--ignore-blank-lines`. |",
         by_default(ignore_blank_lines)
     );
     let _ = writeln!(
@@ -573,8 +575,8 @@ pub fn reference() -> String {
     );
     let _ = writeln!(
         d,
-        "| Ignore lines matching | a regular expression; {} by default | A change whose lines \
-         all match, such as a timestamp or a build number, is not a difference. Applied when you \
+        "| Ignore lines matching | a regular expression; {} by default | A difference whose lines \
+         all match, such as a timestamp or a build number, does not count. Applied when you \
          press Return or leave the field. Git's `--ignore-matching-lines`. |\n",
         if ignore_matching.is_empty() {
             "empty"
@@ -583,7 +585,7 @@ pub fn reference() -> String {
         }
     );
     d.push_str(
-        "While a result is being built, all of these except Show are off and Show is Changes \
+        "While a result is being built, all of these except Show are off and Show is Differences \
          only: a take copies a difference's lines exactly, so nothing may be left out of one. \
          Your settings are untouched; see [Forced while building a \
          result](#forced-while-building-a-result).\n\n",
@@ -605,7 +607,7 @@ pub fn reference() -> String {
     let _ = writeln!(
         d,
         "| Use my `[delta]` gitconfig | {} | On: your gitconfig's `[delta]` settings and \
-         `DELTA_FEATURES` apply, as in your terminal. Off: delta's own defaults, and a diff that \
+         `DELTA_FEATURES` apply, as in your terminal. Off: delta's defaults, and a diff that \
          does not depend on your gitconfig or on the folder delgui was started in. |",
         by_default(inherit_gitconfig)
     );
@@ -971,7 +973,7 @@ pub fn reference() -> String {
          In a dark window with default settings, the pipeline has this shape.\n\n\
          ```text\n{}\n```\n\n\
          A and B reach Git through pipes (`/dev/fd/N`). delgui pipes the patch to delta \
-         and uses the same patch for navigation and taking changes. Git exiting 1 with a patch \
+         and uses the same patch for navigation and taking differences. Git exiting 1 with a patch \
          means the inputs differ. The [design research](https://github.com/NicolasSchuler/delgui/blob/main/docs/research.md) \
          compares this output with delta’s two-file mode.\n\n",
         pipeline(&o)
@@ -984,13 +986,13 @@ pub fn reference() -> String {
     d.push_str("| `-O/dev/null` | Two texts have no order. Without this, Git stops when it cannot find the file that `diff.orderFile` names. |\n");
     let _ = writeln!(
         d,
-        "| `--unified={default_context}` | The Show setting: {} for Changes only, {} for Some \
+        "| `--unified={default_context}` | The Show setting: {} for Differences only, {} for Some \
          context, and {} for Whole file, which covers any file the panel size limit admits. |",
         Context::Tight.lines(),
         Context::Normal.lines(),
         Context::Whole.lines()
     );
-    d.push_str("| `--inter-hunk-context=0` | Keeps separate changes independently selectable in Changes only and while building a result. |\n");
+    d.push_str("| `--inter-hunk-context=0` | Keeps neighbouring differences apart in Differences only and while building a result. |\n");
     d.push_str("| `--ignore-space-change`, `--ignore-all-space`, `--ignore-blank-lines`, `--ignore-cr-at-eol`, `--ignore-matching-lines=PATTERN` | The Differences settings, each only when on. They reach Git's diff step and never delta. The pattern is one argument, so a leading dash stays part of it. |\n");
     d.push_str("| `--paging=never` | There is no pager. |\n");
     let _ = writeln!(
@@ -1010,7 +1012,7 @@ pub fn reference() -> String {
     );
     d.push_str("| `--hunk-header-style=line-number` | Passed while Hunk headers is off. delgui needs one row to find per difference, so delta draws the smallest header it can and delgui removes it before drawing; the result matches `--hunk-header-style=omit` exactly. With Hunk headers on, no style is passed and delta draws its own header, or your gitconfig's. |\n");
     d.push_str("| `--hunk-header-decoration-style=none` | Passed with the style above, so the header row being removed carries no box or rule. |\n");
-    let _ = writeln!(d, "| `--hunk-label={HUNK_LABEL}` | One marked row per difference, so the app can say where each one was drawn. If the patch contains the marker, delgui leaves the original content intact and disables hunk actions. Otherwise Previous change, Next change and the \"n of m\" counter need it too. The marks are taken back out before drawing. With Hunk headers on, the kept header's decoration comes out as wide as the label made it. |");
+    let _ = writeln!(d, "| `--hunk-label={HUNK_LABEL}` | One marked row per difference, so the app can say where each one was drawn. If the patch contains the marker, delgui leaves the original content intact and disables hunk actions. Otherwise Previous difference, Next difference and the \"n of m\" counter need it too. The marks are taken back out before drawing. With Hunk headers on, the kept header's decoration comes out as wide as the label made it. |");
     let _ = writeln!(
         d,
         "| {} or {} | The window's theme: Light, Dark, or under System whichever the OS \
@@ -1032,7 +1034,7 @@ pub fn reference() -> String {
     let _ = writeln!(
         d,
         "| Show | {} ({} lines) | At Git's default of three, a thirteen-line file with four \
-         independent changes comes back as a *single* hunk — one button for the whole file. |",
+         separate differences comes back as a *single* hunk — one button for the whole file. |",
         Context::Tight.label(),
         Context::Tight.lines()
     );
@@ -1683,7 +1685,7 @@ mod tests {
             window.step();
         }
         click(&mut window, on_the_page("Compare"));
-        for count in ["1 of 1", "2 changes in 1 block"].map(on_the_page) {
+        for count in ["1 of 1", "2 differences in 1 block"].map(on_the_page) {
             wait_for(&mut window, |text| text == count);
         }
 

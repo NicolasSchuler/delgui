@@ -13,7 +13,7 @@ printf '# generated 2026-11-25T08:15:07Z\r\nbuild=4131\r\nhost=alpha\r\n\r\n\r\n
 delgui "$noise_dir/monday.conf" "$noise_dir/tuesday.conf"
 ```
 
-Note your current preferences so you can restore them. In **Settings → differences**, start with **Changes only**, **Exact** whitespace, both ignore checkboxes off and an empty **Ignore lines matching** field.
+Note your current preferences so you can restore them. In **Settings → differences**, start with **Differences only**, **Exact** whitespace, both ignore checkboxes off and an empty **Ignore lines matching** field.
 
 ## Walkthrough
 

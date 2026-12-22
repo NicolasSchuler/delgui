@@ -97,7 +97,7 @@ pub(super) fn render_job(
 ///
 /// A timeout is the one failure the user can do something about from inside
 /// the app, so it says what. delta's time follows the patch, and context is
-/// most of a patch that differs sparsely: "Changes only" took two 4 MB panels
+/// most of a patch that differs sparsely: "Differences only" took two 4 MB panels
 /// with 5% of lines changed from 3.2 s at whole-file context to 0.4 s, and a
 /// pair with two thirds changed from 4.2 s to 2.7 s (research.md §20).
 pub(super) fn describe_render_failure(error: &DeltaError) -> String {

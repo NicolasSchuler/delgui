@@ -184,7 +184,7 @@ fn taking_the_first_hunk_repeatedly_converges_on_the_candidate() {
 }
 
 /// Every render is marked now, not only the ones a result is being built from,
-/// because that is where Previous/Next change gets its list of differences. This
+/// because that is where Previous/Next difference gets its list of differences. This
 /// is what makes that free: with the marked rows taken back out, what is left is
 /// exactly what `--hunk-header-style=omit` would have drawn.
 ///

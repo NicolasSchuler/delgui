@@ -93,7 +93,7 @@ comparison fell from 41.6 ms to 0.31 ms. This excludes the debounce interval.
   before adopting a change.
 
 Delta dominated a comparison of two 450 KB Rust inputs at 160 columns.
-With 5% of lines changed, choosing **Changes only** reduced median comparison
+With 5% of lines changed, choosing **Differences only** reduced median comparison
 time from 277 to 124 ms. With two thirds changed it had little effect.
 Preserve the user's chosen context and avoid redundant jobs first. Report
 component savings separately from end-to-end results.

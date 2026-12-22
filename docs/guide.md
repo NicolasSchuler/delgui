@@ -27,7 +27,7 @@ log_level=info
 ```
 
 Click **Compare**. The timeout increases from 30 to 45 seconds and the retry limit from 2 to 5.
-The changes are close together, so the counter reads **1 of 1** and **2 changes in 1 block**.
+The differences are close together, so the counter reads **1 of 1** and **2 differences in 1 block**.
 
 ## Keep only the longer timeout
 
@@ -50,7 +50,7 @@ In the **result** panel, choose **Copy** for the clipboard or **Save…** to cre
 ## A five-minute tour
 
 To try the same controls on files, [open the two example Rust files](comparing.md#try-the-example-files).
-You’ll see how to step through four changes, find a name and swap the two sides.
+You’ll see how to step through four differences, find a name and swap the two sides.
 
 ## Where next?
 

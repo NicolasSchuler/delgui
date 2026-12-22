@@ -526,7 +526,7 @@ fn a_folder_is_refused_without_opening_it_and_says_what_is_compared() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Previous/Next change and the "n of m" counter are driven by
+/// Previous/Next difference and the "n of m" counter are driven by
 /// `Cached::hunks`, which used to be filled only while merging -- so in a
 /// plain comparison, which is what the app mostly is, the controls never
 /// appeared and nothing said how many differences there were.
@@ -677,12 +677,12 @@ fn whole_file_view_says_how_many_changes_its_one_block_holds() {
     let whole = strip(&mut app, Context::Whole);
     let cached = app.shown_diff().unwrap();
     assert_eq!((cached.hunks.len(), cached.changes), (1, 3));
-    assert!(whole.iter().any(|text| text == "3 changes in 1 block"), "{whole:?}");
+    assert!(whole.iter().any(|text| text == "3 differences in 1 block"), "{whole:?}");
 
     let tight = strip(&mut app, Context::Tight);
     let cached = app.shown_diff().unwrap();
     assert_eq!((cached.hunks.len(), cached.changes), (3, 3));
-    assert!(!tight.iter().any(|text| text.contains("changes in")), "{tight:?}");
+    assert!(!tight.iter().any(|text| text.contains("differences in")), "{tight:?}");
 }
 
 /// In a panel opened from a file, the override field kept the first

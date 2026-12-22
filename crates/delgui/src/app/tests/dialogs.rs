@@ -1,3 +1,7 @@
+use egui::Modifiers;
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
+
+use super::window::{Window, click, drop_on, file, open, plain, press, rectangles, request_close, settle, texts, type_into};
 use super::*;
 
 #[test]
@@ -515,6 +519,204 @@ fn long_help_rows_and_the_capture_notice_wrap_inside_the_overlay() {
                 "at {ui_pt} pt a row at {:?} overlaps the one above at {:?}",
                 pair[1].y_range(), pair[0].y_range(),
             );
+        }
+    }
+}
+
+/// How a button of a dialog is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Drawn {
+    Blue,
+    /// Red words without a frame.
+    Red,
+    /// Plain words without a frame.
+    Quiet,
+    /// A grey button with a border.
+    Framed,
+}
+
+/// The control that has the keyboard: its name and place.
+fn focused(window: &Window) -> (String, egui::Rect) {
+    let node = window.query_by(|node| node.is_focused()).expect("something has the keyboard");
+    (node.accesskit_node().label().unwrap_or_default(), node.rect())
+}
+
+/// The buttons of the open dialog in the order Tab reaches them, ending with the one
+/// that has the keyboard now. Tab stays inside a dialog, so these are all of them.
+fn dialog_buttons(window: &mut Window) -> Vec<(String, Drawn)> {
+    let t = Tokens::dark();
+    let start = focused(window);
+    let mut buttons = Vec::new();
+    while buttons.last() != Some(&start) {
+        assert!(buttons.len() < 9, "Tab never came back to {start:?}: {buttons:?}");
+        press(window, Modifiers::NONE, Key::Tab);
+        buttons.push(focused(window));
+    }
+    assert!(buttons.is_sorted_by_key(|(_, rect)| (rect.top(), rect.left())), "Tab goes from left to right: {buttons:?}");
+    let (frames, words) = (rectangles(window), texts(window));
+    buttons.into_iter().map(|(name, button)| {
+        let is_its_frame = |rect: egui::Rect| (rect.min - button.min).length() < 2.0 && (rect.max - button.max).length() < 2.0;
+        let fill = frames.iter().rfind(|(_, shape)| is_its_frame(shape.rect)).map_or(egui::Color32::TRANSPARENT, |(_, shape)| shape.fill);
+        let colour = words.iter().rfind(|text| button.contains(text.row.center())).expect("a button says something").colour;
+        let drawn = if (fill, colour) == (t.accent_solid, t.on_accent) {
+            Drawn::Blue
+        } else if fill.a() == 0 && colour == t.danger {
+            Drawn::Red
+        } else if fill.a() == 0 && colour == t.text_primary {
+            Drawn::Quiet
+        } else if [t.hover_fill, t.active_fill].contains(&fill) {
+            Drawn::Framed
+        } else {
+            panic!("{name:?} has the fill {fill:?} and words in {colour:?}");
+        };
+        (name, drawn)
+    }).collect()
+}
+
+/// Everything an answer could change: the texts, the files, and whether the window stays.
+fn work(window: &Window, dir: &Path) -> (Vec<String>, Vec<(PathBuf, String)>, bool) {
+    let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path())
+        .map(|path| (path.clone(), std::fs::read_to_string(path).unwrap())).collect();
+    files.sort();
+    (window.state().panels.iter().map(|panel| panel.text.clone()).collect(), files, window.state().closing)
+}
+
+/// Asks a question and leaves it, once with Return and once with Esc. The dialog has
+/// these buttons in this order, and opens with the keyboard on the last one.
+fn ask_and_leave(window: &mut Window, dir: &Path, question: impl Fn(&mut Window), expected: &[(&str, Drawn)]) {
+    for key in [Key::Enter, Key::Escape] {
+        question(window);
+        let before = work(window, dir);
+        let buttons = dialog_buttons(window);
+        assert_eq!(buttons.iter().map(|(name, drawn)| (name.as_str(), *drawn)).collect::<Vec<_>>(), expected);
+        press(window, Modifiers::NONE, key);
+        assert!(!window.state().modal_active(), "{key:?} did not leave {expected:?}");
+        assert!(work(window, dir) == before, "{key:?} at {expected:?} changed something");
+    }
+}
+
+const CANCEL: (&str, Drawn) = ("Cancel Esc", Drawn::Framed);
+const KEEP: (&str, Drawn) = ("Keep working Esc", Drawn::Framed);
+
+fn three_files(dir: &Path) -> Vec<PathBuf> {
+    vec![file(dir, "a.txt", "one\ntwo\n"), file(dir, "b.txt", "one\n2\n"), file(dir, "c.txt", "1\ntwo\n")]
+}
+
+fn choose(window: &mut Window, menu: &str, item: &str) {
+    click(window, menu);
+    click(window, item);
+}
+
+#[test]
+fn a_question_about_a_panel_recommends_nothing_and_is_left_unharmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut window = open(plain(), Launch { files: three_files(dir.path()), ..Launch::default() });
+    type_into(&mut window, "Panel B editor", "typed ");
+    settle(&mut window);
+    let new = file(dir.path(), "new.txt", "new\n");
+    ask_and_leave(&mut window, dir.path(), |w| drop_on(w, "Panel B editor", std::slice::from_ref(&new)), &[("Replace panel", Drawn::Red), CANCEL]);
+    for (item, verb) in [
+        ("Reload from disk", "Discard and reload"), ("Clear panel", "Clear panel"), ("Remove panel", "Remove panel"),
+    ] {
+        ask_and_leave(&mut window, dir.path(), |w| choose(w, "Panel B options", item), &[(verb, Drawn::Red), CANCEL]);
+    }
+    ask_and_leave(&mut window, dir.path(), request_close, &[("Discard and quit", Drawn::Red), KEEP]);
+    ask_and_leave(&mut window, dir.path(), |w| click(w, "Help"), &[("Close Esc", Drawn::Framed)]);
+}
+
+#[test]
+fn a_question_about_a_result_recommends_only_saving_it_and_is_left_unharmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut window = open(plain(), Launch { files: three_files(dir.path()), combine: true, ..Launch::default() });
+    click(&mut window, "Use B's version");
+    let save = keys::save_label();
+    ask_and_leave(&mut window, dir.path(), |w| choose(w, "Result options", "Start empty"),
+        &[("Save result, then continue", Drawn::Blue), ("Start over", Drawn::Red), CANCEL]);
+    ask_and_leave(&mut window, dir.path(), request_close,
+        &[(&format!("Save and quit {save}"), Drawn::Blue), ("Discard and quit", Drawn::Red), KEEP]);
+    // Another panel is lost whatever is done with the result, so saving does not quit.
+    type_into(&mut window, "Panel B editor", "typed ");
+    settle(&mut window);
+    ask_and_leave(&mut window, dir.path(), request_close,
+        &[(&format!("Save result {save}"), Drawn::Blue), ("Discard and quit", Drawn::Red), KEEP]);
+}
+
+#[test]
+fn a_question_about_a_git_merge_recommends_only_keeping_the_work_and_is_left_unharmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let merged = file(dir.path(), "merged.txt", "<<<<<<<\n");
+    let tool = MergeTool { merged: merged.clone(), resolved: Arc::default() };
+    let mut window = open(plain(), Launch { files: three_files(dir.path()), mergetool: Some(tool), ..Launch::default() });
+    let save = keys::save_label();
+    // A save of what the merge started from is more often a slip than a decision.
+    ask_and_leave(&mut window, dir.path(), |w| press(w, Modifiers::COMMAND, Key::S), &[("Save unchanged result", Drawn::Quiet), CANCEL]);
+    click(&mut window, "Use B's version");
+    let save_and_quit = format!("Save to Git target and quit {save}");
+    ask_and_leave(&mut window, dir.path(), request_close,
+        &[(&save_and_quit, Drawn::Blue), ("Quit unresolved", Drawn::Red), KEEP]);
+    press(&mut window, Modifiers::COMMAND, Key::S);
+    type_into(&mut window, "Result editor", "typed ");
+    settle(&mut window);
+    ask_and_leave(&mut window, dir.path(), request_close,
+        &[("Save disk copy…", Drawn::Quiet), (&save_and_quit, Drawn::Blue), ("Quit unresolved", Drawn::Red), KEEP]);
+    type_into(&mut window, "Panel B editor", "typed ");
+    settle(&mut window);
+    ask_and_leave(&mut window, dir.path(), request_close,
+        &[("Save disk copy…", Drawn::Quiet), (&format!("Save to Git target {save}"), Drawn::Blue), ("Discard and quit unresolved", Drawn::Red), KEEP]);
+    // The result cannot be saved over another program's change. That one can be kept.
+    std::fs::write(&merged, "changed by another program\n").unwrap();
+    ask_and_leave(&mut window, dir.path(), request_close,
+        &[("Save disk copy…", Drawn::Blue), ("Discard and quit unresolved", Drawn::Red), KEEP]);
+}
+
+/// How much room the buttons need depends on the font and on where they wrap, and is
+/// only known once they are drawn. The first frame has to be right all the same.
+#[test]
+fn a_dialog_stays_on_screen_and_in_place_from_its_first_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("a-long-folder-name-".repeat(12));
+    std::fs::create_dir(&folder).unwrap();
+    let merged = file(&folder, "merged.txt", "<<<<<<<\n");
+    let (mut app, _) = test_mergetool_app(&three_files(dir.path()), merged);
+    let result = app.result_panel().unwrap();
+    for text in ["saved\n", "not saved\n"] {
+        app.panels[result].text = text.into();
+        app.panels[result].dirty = true;
+        if text == "saved\n" {
+            assert!(app.save_result(SaveAction::Save));
+        }
+    }
+    app.panels[1].text.push_str("typed\n");
+    app.panels[1].edited = true;
+    let answers = ["Save disk copy…", "Save to Git target", "Discard and quit unresolved", "Keep working"];
+    let mut stays = |size: Vec2, ui_pt: f32, dialog: Dialog, name: &str, buttons: &[&str]| {
+        app.dialog = Some(dialog);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::fonts::test_definitions());
+        crate::theme::install(&ctx, ui_pt, 12.5);
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        let cards = [(); 3].map(|()| {
+            let mut output = ctx.run_ui(screen_input(screen), |_| {
+                app.quit_guard(&ctx);
+                app.help_modal(&ctx);
+            });
+            output.textures_delta.clear();
+            let update = output.platform_output.accesskit_update.expect("AccessKit tree update");
+            let card = labelled_bounds(&update, name).expect("the dialog");
+            assert!(screen.contains_rect(card), "at {ui_pt} pt {card:?} is not inside {screen:?}");
+            for label in buttons {
+                let button = labelled_bounds(&update, label).unwrap_or_else(|| panic!("no {label:?}"));
+                assert!(card.contains_rect(button), "at {ui_pt} pt {label:?} at {button:?} is not inside {card:?}");
+            }
+            card
+        });
+        assert!(cards.iter().all(|card| *card == cards[0]), "at {ui_pt} pt in {size:?} {name:?} moved: {cards:?}");
+    };
+    for size in [Vec2::new(720.0, 480.0), Vec2::new(1240.0, 860.0)] {
+        for ui_pt in [10.0, 13.0, 20.0] {
+            stays(size, ui_pt, Dialog::Quit { target_changed: false }, "Unresolved Git merge", &answers);
+            stays(size, ui_pt, Dialog::Help, "Keyboard and gestures", &["Close"]);
         }
     }
 }

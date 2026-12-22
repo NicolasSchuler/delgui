@@ -262,7 +262,7 @@ fn hero() {
     let images = [(ThemeChoice::Dark, "delgui.png"), (ThemeChoice::Light, "delgui-light.png")].map(
         |(theme, name)| {
             let mut harness = shoot(theme, Scene::Compare);
-            let note = harness.get_by_label("4 changes in 1 block").rect();
+            let note = harness.get_by_label("4 differences in 1 block").rect();
             assert_inside(note, Scene::Compare.window(), "the note the tour describes", "the window");
             (name, render(&mut harness))
         },

@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use egui::epaint::{ClippedPrimitive, ImageData, Mesh, Primitive, TextureId};
-use egui::{Context, FullOutput, TexturesDelta};
+use egui::{Context, FullOutput, Id, Rect, TexturesDelta};
 
 struct Texture {
     width: usize,
@@ -20,6 +20,12 @@ struct Texture {
 pub(super) struct Painter {
     textures: HashMap<TextureId, Texture>,
     freed: Vec<TextureId>,
+}
+
+/// Draw only this part of the window from now on and leave the rest black. The whole
+/// of a large window takes this painter half a second.
+pub(super) fn draw_only(ctx: &Context, part: Rect) {
+    ctx.data_mut(|data| data.insert_temp(Id::new("painted part"), part));
 }
 
 /// Triangle corners are placed in 1/256 of a pixel, so that whether a pixel is
@@ -55,7 +61,9 @@ impl egui_kittest::TestRenderer for Painter {
         let size = ctx.content_rect().size() * scale;
         let (width, height) = (size.x.round() as usize, size.y.round() as usize);
         let mut out = vec![0; width * height * 4];
+        let part = ctx.data(|data| data.get_temp(Id::new("painted part"))).unwrap_or(Rect::EVERYTHING);
         for ClippedPrimitive { clip_rect, primitive } in ctx.tessellate(output.shapes.clone(), scale) {
+            let clip_rect = clip_rect.intersect(part);
             let Primitive::Mesh(mesh) = primitive else { continue };
             let Some(texture) = self.textures.get(&mesh.texture_id) else { continue };
             let pixel = |point: f32, end: usize| ((point * scale).round().max(0.0) as usize).min(end);

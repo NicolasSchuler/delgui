@@ -367,8 +367,8 @@ out of the rendering:
   *Invalid value for width: "a" is not an integer*. `git diff --no-index -w … | delta` suppresses a
   whitespace-only change exactly as expected. Same for `--ignore-blank-lines`,
   `--ignore-cr-at-eol` and `--ignore-matching-lines`.
-- **Context width**, hence "changes only / some context / whole file".
-- **Hunk ranges**, hence Previous/Next change outside merge mode.
+- **Context width**, hence "differences only / some context / whole file".
+- **Hunk ranges**, hence Previous/Next difference outside merge mode.
 
 What it costs is one process spawn, not a second diff — delta was already shelling out to Git.
 
@@ -670,11 +670,11 @@ measured here.
   change — which is fine until two edits land on the same line. The result panel is a text field,
   so the answer for now is to take the difference and then type; a finer unit would mean deciding
   what a hunk is, which is the line this app does not cross.
-- **Stepping inside a Whole file block.** The counter says how many changes one block holds
-  ("3 changes in 1 block"), but Previous/Next move by Git's hunks, and **Whole file** view has
-  one. Stepping between the changes inside it would mean knowing where each was drawn: in the
-  two-column layout delta decides which rows a change occupies, and the app reads nothing back
-  out of the rendering beyond the one marked row per hunk (§17).
+- **Stepping inside a Whole file block.** The counter says how many differences one block holds
+  ("3 differences in 1 block"), but Previous/Next move by Git's hunks, and **Whole file** view
+  has one. Stepping between the differences inside it would mean knowing where each was drawn: in
+  the two-column layout delta decides which rows a difference occupies, and the app reads nothing
+  back out of the rendering beyond the one marked row per hunk (§17).
 - **cwd policy.** When a panel is bound to a file inside a repo with its own
   `[delta]` config, should delta run there? Currently `working_dir` is unset. `--mergetool` makes
   this sharper rather than answering it: Git launches the tool at the repo root, so the process

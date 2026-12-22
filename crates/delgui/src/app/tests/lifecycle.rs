@@ -85,7 +85,7 @@ fn a_close_request_while_the_window_is_hidden_is_held_and_brings_it_back() {
         let commands = &drawn.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(!commands.contains(&CancelClose) && !commands.contains(&Close), "{window:?}: {commands:?}");
         let texts = node_texts(&drawn.platform_output.accesskit_update.unwrap());
-        for label in ["Keep working", "Discard and quit"] {
+        for label in ["Keep working Esc", "Discard and quit"] {
             assert!(texts.iter().any(|text| text == label), "{window:?}: no {label} in {texts:?}");
         }
         assert!(asks_to_quit(&app) && !app.closing, "{window:?}");
@@ -133,7 +133,7 @@ fn a_visible_close_is_held_without_taking_focus() {
     assert_eq!(commands.iter().filter(|c| **c == CancelClose).count(), 1, "{commands:?}");
     assert!(!commands.contains(&Focus), "{commands:?}");
     let texts = node_texts(&drawn.platform_output.accesskit_update.unwrap());
-    assert_eq!(texts.iter().filter(|text| *text == "Keep working").count(), 1, "{texts:?}");
+    assert_eq!(texts.iter().filter(|text| *text == "Keep working Esc").count(), 1, "{texts:?}");
     assert!(asks_to_quit(&app) && !app.closing && !app.close_allowed);
     assert_eq!(app.panels[0].text, "pasted note\n");
 }

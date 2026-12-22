@@ -56,7 +56,7 @@ crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
   Test-only harnesses:
     docs         (#[cfg(test)]) generates & enforces docs/reference.md, <kbd> chords, GIT_SETUP
     app/showcase offscreen egui_kittest screenshot generator
-    app/tests/window   whole headless window, driven by accessible names (journeys, random_use)
+    app/tests/window   whole headless window, driven by accessible names (journeys, look, random_use)
     app/tests/painter  CPU painter for the tests that look at pixels
 ```
 

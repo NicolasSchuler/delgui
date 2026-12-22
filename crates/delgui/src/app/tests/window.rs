@@ -171,6 +171,60 @@ pub(super) fn file(dir: &Path, name: &str, contents: &str) -> PathBuf {
     path
 }
 
+/// Every filled or outlined rectangle that is drawn, with the area it may be drawn in.
+pub(super) fn rectangles(window: &Window) -> Vec<(egui::Rect, egui::epaint::RectShape)> {
+    fn collect(clip: egui::Rect, shape: &egui::Shape, all: &mut Vec<(egui::Rect, egui::epaint::RectShape)>) {
+        match shape {
+            egui::Shape::Rect(rect) => all.push((clip, rect.clone())),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(clip, shape, all)),
+            _ => {}
+        }
+    }
+    let mut all = Vec::new();
+    for clipped in &window.output().shapes {
+        collect(clipped.clip_rect, &clipped.shape, &mut all);
+    }
+    all
+}
+
+/// The first row of a drawn text.
+pub(super) struct Text {
+    pub(super) says: String,
+    pub(super) row: egui::Rect,
+    pub(super) baseline: f32,
+    pub(super) points: f32,
+    pub(super) colour: egui::Color32,
+}
+
+pub(super) fn texts(window: &Window) -> Vec<Text> {
+    fn collect(shape: &egui::Shape, all: &mut Vec<Text>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                let Some(row) = text.galley.rows.first() else { return };
+                // Symbols like ⌘ come from another face, which has a baseline of its own.
+                let Some(letter) = row.glyphs.iter().rev().find(|glyph| glyph.chr.is_alphanumeric()) else { return };
+                let format = &text.galley.job.sections[0].format;
+                // A text that names no colour of its own is painted in the control's.
+                let own = if format.color == egui::Color32::PLACEHOLDER { text.fallback_color } else { format.color };
+                all.push(Text {
+                    says: text.galley.text().into(),
+                    row: row.rect().translate(text.pos.to_vec2()),
+                    baseline: text.pos.y + row.pos.y + letter.pos.y,
+                    points: format.font_id.size,
+                    colour: text.override_text_color.unwrap_or(own),
+                });
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, all)),
+            _ => {}
+        }
+    }
+    let mut all = Vec::new();
+    for clipped in &window.output().shapes {
+        collect(&clipped.shape, &mut all);
+    }
+    all
+}
+
 /// Compare a drawn picture with the committed one of that name, and say what is
 /// different. `DELGUI_BLESS=1` replaces the committed one instead.
 ///

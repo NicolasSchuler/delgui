@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use egui::scroll_area::ScrollBarVisibility;
 use egui::{Align, Frame, Layout, Margin, RichText, Stroke, TextStyle, Vec2};
 
 use super::document::Panel;
@@ -42,8 +43,32 @@ pub(super) enum Then {
     Quit,
 }
 
+/// What a dialog's button does to the work the dialog asks about, which is all
+/// that decides how `Card` draws it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    /// Puts it somewhere safe. This is the blue button, and no other is.
+    Constructive,
+    /// Neither: nothing speaks for it or against it.
+    Neutral,
+    /// Throws it away.
+    Destructive,
+}
+
+struct Answer<'a, T> {
+    tone: Tone,
+    label: &'a str,
+    /// The chord that does the same, or nothing.
+    shortcut: &'a str,
+    choice: T,
+}
+
 /// The card every dialog is drawn on: a heading, a body that scrolls, and a
 /// footer whose buttons stay on screen at the supported 720×480 / 20 pt.
+///
+/// The footer is the same everywhere: the answers in the order given, then the
+/// way out, which has a frame and, as the dialog opens, the keyboard. Return and
+/// Esc are both that button, so neither can lose anything.
 struct Card<'a> {
     id: egui::Id,
     role: egui::accesskit::Role,
@@ -51,34 +76,32 @@ struct Card<'a> {
     name: &'a str,
     body_name: &'static str,
     heading: &'a str,
-    /// Height kept back from the body for the heading, the footer and the gaps.
-    /// Independent of the body, which is what keeps the footer in view.
-    reserved: f32,
     /// Take the whole height rather than only what the body needs.
     tall: bool,
+    /// What the button that changes nothing is called.
+    way_out: &'a str,
 }
 
-struct Shown<R> {
-    footer: R,
-    /// The control Return and Esc are safe on, which gets the focus.
-    safe_control: Option<egui::Id>,
-    /// Esc, or a press beside the card.
+struct Shown<T> {
+    choice: Option<T>,
+    /// The way out, which gets the focus.
+    way_out: egui::Id,
+    /// The way out was pressed, or Esc, or the mouse beside the card.
     dismissed: bool,
 }
 
 impl Card<'_> {
-    fn show<R>(
+    fn show<T: Copy>(
         self,
         ctx: &egui::Context,
         body: impl FnOnce(&mut egui::Ui, &Tokens),
-        footer: impl FnOnce(&mut egui::Ui, &Tokens, &mut Option<egui::Id>) -> R,
-    ) -> Shown<R> {
+        answers: &[Answer<'_, T>],
+    ) -> Shown<T> {
         let t = Tokens::of(ctx.theme());
         let content = ctx.content_rect().size();
         let width = (content.x - 64.0).clamp(280.0, 420.0);
         // Leave room for the frame outside the inner Ui.
         let height = (content.y - 112.0).clamp(180.0, 620.0);
-        let mut safe_control = None;
         let shown = egui::Modal::new(self.id)
             .frame(
                 Frame::new()
@@ -91,12 +114,24 @@ impl Card<'_> {
             .show(ctx, |ui| {
                 ui.set_width(width);
                 ui.set_max_height(height);
-                ui.label(RichText::new(self.heading).text_style(TextStyle::Heading));
+                let end = ui.cursor().top() + height;
+                ui.label(ui::heading(&t, self.heading));
                 ui.add_space(8.0);
+                // The body gets what the footer leaves, so that the buttons stay in
+                // view. What they take depends on the font and on how they wrap,
+                // and is known once they are drawn. Until then the body is short,
+                // without the scrollbar that would narrow its text the next time.
+                let footer_height = self.id.with("footer height");
+                let known = ctx.data(|data| data.get_temp::<f32>(footer_height));
+                let (room, bar) = match known {
+                    Some(footer) => (end - ui.cursor().top() - footer, ScrollBarVisibility::VisibleWhenNeeded),
+                    None => (0.0, ScrollBarVisibility::AlwaysHidden),
+                };
                 let details = egui::ScrollArea::vertical()
                     .id_salt("body")
                     .auto_shrink([false, !self.tall])
-                    .max_height((height - self.reserved).max(72.0))
+                    .scroll_bar_visibility(bar)
+                    .max_height(room.max(72.0))
                     .show(ui, |ui| {
                         let id = ui.unique_id();
                         // Named before its contents, which AccessKit needs to
@@ -106,8 +141,21 @@ impl Card<'_> {
                         id
                     });
                 App::mark_scroll_view(ctx, details.inner, self.body_name, Some(details.inner_rect));
+                let body_end = ui.min_rect().bottom();
                 ui.add_space(16.0);
-                footer(ui, &t, &mut safe_control)
+                let answered = self.footer(ui, &t, answers);
+                let footer = ui.min_rect().bottom() - body_end;
+                if known.is_none_or(|known| (known - footer).abs() > 0.5) {
+                    ctx.data_mut(|data| data.insert_temp(footer_height, footer));
+                    // Drawn again before anyone sees it. egui centres it by the
+                    // size it has now, so it takes its final size already.
+                    let hidden = (details.content_size.y - details.inner_rect.height()).max(0.0);
+                    let mut whole = ui.min_rect();
+                    whole.set_height((whole.height() + hidden).min(height));
+                    ui.expand_to_include_rect(whole);
+                    ctx.request_discard("the footer of a dialog was measured");
+                }
+                answered
             });
         ctx.accesskit_node_builder(shown.response.id, |node| {
             node.set_role(self.role);
@@ -120,7 +168,33 @@ impl Card<'_> {
                 y1: f64::from(shown.response.rect.bottom()),
             });
         });
-        Shown { dismissed: shown.should_close(), footer: shown.inner, safe_control }
+        let dismissed = shown.should_close();
+        let (choice, way_out) = shown.inner;
+        Shown { choice, dismissed: dismissed || way_out.clicked(), way_out: way_out.id }
+    }
+
+    fn footer<T: Copy>(&self, ui: &mut egui::Ui, t: &Tokens, answers: &[Answer<'_, T>]) -> (Option<T>, egui::Response) {
+        debug_assert!(answers.iter().filter(|answer| answer.tone == Tone::Constructive).count() < 2, "one recommendation");
+        // A dialog that asks nothing has only the way out, in the corner.
+        let row = if answers.is_empty() {
+            Layout::right_to_left(Align::Center)
+        } else {
+            Layout::left_to_right(Align::Center).with_main_wrap(true)
+        };
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), ui.spacing().interact_size.y), row, |ui| {
+            let mut choice = None;
+            for answer in answers {
+                let pressed = match answer.tone {
+                    Tone::Constructive => ui::primary(ui, t, answer.label, answer.shortcut, true),
+                    Tone::Neutral => ui::ghost(ui, answer.label).clicked(),
+                    Tone::Destructive => ui::discard(ui, t, answer.label),
+                };
+                if pressed {
+                    choice = Some(answer.choice);
+                }
+            }
+            (choice, ui::framed(ui, t, self.way_out, "Esc"))
+        }).inner
     }
 }
 
@@ -215,10 +289,9 @@ impl App {
         &mut self,
         ctx: &egui::Context,
         modal: egui::Id,
-        safe_control: Option<egui::Id>,
+        safe_control: egui::Id,
         restore_focus: Option<egui::Id>,
     ) {
-        let Some(safe_control) = safe_control else { return };
         if self.modal_focus.as_ref().is_some_and(|state| state.0 == modal) {
             return;
         }
@@ -302,21 +375,20 @@ impl App {
         if ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+        // Not the blue one: the question is here because this save is more often
+        // a slip than a decision.
+        let save = Answer { tone: Tone::Neutral, label: "Save unchanged result", shortcut: "", choice: () };
         let modal_id = egui::Id::new("save-unchanged-result");
         let shown = Card {
             id: modal_id, role: egui::accesskit::Role::AlertDialog,
             name: "Save unchanged result?", heading: "Save unchanged result?",
-            body_name: "Unchanged result details", reserved: 168.0, tall: false,
+            body_name: "Unchanged result details", tall: false, way_out: "Cancel",
         }.show(ctx, |ui, _| {
             ui.label("Nothing has been taken yet, and the result still matches its starting text. Saving to Git's target replaces the conflict with this unchanged text and marks it resolved.");
-        }, |ui, t, safe| ui.horizontal_wrapped(|ui| {
-            let confirm = ui::ghost(ui, "Save unchanged result").clicked();
-            *safe = Some(ui.next_auto_id());
-            (confirm, ui::primary(ui, t, "Cancel", "Esc", true))
-        }).inner);
-        let (confirm, cancel) = shown.footer;
-        self.enter_modal_focus(ctx, modal_id, shown.safe_control, None);
-        if confirm || cancel || shown.dismissed {
+        }, &[save]);
+        let confirm = shown.choice.is_some();
+        self.enter_modal_focus(ctx, modal_id, shown.way_out, None);
+        if confirm || shown.dismissed {
             let Some(Dialog::SaveUnchanged { then, .. }) = self.dialog.take() else { return };
             self.leave_modal_focus(ctx, modal_id);
             let saved = confirm && self.result_panel().is_some_and(|i| self.write_result_to(i, path, action));
@@ -377,29 +449,31 @@ impl App {
         let result_affected = self
             .result_panel()
             .is_some_and(|i| self.panels[i].dirty && affected.contains(&i));
+        #[derive(Clone, Copy)]
+        enum Choice { SaveFirst, Discard }
+        let mut answers = vec![Answer { tone: Tone::Destructive, label: verb, shortcut: "", choice: Choice::Discard }];
+        if result_affected {
+            let label = "Save result, then continue";
+            answers.insert(0, Answer { tone: Tone::Constructive, label, shortcut: "", choice: Choice::SaveFirst });
+        }
         let modal_id = egui::Id::new("destructive-confirmation");
         let shown = Card {
             id: modal_id, role: egui::accesskit::Role::AlertDialog, name: heading, heading,
-            // A wrapped two-row footer at the maximum interface font.
-            body_name: "Destructive action details", reserved: 168.0, tall: false,
+            body_name: "Destructive action details", tall: false, way_out: "Cancel",
         }.show(ctx, |ui, t| {
             ui.label(RichText::new(explanation).color(t.text_secondary));
             if !names.is_empty() {
                 ui.add_space(6.0);
                 ui.label(RichText::new(names).color(t.warning));
             }
-        }, |ui, t, safe| ui.horizontal_wrapped(|ui| {
-            let save_first = result_affected && ui::ghost(ui, "Save result, then continue").clicked();
-            let confirm = ui::ghost(ui, verb).clicked();
-            *safe = Some(ui.next_auto_id());
-            (save_first, confirm, ui::primary(ui, t, "Cancel", "Esc", true))
-        }).inner);
-        let (save_first, mut confirm, cancel) = shown.footer;
-        self.enter_modal_focus(ctx, modal_id, shown.safe_control, restore_focus);
-        if save_first && self.save_result(SaveAction::Save) {
-            confirm = true;
-        }
-        if (confirm || cancel || shown.dismissed) && let Some(Dialog::Discard { action, .. }) = self.dialog.take() {
+        }, &answers);
+        self.enter_modal_focus(ctx, modal_id, shown.way_out, restore_focus);
+        let confirm = match shown.choice {
+            Some(Choice::SaveFirst) => self.save_result(SaveAction::Save),
+            Some(Choice::Discard) => true,
+            None => false,
+        };
+        if (confirm || shown.dismissed) && let Some(Dialog::Discard { action, .. }) = self.dialog.take() {
             self.leave_modal_focus(ctx, modal_id);
             if confirm {
                 self.apply_destructive(action);
@@ -483,11 +557,39 @@ impl App {
         let target_changed = merge_unresolved && target_changed;
         let offer_disk_copy = merge_unresolved && (target_changed
             || self.mergetool.as_ref().is_some_and(MergeSession::has_written));
-        let mut discard = false;
-        let mut keep = false;
-        let mut save_and_quit = false;
-        let mut save_result = false;
-        let mut preserve_disk = false;
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Choice { DiskCopy, SaveAndQuit, Save, Discard }
+        let mut answers = Vec::new();
+        if offer_disk_copy {
+            // With Git's file changed under the prompt, this copy is what keeps
+            // that change, and saving the result is not on offer.
+            let tone = if target_changed { Tone::Constructive } else { Tone::Neutral };
+            answers.push(Answer { tone, label: "Save disk copy…", shortcut: "", choice: Choice::DiskCopy });
+        }
+        let save = if target_changed {
+            None
+        } else if merge_unresolved {
+            has_result.then_some(if other_unsaved {
+                ("Save to Git target", Choice::Save)
+            } else {
+                ("Save to Git target and quit", Choice::SaveAndQuit)
+            })
+        } else {
+            result.is_some().then_some(if other_unsaved {
+                ("Save result", Choice::Save)
+            } else {
+                ("Save and quit", Choice::SaveAndQuit)
+            })
+        };
+        if let Some((label, choice)) = save {
+            answers.push(Answer { tone: Tone::Constructive, label, shortcut: keys::save_label(), choice });
+        }
+        let discard = match (merge_unresolved, other_unsaved) {
+            (true, true) => "Discard and quit unresolved",
+            (true, false) => "Quit unresolved",
+            (false, _) => "Discard and quit",
+        };
+        answers.push(Answer { tone: Tone::Destructive, label: discard, shortcut: "", choice: Choice::Discard });
         let save_shortcut = ctx.input(|input| keys::pressed(input).contains(&Action::SaveResult));
         let (name, heading) = if merge_unresolved {
             ("Unresolved Git merge", "Git merge is not saved")
@@ -496,7 +598,7 @@ impl App {
         };
         let shown = Card {
             id: modal_id, role: egui::accesskit::Role::AlertDialog, name, heading,
-            body_name: "Unsaved work details", reserved: 168.0, tall: false,
+            body_name: "Unsaved work details", tall: false, way_out: "Keep working",
         }.show(ctx, |ui, t| {
             if merge_unresolved {
                 let target = self
@@ -549,62 +651,14 @@ impl App {
             if !names.is_empty() {
                 ui.label(RichText::new(names).color(t.warning));
             }
-        }, |ui, t, safe| {
-            ui.horizontal_wrapped(|ui| {
-            if offer_disk_copy {
-                preserve_disk = ui::ghost(ui, "Save disk copy…").clicked();
-            }
-            if !target_changed && merge_unresolved && !other_unsaved && has_result {
-                if ui::primary(
-                    ui,
-                    t,
-                    "Save to Git target and quit",
-                    keys::save_label(),
-                    true,
-                ) {
-                    save_and_quit = true;
-                }
-            } else if !target_changed && merge_unresolved && has_result {
-                if ui::primary(
-                    ui,
-                    t,
-                    "Save to Git target",
-                    keys::save_label(),
-                    true,
-                ) {
-                    save_result = true;
-                }
-            } else if !merge_unresolved && result.is_some() && !other_unsaved {
-                if ui::primary(ui, t, "Save and quit", keys::save_label(), true) {
-                    save_and_quit = true;
-                }
-            } else if !merge_unresolved && result.is_some() && ui::ghost(ui, "Save result").clicked() {
-                save_result = true;
-            }
-            if ui::ghost(
-                ui,
-                if merge_unresolved {
-                    if other_unsaved {
-                        "Discard and quit unresolved"
-                    } else {
-                        "Quit unresolved"
-                    }
-                } else {
-                    "Discard and quit"
-                },
-            )
-            .clicked()
-            {
-                discard = true;
-            }
-            *safe = Some(ui.next_auto_id());
-            if ui::ghost(ui, "Keep working").clicked() {
-                keep = true;
-            }
-            });
-        });
-        self.enter_modal_focus(ctx, modal_id, shown.safe_control, None);
-        if preserve_disk && let Some(session) = &self.mergetool {
+        }, &answers);
+        let choice = match save {
+            Some((_, choice)) if save_shortcut => Some(choice),
+            _ => shown.choice,
+        };
+        let mut keep = shown.dismissed;
+        self.enter_modal_focus(ctx, modal_id, shown.way_out, None);
+        if choice == Some(Choice::DiskCopy) && let Some(session) = &self.mergetool {
             let name = tagged_file_name(&session.merged, "on-disk");
             let folder = session
                 .merged
@@ -628,22 +682,15 @@ impl App {
                 keep = true;
             }
         }
-        if save_shortcut && !target_changed {
-            if has_result && !other_unsaved && (merge_unresolved || result.is_some())
-            {
-                save_and_quit = true;
-            } else if has_result && (merge_unresolved || result.is_some()) {
-                save_result = true;
-            }
-        }
-        if (save_result || save_and_quit) && !self.save_result(SaveAction::Save) {
+        let save_and_quit = choice == Some(Choice::SaveAndQuit);
+        if (save_and_quit || choice == Some(Choice::Save)) && !self.save_result(SaveAction::Save) {
             match &mut self.dialog {
                 Some(Dialog::SaveUnchanged { then, .. }) if save_and_quit => *then = Then::Quit,
                 Some(Dialog::SaveUnchanged { .. }) => {}
                 // The file can change while the prompt is up, too.
                 _ => self.ask_to_quit(),
             }
-        } else if save_and_quit || discard {
+        } else if save_and_quit || choice == Some(Choice::Discard) {
             self.dialog = None;
             self.close(ctx);
         }
@@ -652,7 +699,7 @@ impl App {
         // from inside a frame, and guessing "the answer" drops the request: the
         // prompt it reopened is closed again in the same pass, so the window
         // neither closes nor asks. Leaving the prompt up costs one more click.
-        if (keep || shown.dismissed) && !close_requested && matches!(self.dialog, Some(Dialog::Quit { .. })) {
+        if keep && !close_requested && matches!(self.dialog, Some(Dialog::Quit { .. })) {
             self.dialog = None;
         }
         if self.dialog.is_none() {
@@ -670,8 +717,8 @@ impl App {
         let shown = Card {
             id: modal_id, role: egui::accesskit::Role::Dialog,
             name: "Keyboard and gestures", heading: "Keyboard & gestures",
-            body_name: "Keyboard shortcuts", reserved: 92.0, tall: true,
-        }.show(ctx, |ui, t| {
+            body_name: "Keyboard shortcuts", tall: true, way_out: "Close",
+        }.show::<()>(ctx, |ui, t| {
             // The body scrolls one way only, so its contents are as wide as the
             // overlay and a long description wraps inside it. This was a two-way
             // scroll area around a `Grid`, neither of which wraps: the baseline
@@ -708,7 +755,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.set_min_height(22.0);
                         ui.allocate_space(Vec2::new(chord_width, 0.0));
-                        ui.label(ui::micro(row.group).color(t.text_muted));
+                        ui.label(ui::micro(ui, row.group).color(t.text_muted));
                     });
                 }
                 ui.horizontal(|ui| {
@@ -737,14 +784,9 @@ impl App {
                 };
                 ui.add(egui::Label::new(ui::small(message).color(t.text_muted)).wrap());
             }
-        }, |ui, t, safe| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                *safe = Some(ui.next_auto_id());
-                ui::primary(ui, t, "Close", "Esc", true)
-            }).inner
-        });
-        self.enter_modal_focus(ctx, modal_id, shown.safe_control, None);
-        if shown.footer || shown.dismissed {
+        }, &[]);
+        self.enter_modal_focus(ctx, modal_id, shown.way_out, None);
+        if shown.dismissed {
             self.dialog = None;
             self.leave_modal_focus(ctx, modal_id);
         }

@@ -82,10 +82,10 @@ Differences › **Ignore lines matching**. Fix the value, then press **Compare**
 
 ## delta did not finish within … seconds
 
-The banner goes on: "delta's time grows with how much it has to draw: choose Changes only in
+The banner goes on: "delta's time grows with how much it has to draw: choose Differences only in
 Settings to leave out the unchanged lines, or compare smaller inputs." Larger input gets more time
 ([Limits](reference.md#limits)), but a big pair that differs a lot, shown with context or whole,
-can still run out. Set Settings › Differences › **Show** to **Changes only**, or compare smaller
+can still run out. Set Settings › Differences › **Show** to **Differences only**, or compare smaller
 pieces, then press **Compare** (<kbd>⌘Enter</kbd> or <kbd>Ctrl+Enter</kbd>).
 
 ## Pasted text is not highlighted
@@ -193,8 +193,8 @@ because macOS blocks one that isn't signed with an Apple Developer account.
 
 ### Why does delgui highlight single characters, not words?
 
-A one-character change, such as a `<` that became `<=`, is the easiest to miss, so by default
-delgui picks out exactly the characters that differ; delta's own default marks whole words. To
+A difference of one character, such as `<` against `<=`, is the easiest to miss, so by default
+delgui picks out exactly the characters that differ; delta's default marks whole words. To
 change it, open Settings (<kbd>⌘,</kbd> or <kbd>Ctrl+,</kbd>) › delta › **Highlight** and choose **Characters**,
 **Words** or **Whole lines**.
 

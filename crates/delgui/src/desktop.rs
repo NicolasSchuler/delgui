@@ -3,7 +3,7 @@
 //!
 //! In one place so that tests can answer. Under `cfg(test)` nothing here opens
 //! a dialog or reads the clipboard of whoever runs the suite: a test queues its
-//! answers in [`answers`], and a question nobody expected is answered the way
+//! answers in `answers`, and a question nobody expected is answered the way
 //! Cancel answers it.
 
 #[cfg(not(test))]

@@ -54,7 +54,7 @@ fn find_can_expand_a_miss_to_whole_file_without_retyping() {
     let delta = Delta::discover().expect("the test suite needs delta");
     render_test_pair(&mut app, &delta);
     let tree = pass(&mut app, screen_input(screen));
-    assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("No matches · Changes only")));
+    assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("No matches · Differences only")));
     let button = tree.nodes.iter().find(|(_, n)| n.label() == Some("Search whole file")).unwrap().0;
     let mut input = screen_input(screen);
     input.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
@@ -65,7 +65,7 @@ fn find_can_expand_a_miss_to_whole_file_without_retyping() {
     assert!(app.renders.requested);
     assert_eq!(app.preferences.settings.context, Context::Whole);
     let waiting = pass(&mut app, screen_input(screen));
-    assert!(waiting.nodes.iter().any(|(_, n)| n.label() == Some("No matches · Changes only")));
+    assert!(waiting.nodes.iter().any(|(_, n)| n.label() == Some("No matches · Differences only")));
     render_test_pair(&mut app, &delta);
     let whole = pass(&mut app, screen_input(screen));
     assert_eq!(app.find_query, "retry_delay");
@@ -76,7 +76,7 @@ fn find_can_expand_a_miss_to_whole_file_without_retyping() {
     app.result.building = true;
     render_test_pair(&mut app, &delta);
     let merge = pass(&mut app, screen_input(screen));
-    assert!(merge.nodes.iter().any(|(_, n)| n.label() == Some("No matches · Changes only")));
+    assert!(merge.nodes.iter().any(|(_, n)| n.label() == Some("No matches · Differences only")));
     assert!(!merge.nodes.iter().any(|(_, n)| n.label() == Some("Search whole file")));
 }
 
@@ -343,7 +343,7 @@ fn merge_mode_draws_only_the_controls_near_the_viewport() {
         take_controls(&update)
             .iter()
             .any(|label| label.contains(&format!("at {location} —"))),
-        "the control for difference {target} is not drawn where Next change went"
+        "the control for difference {target} is not drawn where Next difference went"
     );
 }
 

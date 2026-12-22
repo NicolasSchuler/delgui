@@ -60,7 +60,7 @@ impl App {
 
     /// What the result is called, how far it is from disk, and how big it is.
     pub(super) fn result_identity(ui: &mut egui::Ui, t: &Tokens, view: &ResultIdentityView) {
-        ui.label(ui::micro("result").color(t.accent));
+        ui.label(ui::micro(ui, "result").color(t.accent));
         // The name only once it *is* one. Until the result is saved,
         // `Panel::name` has nothing to go on and answers "Result", so the band
         // read "RESULT Result not saved yet" -- the same fact three times, with
@@ -127,18 +127,18 @@ impl App {
             act.copy = true;
         }
         let menu = egui::Button::new(RichText::new("⋯").color(t.text_secondary))
-            .frame_when_inactive(false)
             .corner_radius(radius::CHIP)
             .min_size(Vec2::splat(26.0));
-        let (response, _) = egui::containers::menu::MenuButton::from_button(menu).ui(ui, |ui| {
+        let menu = egui::containers::menu::MenuButton::from_button(menu);
+        ui::menu(ui, menu, "Result options", |ui| {
             if !first_save && ui.button(self.alternate_result_save_label()).clicked() {
                 act.save = Some(self.alternate_save_action());
                 ui.close();
             }
-            ui.label(ui::micro("place").color(t.text_muted));
+            ui.label(ui::micro(ui, "place").color(t.text_muted));
             for placement in ResultPlacement::ALL {
                 let on = self.preferences.settings.result_placement == placement;
-                if ui.radio(on, placement.label()).clicked() {
+                if ui::radio(ui, on, placement.label()).clicked() {
                     act.placement = Some(placement);
                     ui.close();
                 }
@@ -147,7 +147,7 @@ impl App {
             // Re-seeding lives here because `Combine…` is gone from the strip
             // once a result exists, and starting over from a different panel is a
             // normal thing to want half way through.
-            ui.label(ui::micro("start over from").color(t.text_muted));
+            ui.label(ui::micro(ui, "start over from").color(t.text_muted));
             for j in 0..self.panels.len() {
                 if self.panels[j].result || self.panels[j].text.is_empty() {
                     continue;
@@ -171,13 +171,6 @@ impl App {
                 act.remove = true;
                 ui.close();
             }
-        });
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
-                response.enabled(),
-                "Result options",
-            )
         });
     }
 

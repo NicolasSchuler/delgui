@@ -251,9 +251,9 @@ fn not_loaded_notice(skipped: &[PathBuf]) -> String {
 }
 
 /// What stands beside the "n of m" counter when the blocks it counts hold more
-/// changes than there are blocks.
+/// differences than there are blocks.
 fn joined_changes_note(changes: usize, blocks: usize) -> String {
-    format!("{changes} changes in {blocks} block{}", if blocks == 1 { "" } else { "s" })
+    format!("{changes} differences in {blocks} block{}", if blocks == 1 { "" } else { "s" })
 }
 
 /// What a launch says about saved delta features the gitconfig no longer
@@ -461,7 +461,7 @@ pub struct App {
     dismissed_merge_status: Option<String>,
     /// Where each hunk is drawn, as (top, height) relative to the start of the
     /// diff's content, so a take can put the viewport back where it was and
-    /// Previous/Next change know where to go. Arithmetic on the prepared
+    /// Previous and Next difference know where to go. Arithmetic on the prepared
     /// layout, so it covers every hunk, drawn or not.
     hunk_boxes: Vec<(f32, f32)>,
     /// How tall a take control row came out when last drawn. Merge mode places
@@ -2184,6 +2184,7 @@ impl App {
             ctx.all_styles_mut(|s| crate::theme::type_scale(s, want.3, want.4));
             self.installed = want;
         }
+        crate::theme::fit_rows(ctx);
         ctx.set_theme(self.preferences.settings.theme.preference());
         // delta decides its own plus/minus backgrounds from a terminal query a
         // GUI cannot answer. Saying which mode we are in is what keeps a light
@@ -2285,7 +2286,10 @@ impl App {
         let compare_reserve = 215.0 * (ui_pt / 20.0).clamp(0.65, 1.0);
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), strip_height),
-            Layout::left_to_right(Align::Center),
+            // Both halves are equally tall and center their own controls. The left
+            // one grows when a scrollbar appears below the modes, and centered on
+            // that the right one would sink.
+            Layout::left_to_right(Align::Min),
             |ui| {
                 ui.allocate_ui_with_layout(
                     Vec2::new(mode_width, strip_height),
@@ -2673,6 +2677,7 @@ impl eframe::App for App {
             )
             .show(ui, |ui| self.toolbar(ui, ctx));
 
+        let mut split_panels = Vec::new();
         if self.show_settings && ui.available_width() < 760.0 {
             // No title bar: `settings_drawer` draws its own heading and its own
             // close button, and egui's would stack a second "Settings" and a
@@ -2701,8 +2706,10 @@ impl eframe::App for App {
             // The cap leaves the diff at least 360: at the 760 the branch above
             // switches over at, that is exactly one default-width drawer.
             let max_width = (ui.available_width() - 360.0).clamp(240.0, 420.0);
+            split_panels.push("settings");
             egui::Panel::right("settings")
                 .resizable(true)
+                .show_separator_line(false)
                 .default_size(SETTINGS_DRAWER_WIDTH.min(max_width))
                 .min_size(240.0)
                 .max_size(max_width)
@@ -2725,16 +2732,20 @@ impl eframe::App for App {
         } else {
             "panels"
         };
+        // The handle runs down the middle of the gap between the cards and the
+        // strip below them, so either panel has one half of that gap.
+        const HALF_GAP: i8 = 6;
+        split_panels.push(source_panel_id);
         egui::Panel::top(source_panel_id)
             .resizable(true)
-            .default_size(source_default)
-            .min_size(source_min)
-            .max_size(source_max)
+            .default_size(source_default - f32::from(HALF_GAP))
+            .min_size(source_min - f32::from(HALF_GAP))
+            .max_size(source_max - f32::from(HALF_GAP))
             .show_separator_line(false)
             .frame(
                 Frame::new()
                     .fill(t.surface)
-                    .inner_margin(Margin::symmetric(16, 12)),
+                    .inner_margin(Margin { left: 16, right: 16, top: 12, bottom: HALF_GAP }),
             )
             .show(ui, |ui| self.panel_row(ui, ctx));
 
@@ -2743,7 +2754,7 @@ impl eframe::App for App {
             .frame(Frame::new().fill(t.surface).inner_margin(Margin {
                 left: 16,
                 right: 16,
-                top: 0,
+                top: HALF_GAP,
                 bottom: 10,
             }))
             .show(ui, |ui| self.pair_strip(ui, ctx));
@@ -2769,17 +2780,21 @@ impl eframe::App for App {
                     } else {
                         "result-bottom"
                     };
+                    split_panels.push(id);
                     egui::Panel::bottom(id).default_size(result_default)
                 }
                 ResultPlacement::Left => {
+                    split_panels.push("result-left");
                     egui::Panel::left("result-left").default_size(result_default)
                 }
                 ResultPlacement::Right => {
+                    split_panels.push("result-right");
                     egui::Panel::right("result-right").default_size(result_default)
                 }
             };
             panel
                 .resizable(true)
+                .show_separator_line(false)
                 .min_size(result_min)
                 .max_size(result_max)
                 .frame(
@@ -2798,6 +2813,9 @@ impl eframe::App for App {
                 bottom: 16,
             }))
             .show(ui, |ui| self.diff_area(ui, ctx, glyph));
+        for panel in split_panels {
+            ui::split_handle(ui, panel);
+        }
 
         self.handle_keys(ctx, actions);
         // Each returns at once unless `dialog` is its own. The save question

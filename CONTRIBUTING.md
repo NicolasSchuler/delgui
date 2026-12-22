@@ -200,7 +200,7 @@ print its dimensions and size, which should stay under 250 KB.
   deliberately, when the app's look or the example pair changes. It is not part of the test
   suite and never runs in CI.
 - Each scene checks what its image needs before it writes anything: no wrapped diff line, no
-  banner, the *4 changes in 1 block* note on screen in the hero, and in the merge scene three
+  banner, the *4 differences in 1 block* note on screen in the hero, and in the merge scene three
   **Use B's version** rows inside the diff above the result, and the result editor shown whole.
 - Review every image before committing it anyway: no tofu boxes, a complete diff, the *1 of 1*
   counter and its note in the hero, the *3 differences from B* count and the three take rows in

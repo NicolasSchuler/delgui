@@ -23,14 +23,14 @@ delgui config_before.rs config_after.rs
 
 <a href="images/delgui-light.png" title="Open the screenshot at full size"><picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/delgui.png">
-  <img src="images/delgui-light.png" alt="The two Rust files above a side-by-side diff. The counter shows 1 of 1 and explains that Git grouped four changes into one block.">
+  <img src="images/delgui-light.png" alt="The two Rust files above a side-by-side diff. The counter shows 1 of 1 and explains that Git grouped four differences into one block.">
 </picture></a>
 
 1. **Look at the greeting.** In A it reads `"hi"`. On the right, delta highlights `"hello"`
    in B. You can edit either panel without writing to the original files.
-2. **Step through all four changes.** With the default three lines of context Git groups
+2. **Step through all four differences.** With the default three lines of context Git groups
    them into one block. That’s why the counter says *1 of 1*. In **Settings → Differences**,
-   change **Show** to **Changes only**. Now it says *1 of 4*. Click **Next change**.
+   change **Show** to **Differences only**. Now it says *1 of 4*. Click **Next difference**.
 3. **Find a name.** Open Find with <kbd>⌘F</kbd> or <kbd>Ctrl+F</kbd>, type `cfg` and
    press <kbd>⌘G</kbd> or <kbd>Ctrl+G</kbd> to move through the matches. Press
    <kbd>Esc</kbd> to close the bar.
@@ -73,7 +73,7 @@ previous text stays in place. Open individual text files, one per panel.
 
 ## Reading the diff
 
-Git decides **which lines changed**. Delta highlights the changes inside those lines.
+Git decides **which lines differ**. Delta highlights what differs inside those lines.
 In **Settings → delta → Highlight**, choose **Characters** to spot a single added `=`,
 **Words** to see whole words, or **Whole lines** to colour the entire line.
 **Hunk headers** adds a line number above each block.
@@ -92,11 +92,11 @@ short pause. [Choose a language](appearance.md#the-language-chip) if pasted code
 
 ### Moving between differences
 
-**Next change** and **Previous change** move between blocks, wrapping at either end.
-Git calls each block a *hunk*. **Whole file** gives you a single block. Choose
-**Changes only** to visit separate changes individually.
+**Next difference** and **Previous difference** move between blocks, wrapping at either end.
+A block is one difference or several close to each other. Git calls it a *hunk*. **Whole
+file** gives you a single block. Choose **Differences only** to visit each difference.
 
-If delgui cannot match the rows to Git’s blocks, it explains why navigation and taking changes
+If delgui cannot match the rows to Git’s blocks, it explains why navigation and taking differences
 are unavailable. A patch containing the marker `␟` can cause this. You can still read and
 copy the diff. Links in delta’s output are selectable text.
 
@@ -106,7 +106,7 @@ Press <kbd>⌘F</kbd> or <kbd>Ctrl+F</kbd> and enter the exact text. Find is cas
 and treats punctuation literally. It scrolls to the matching row. Press the shortcut again
 to replace your query. Use **Next** and **Previous** to move between matches.
 
-**Find searches the rendered diff.** An unchanged line far from a change may be missing.
+**Find searches the rendered diff.** An unchanged line far from a difference may be missing.
 Set **Show** to **Whole file** and search again, or choose **Search whole file** after a
 miss. That setting stays on until you change it.
 While building a result, only changed lines are available.
@@ -134,13 +134,13 @@ and press <kbd>⌘Enter</kbd> or <kbd>Ctrl+Enter</kbd> to retry.
 ## Ignoring noise
 
 Open **Settings → Differences**. **Show** controls how much unchanged text surrounds each
-change. Choose **Changes only**, **Some context** (three lines on either side) or
+difference. Choose **Differences only**, **Some context** (three lines on either side) or
 **Whole file**.
 
 | To ignore | Choose |
 | --- | --- |
-| Changes in indentation or trailing spaces | **Whitespace → Ignore amount**. A new space between previously joined words still counts. |
-| All whitespace changes | **Whitespace → Ignore all**. Choose **Exact** to count spaces again. |
+| Differences in indentation or trailing spaces | **Whitespace → Ignore amount**. A new space between previously joined words still counts. |
+| All differences in whitespace | **Whitespace → Ignore all**. Choose **Exact** to count spaces again. |
 | Blocks of added or removed blank lines | **Ignore blank lines** |
 | CRLF versus LF | **Ignore Windows line endings** |
 | Generated timestamps or build numbers | **Ignore lines matching** with `^(# generated\|build=)` |
@@ -151,7 +151,7 @@ previous diff stays visible and a banner explains the error.
 
 The counter lists active filters, even when the panels look identical. They also affect
 **Copy diff**. When you [combine changes](combining.md), delgui temporarily disables all
-filters and uses **Changes only** so you can see exactly what each take will copy.
+filters and uses **Differences only** so you can see exactly what each take will copy.
 
 ---
 

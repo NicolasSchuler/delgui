@@ -228,6 +228,15 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
 - **A take must not move the diff under the pointer.** `ScrollArea` keeps a pixel offset, and a
   take deletes rows above it. `take_hunk` records the taken hunk's box and puts the offset back,
   or the next difference slides out from under the cursor on every single take.
+- **Pointing at a control must not move it, or the diff.** `Button::frame_when_inactive(false)`
+  leaves the border's width out at rest, so the button grows under the pointer and its row with it.
+  `ui::quiet` draws that frame in no colour instead. A row also starts at the height of a button
+  in the interface font (`theme::fit_rows`), because egui centres each item on the height its row
+  has so far and would leave the texts before the first button too high.
+- **Every dialog opens on the way out.** `dialogs::Card` draws them all: the answers first, then a
+  framed button that changes nothing and has the keyboard, so that Return and Esc lose nothing.
+  Blue is the answer that keeps the work, red words are the one that throws it away, and a dialog
+  without the former has no blue button.
 - **`Label` re-wraps a `LayoutJob` to the available width** regardless of `job.wrap.max_width`, so
   a diff laid out to exactly `--width` columns spills its last glyph onto its own line as soon as
   a scrollbar appears. `TextWrapMode::Extend` is not optional.

@@ -99,6 +99,9 @@ impl App {
                                 let following = panel.watch;
                                 let detail = panel.detail();
                                 let tooltip = panel.header_tooltip(&panel_label);
+                                // The name and the metadata get boxes as tall as the
+                                // buttons beside them, or their text sits higher.
+                                let row = ui.spacing().interact_size.y;
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if let Some(request) = self.panel_menu(ui, i, &t) {
@@ -107,29 +110,29 @@ impl App {
                                     self.language_chip(ui, i, &t);
                                     let mut metadata = Vec::new();
                                     if is_ref {
-                                        metadata.push((ui::micro("baseline").color(t.accent), ""));
+                                        metadata.push((ui::micro(ui, "baseline").color(t.accent), ""));
                                     }
                                     if edited {
-                                        metadata.push((ui::micro("edited").color(t.warning),
+                                        metadata.push((ui::micro(ui, "edited").color(t.warning),
                                             "The text here no longer matches the file. What you see is what gets compared."));
                                     }
                                     if following && edited {
-                                        metadata.push((ui::micro("follow paused").color(t.warning),
+                                        metadata.push((ui::micro(ui, "follow paused").color(t.warning),
                                             "Following is paused while this panel has edits, so a disk change cannot overwrite them."));
                                         if changed_on_disk {
-                                            metadata.push((ui::micro("changed on disk").color(t.warning),
+                                            metadata.push((ui::micro(ui, "changed on disk").color(t.warning),
                                                 "The file was written to after you edited this panel. Your text is what gets compared; Discard my edits loads the newer file."));
                                         }
                                     } else if following && !disk_stale {
-                                        metadata.push((ui::micro("following").color(t.accent),
+                                        metadata.push((ui::micro(ui, "following").color(t.accent),
                                             "Changes saved to this file on disk are reloaded automatically."));
                                     }
                                     if disk_stale {
-                                        metadata.push((ui::micro("reload failed").color(t.danger),
+                                        metadata.push((ui::micro(ui, "reload failed").color(t.danger),
                                             "The file could not be reloaded. The previous snapshot is still here; Reload from disk retries it."));
                                     }
                                     if not_text {
-                                        metadata.push((ui::micro("not text").color(t.warning),
+                                        metadata.push((ui::micro(ui, "not text").color(t.warning),
                                             "Git handed over a file that is not text, so there is nothing to show on this side."));
                                     }
                                     if let Some(detail) = detail {
@@ -148,24 +151,27 @@ impl App {
                                         let available = ui.available_width();
                                         let name_reserve = available.min(96.0);
                                         let width = natural_width.min((available - name_reserve).max(1.0));
-                                        ui.allocate_ui_with_layout(Vec2::new(width, 22.0), Layout::left_to_right(Align::Center), |ui| {
-                                            // Keep the panel letter and menu fixed even when
-                                            // failure/edited/follow states need more width.
-                                            egui::ScrollArea::horizontal()
-                                                .id_salt(("panel-metadata", i))
-                                                .max_width(width)
-                                                .auto_shrink([true, true])
-                                                .show(ui, |ui| {
-                                                    ui.horizontal(|ui| {
-                                                        for (text, hint) in metadata {
-                                                            let response = ui.add(egui::Label::new(text).extend());
-                                                            if !hint.is_empty() {
-                                                                response.on_hover_text(hint);
-                                                            }
+                                        // A box of its own size: the scrollbar hangs out of
+                                        // it, where it would push the name down.
+                                        let lane = ui.allocate_space(Vec2::new(width, row)).1;
+                                        let mut lane = ui.new_child(egui::UiBuilder::new()
+                                            .max_rect(lane).layout(Layout::left_to_right(Align::Center)));
+                                        // Keep the panel letter and menu fixed even when
+                                        // failure/edited/follow states need more width.
+                                        egui::ScrollArea::horizontal()
+                                            .id_salt(("panel-metadata", i))
+                                            .max_width(width)
+                                            .auto_shrink([true, true])
+                                            .show(&mut lane, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    for (text, hint) in metadata {
+                                                        let response = ui.add(egui::Label::new(text).extend());
+                                                        if !hint.is_empty() {
+                                                            response.on_hover_text(hint);
                                                         }
-                                                    });
+                                                    }
                                                 });
-                                        });
+                                            });
                                     }
 
                                     // The nested left-to-right box keeps the
@@ -173,10 +179,10 @@ impl App {
                                     // its width is whatever the metadata left.
                                     let name_width = ui.available_width().max(0.0);
                                     ui.allocate_ui_with_layout(
-                                        Vec2::new(name_width, 22.0),
+                                        Vec2::new(name_width, row),
                                         Layout::left_to_right(Align::Center),
                                         |ui| {
-                                            ui.set_min_size(Vec2::new(name_width, 22.0));
+                                            ui.set_min_size(Vec2::new(name_width, row));
                                             ui.set_max_width(name_width);
                                             ui.add(
                                                 egui::Label::new(
@@ -288,12 +294,11 @@ impl App {
     /// by returning; the rest borrow it here and are done.
     pub(super) fn panel_menu(&mut self, ui: &mut egui::Ui, i: usize, t: &Tokens) -> Option<PanelRequest> {
         let mut request = None;
-        let menu_name = format!("Panel {} options", title(i));
         let button = egui::Button::new(RichText::new("⋯").color(t.text_secondary))
-            .frame_when_inactive(false)
             .corner_radius(radius::CHIP)
             .min_size(Vec2::splat(26.0));
-        let (response, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
+        let button = egui::containers::menu::MenuButton::from_button(button);
+        ui::menu(ui, button, &format!("Panel {} options", title(i)), |ui| {
             let has_file = self.panels[i].path.is_some();
             // Moved in from the header, where it was the item that made the row
             // too wide to fit and came off in a staircase. Everything else a
@@ -317,8 +322,7 @@ impl App {
                     ui.close();
                 }
                 let mut follow = self.panels[i].watch;
-                if ui
-                    .checkbox(&mut follow, "Follow changes on disk")
+                if ui::check(ui, &mut follow, "Follow changes on disk")
                     .on_hover_text(
                         "Re-read the file and re-compare whenever it is saved. \
                          Only file-backed panels have anything to follow.",
@@ -337,13 +341,6 @@ impl App {
                 request = Some(PanelRequest::Remove);
                 ui.close();
             }
-        });
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
-                response.enabled(),
-                menu_name.clone(),
-            )
         });
         request
     }
@@ -367,10 +364,9 @@ impl App {
         };
         let accessible_name = format!("Panel {} language: {label}", title(i));
         let button = egui::Button::new(ui::small(label).color(colour))
-            .frame_when_inactive(false)
             .corner_radius(radius::CHIP)
             .min_size(Vec2::new(0.0, 22.0));
-        let response = egui::containers::menu::MenuButton::from_button(button)
+        let button = egui::containers::menu::MenuButton::from_button(button)
             // A menu closes on any click by default, which is right for a list
             // of commands and wrong for one holding a text field: clicking
             // into the field to type dismissed it. The button below closes the
@@ -378,9 +374,11 @@ impl App {
             .config(
                 egui::containers::menu::MenuConfig::new()
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
-            )
-            .ui(ui, |ui| {
-                ui.label(ui::micro("syntax").color(t.text_muted));
+            );
+        let response = ui::menu(
+            ui, button, &accessible_name,
+            |ui| {
+                ui.label(ui::micro(ui, "syntax").color(t.text_muted));
                 if from_file {
                     ui.label(
                         RichText::new(
@@ -391,7 +389,13 @@ impl App {
                     );
                 }
                 let mut text = self.panels[i].language.clone().unwrap_or_default();
-                let language = ui.add(
+                // A menu draws no borders, and without one this is white on
+                // white: a hint in the middle of nowhere.
+                let language = ui.scope(|ui| {
+                    let widgets = &mut ui.visuals_mut().widgets;
+                    widgets.inactive.bg_stroke = Stroke::new(1.0, t.text_muted);
+                    widgets.hovered.bg_stroke = Stroke::new(1.0, t.text_primary);
+                    ui.add(
                         egui::TextEdit::singleline(&mut text)
                             // Its own id, not one counted from the widgets
                             // above it. The sentence above is drawn only until
@@ -403,7 +407,8 @@ impl App {
                             .id(self.panels[i].language_id())
                             .desired_width(140.0)
                             .hint_text("rs, py, json…"),
-                    );
+                    )
+                }).inner;
                 ui.ctx().accesskit_node_builder(language.id, |node| {
                     node.set_label(format!("Panel {} language override", title(i)));
                 });
@@ -434,15 +439,8 @@ impl App {
                 if let Some(note) = self.unknown_language_note(i) {
                     ui.add(egui::Label::new(ui::small(note).color(t.warning)).wrap());
                 }
-            })
-            .0;
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
-                response.enabled(),
-                accessible_name.clone(),
-            )
-        });
+            },
+        );
         response.on_hover_text(if explicit {
             "Language override — click to change or clear"
         } else if from_file {
@@ -553,7 +551,7 @@ impl App {
                             let mut focused_tab = None;
                             ui.horizontal(|ui| {
                                 if merging {
-                                    ui.label(ui::micro("building").color(t.accent));
+                                    ui.label(ui::micro(ui, "building").color(t.accent));
                                     let full = panel_labels[reference].clone();
                                     let name_width = (egui::WidgetText::from(ui::strong(&full))
                                         .into_galley(
@@ -574,14 +572,14 @@ impl App {
                                         .truncate(),
                                     )
                                     .on_hover_text(&full);
-                                    ui.label(ui::micro("from").color(t.text_muted));
+                                    ui.label(ui::micro(ui, "from").color(t.text_muted));
                                 } else {
                                     let lead = if panel_labels.len() <= 2 {
                                         "comparing"
                                     } else {
                                         "against"
                                     };
-                                    ui.label(ui::micro(lead).color(t.text_muted));
+                                    ui.label(ui::micro(ui, lead).color(t.text_muted));
                                     let reference_label = if panel_labels.len() <= 2 {
                                         format!(
                                             "{} · {}",
@@ -651,12 +649,15 @@ impl App {
                                                     .clamp(48.0, 240.0);
                                                 let tab =
                                                     egui::Button::selectable(shown == i, &label)
+                                                        .frame_when_inactive(true)
                                                         .truncate()
                                                         .corner_radius(radius::CONTROL)
                                                         .min_size(Vec2::new(0.0, strip_height));
-                                                let response = ui
-                                                    .add_sized([width, strip_height], tab)
-                                                    .on_hover_text(&label);
+                                                let response = ui::quiet(ui, shown == i, |ui| {
+                                                    ui.add_sized([width, strip_height], tab)
+                                                });
+                                                ui::focus_ring(ui, &response, radius::CONTROL);
+                                                let response = response.on_hover_text(&label);
                                                 ui.ctx().accesskit_node_builder(
                                                     response.id,
                                                     |node| {
@@ -757,25 +758,24 @@ impl App {
                     if let Some(reason) = self.combine_unavailable_reason() {
                         ui.add_enabled(false, button).on_disabled_hover_text(reason);
                     } else {
-                        egui::containers::menu::MenuButton::from_button(button)
-                            .ui(ui, |ui| {
-                                ui.label(ui::micro("start a result from").color(t.text_muted));
-                                for (i, label) in &seeds {
-                                    if ui.button(label).clicked() {
-                                        seed = Some(Some(*i));
-                                        ui.close();
-                                    }
-                                }
-                                if ui.button("Start empty").clicked() {
-                                    seed = Some(None);
+                        let menu = egui::containers::menu::MenuButton::from_button(button);
+                        let response = ui::ringed(ui, radius::CONTROL, |ui| menu.ui(ui, |ui| {
+                            ui.label(ui::micro(ui, "start a result from").color(t.text_muted));
+                            for (i, label) in &seeds {
+                                if ui.button(label).clicked() {
+                                    seed = Some(Some(*i));
                                     ui.close();
                                 }
-                            })
-                            .0
-                            .on_hover_text(
-                                "Build a new panel out of these: take the differences you want \
-                                 from either side, edit it by hand, then save or copy it.",
-                            );
+                            }
+                            if ui.button("Start empty").clicked() {
+                                seed = Some(None);
+                                ui.close();
+                            }
+                        }).0);
+                        response.on_hover_text(
+                            "Build a new panel out of these: take the differences you want \
+                             from either side, edit it by hand, then save or copy it.",
+                        );
                     }
                     if result_exists
                         && ui::ghost(ui, "Back to the result")

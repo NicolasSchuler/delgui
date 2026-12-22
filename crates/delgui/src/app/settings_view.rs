@@ -3,7 +3,7 @@
 //! Drawing only. `Preferences` owns the values and what is done with them.
 
 use delgui_core::delta::Whitespace;
-use egui::{Align, Frame, Layout, Margin, RichText, Stroke, TextStyle};
+use egui::{Align, Frame, Layout, Margin, RichText, Stroke};
 
 use super::App;
 use crate::fonts::Face;
@@ -51,7 +51,7 @@ impl App {
                 // what makes one measurement legitimate for all nine.
                 let fields = ui::field_column(ui, SETTINGS_FIELDS);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Settings").text_style(TextStyle::Heading));
+                    ui.label(ui::heading(&t, "Settings"));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui::icon(ui, "×", "Close settings", None)
                             .on_hover_text("Close settings")
@@ -228,13 +228,13 @@ impl App {
                         |c| {
                             Some(match c {
                                 Context::Tight => {
-                                    "Only the changed lines, so each separate change is its own \
-                                     difference."
+                                    "Only the lines that differ, so Previous and Next stop at \
+                                     every difference."
                                 }
                                 Context::Normal => {
-                                    "Three unchanged lines around each change, git's own default."
+                                    "Three unchanged lines around each difference. Git's default."
                                 }
-                                Context::Whole => "The entire file, with the changes marked.",
+                                Context::Whole => "The entire file, with the differences marked.",
                             })
                         },
                     );
@@ -253,7 +253,7 @@ impl App {
                         |w| {
                             Some(match w {
                                 Whitespace::Exact => {
-                                    "Every change to whitespace is a difference. Git's default."
+                                    "Every difference in whitespace counts. Git's default."
                                 }
                                 Whitespace::Amount => {
                                     "Passes -b. Changed indentation and trailing spaces are not \
@@ -267,28 +267,23 @@ impl App {
                         },
                     );
                 });
-                dirty |= ui
-                    .checkbox(&mut self.preferences.settings.ignore_blank_lines, "Ignore blank lines")
+                dirty |= ui::check(ui, &mut self.preferences.settings.ignore_blank_lines, "Ignore blank lines")
                     .on_hover_text(
-                        "Passes --ignore-blank-lines. A change that only adds or removes blank \
-                         lines is not a difference.",
+                        "Passes --ignore-blank-lines. A difference made up of blank lines alone \
+                         does not count.",
                     )
                     .changed();
-                dirty |= ui
-                    .checkbox(
-                        &mut self.preferences.settings.ignore_cr_at_eol,
-                        "Ignore Windows line endings",
-                    )
+                dirty |= ui::check(ui, &mut self.preferences.settings.ignore_cr_at_eol, "Ignore Windows line endings")
                     .on_hover_text(
                         "A file saved with CRLF differs from the same file saved with LF on \
                          every single line.",
                     )
                     .changed();
                 ui::field(ui, &t, fields, "Ignore lines matching", |ui| {
-                    const HINT: &str = "Passes --ignore-matching-lines. A change whose lines \
+                    const HINT: &str = "Passes --ignore-matching-lines. A difference whose lines \
                                         all match this regular expression, such as a timestamp \
-                                        or a build number, is not a difference. Applied when \
-                                        you press Return or leave the field.";
+                                        or a build number, does not count. Applied when you \
+                                        press Return or leave the field.";
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut self.preferences.ignore_draft)
                             .id(egui::Id::new("ignore-lines"))
@@ -335,10 +330,10 @@ impl App {
                             Some(match g {
                                 Granularity::Character => {
                                     "Only the characters that differ are picked out, so a \
-                                     one-character change is hard to miss."
+                                     single one is hard to miss."
                                 }
                                 Granularity::Word => {
-                                    "A changed word is marked whole. delta's own default."
+                                    "A word that differs is marked whole. delta's default."
                                 }
                                 Granularity::Line => {
                                     "Nothing is picked out within a line: removed and added \
@@ -348,8 +343,7 @@ impl App {
                         },
                     );
                 });
-                dirty |= ui
-                    .checkbox(&mut self.preferences.settings.hunk_headers, "Hunk headers")
+                dirty |= ui::check(ui, &mut self.preferences.settings.hunk_headers, "Hunk headers")
                     .on_hover_text(
                         "delta's boxed line number above each hunk. Worth having on a long \
                      diff, redundant on two pasted buffers.",
@@ -364,8 +358,7 @@ impl App {
                         .color(t.text_muted),
                     );
                 }
-                let inherit_changed = ui
-                    .checkbox(&mut self.preferences.settings.inherit_gitconfig, "Use my [delta] gitconfig")
+                let inherit_changed = ui::check(ui, &mut self.preferences.settings.inherit_gitconfig, "Use my [delta] gitconfig")
                     .on_hover_text(
                         "Off passes --no-gitconfig, which is the only way to get output that \
                      does not depend on your gitconfig or working directory.",
@@ -395,7 +388,7 @@ impl App {
                     ui.label(
                         RichText::new(
                             "No [delta] section in your gitconfig, so delgui is using \
-                         delta's own defaults.",
+                         delta's defaults.",
                         )
                         .color(t.text_muted),
                     );
@@ -403,7 +396,7 @@ impl App {
                     let names = self.preferences.gitconfig.selectable_features();
                     if !names.is_empty() {
                         ui.add_space(8.0);
-                        ui.label(ui::micro("features from your gitconfig").color(t.text_muted));
+                        ui.label(ui::micro(ui, "features from your gitconfig").color(t.text_muted));
                         for name in names {
                             let mut on = self.preferences.features.contains(&name);
                             let hover = self.preferences
@@ -417,7 +410,7 @@ impl App {
                                         .join("\n")
                                 })
                                 .unwrap_or_else(|| "a preset built into delta".into());
-                            if ui.checkbox(&mut on, &name).on_hover_text(hover).changed() {
+                            if ui::check(ui, &mut on, &name).on_hover_text(hover).changed() {
                                 if on {
                                     self.preferences.features.push(name.clone());
                                     // A preset can force a view mode too.

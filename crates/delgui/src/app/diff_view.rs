@@ -191,14 +191,14 @@ impl App {
             // Said beside the counter whenever the two differ. The counter and
             // Previous/Next walk git's hunks, because a hunk is the only thing
             // whose drawn position is known -- and in Whole file view there is
-            // one, so "1 of 1" stood alone over a diff with 900 changes in it.
+            // one, so "1 of 1" stood alone over a diff with 900 differences in it.
             let changes = self.shown_diff().map_or(0, |c| c.changes);
             let joined = (changes > hunk_count).then(|| joined_changes_note(changes, hunk_count));
             let unwalkable = match &joined {
                 Some(_) => format!(
-                    "Git reports these {changes} changes as one block at this context width. \
-                     Choose {} or {} under Show in Settings to step through them.",
-                    Context::Normal.label(), Context::Tight.label(),
+                    "With this much text around them, these {changes} differences are one block. \
+                     To step through them, choose {} under Show in Settings.",
+                    Context::Tight.label(),
                 ),
                 None => "Only one difference".to_owned(),
             };
@@ -233,7 +233,7 @@ impl App {
                                         let walkable = hunk_count > 1;
                                         let previous = ui::ghost_enabled(
                                             ui,
-                                            "Previous change",
+                                            "Previous difference",
                                             walkable,
                                         )
                                         .on_disabled_hover_text(&unwalkable);
@@ -261,7 +261,7 @@ impl App {
                                             node.set_live(egui::accesskit::Live::Polite);
                                             node.set_label(format!("Difference {} of {}: {}", current + 1, hunk_count, position));
                                         });
-                                        let next = ui::ghost_enabled(ui, "Next change", walkable)
+                                        let next = ui::ghost_enabled(ui, "Next difference", walkable)
                                             .on_disabled_hover_text(&unwalkable);
                                         if next.gained_focus() {
                                             next.scroll_to_me(Some(Align::Center));
@@ -271,9 +271,8 @@ impl App {
                                         }
                                         if let Some(note) = &joined {
                                             ui.label(ui::small(note).color(t.text_muted)).on_hover_text(
-                                                "Previous and Next step through the blocks Git reports. \
-                                                 With more context around each change, neighbouring \
-                                                 changes share a block.",
+                                                "Previous and Next step through the blocks. Differences \
+                                                 close to each other share one.",
                                             );
                                         }
                                     }
@@ -290,7 +289,7 @@ impl App {
                     // it used to sit in the toolbar between the view modes and
                     // the actions, where it was shown even with both panels
                     // empty and nothing laid out to any width at all.
-                    ui.label(ui::micro(format!("{} cols", self.columns)).color(t.text_muted))
+                    ui.label(ui::micro(ui, format!("{} cols", self.columns)).color(t.text_muted))
                         .on_hover_text(
                             "delta lays out against a column count, so the window's width is \
                              translated back into columns and the diff re-rendered on resize.",
@@ -577,7 +576,7 @@ impl App {
                     )))
                     .corner_radius(radius::CHIP)
                     .min_size(Vec2::new(0.0, 22.0));
-                    let response = render::take_button(ui, button, live)
+                    let response = ui::ringed(ui, radius::CHIP, |ui| render::take_button(ui, button, live))
                         .on_hover_text(format!(
                             "Replace these lines of {} with {}'s.  {}",
                             self.panel_label(self.reference),

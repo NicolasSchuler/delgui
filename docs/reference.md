@@ -16,7 +16,7 @@ These shortcuts, defaults, options and limits come from the source for this buil
 
 A **panel** holds editable text. You start with two panels and can have up to 6. Choose a **baseline** by clicking its letter. Each other panel is a **candidate**. A **comparison** shows the baseline against one candidate.
 
-A **difference** is one block of changes, called a *hunk* in Git. [Show](#differences) controls how much unchanged text surrounds each change.
+A **difference** is a run of lines in which the two texts are not the same. [Show](#differences) controls how much unchanged text surrounds each one. With text around them, differences close to each other join into one **block**, called a *hunk* in Git.
 
 **Combine…** creates a **result** panel and makes it the baseline. A **take** copies one difference from the selected candidate into the result. [Try it with two snippets](guide.md#keep-only-the-longer-timeout).
 
@@ -42,7 +42,7 @@ Open the shortcut list with `⌘/` on macOS, `Ctrl+/` on Linux or the **?** butt
 | **Find in the diff.** Searches [visible diff text](comparing.md#finding-text) with case-sensitive matching. | <kbd>`⌘F`</kbd> | <kbd>`Ctrl+F`</kbd> |
 | **Next match.** Also Return in Find. Wraps at the end. | <kbd>`⌘G`</kbd> | <kbd>`Ctrl+G`</kbd> |
 | **Previous match.** Also Shift+Return in Find. Wraps at the start. | <kbd>`⌘⇧G`</kbd> | <kbd>`Ctrl+Shift+G`</kbd> |
-| **Jump to the next difference.** Use **Changes only** to separate [nearby changes](comparing.md#moving-between-differences). | <kbd>`⌘⌥↓`</kbd> | <kbd>`Ctrl+Alt+Down`</kbd> |
+| **Jump to the next difference.** Use **Differences only** to stop at [each one](comparing.md#moving-between-differences). | <kbd>`⌘⌥↓`</kbd> | <kbd>`Ctrl+Alt+Down`</kbd> |
 | **Jump to the previous difference.** | <kbd>`⌘⌥↑`</kbd> | <kbd>`Ctrl+Alt+Up`</kbd> |
 | **Make the candidate on screen the baseline.** Compares the other panels with this one. | <kbd>`⌘R`</kbd> | <kbd>`Ctrl+R`</kbd> |
 | **Swap the two sides.** Unavailable while building a result. | <kbd>`⌘⇧R`</kbd> | <kbd>`Ctrl+Shift+R`</kbd> |
@@ -119,7 +119,7 @@ Theme sets delta's colours as well as the window's, so the diff cannot disagree 
 
 | setting | choice | what it does |
 | --- | --- | --- |
-| Theme | any theme `delta --list-syntax-themes` lists, each labelled light or dark; by default from your gitconfig, or delta's own default when gitconfig is off | The colours of the code. Picking a theme made for the other appearance offers a one-click switch to match, rather than leaving a light diff on dark chrome. |
+| Theme | any theme `delta --list-syntax-themes` lists, each labelled light or dark; by default from your gitconfig, or delta's default when gitconfig is off | The colours of the code. Picking a theme made for the other appearance offers a one-click switch to match, rather than leaving a light diff on dark chrome. |
 
 ### Differences
 
@@ -127,27 +127,27 @@ These decide what counts as a difference. Whatever is left out is printed beside
 
 | setting | choice | what it does |
 | --- | --- | --- |
-| Show | Changes only (0 lines) | Only the changed lines, so each independent change is its own difference. |
-| Show | Some context (3 lines), the default | Unchanged lines around each change, as many as Git shows by default. |
-| Show | Whole file | The entire file, with the changes marked. |
-| Whitespace | Exact, the default | Every space is a difference. Git's default. |
+| Show | Differences only (0 lines) | Only the lines that differ, so Previous and Next stop at every difference. |
+| Show | Some context (3 lines), the default | Unchanged lines around each difference, as many as Git shows by default. |
+| Show | Whole file | The entire file, with the differences marked. |
+| Whitespace | Exact, the default | Every difference in whitespace counts. Git's default. |
 | Whitespace | Ignore amount | Changed indentation and trailing spaces are not differences, but space added where there was none still is. Git's `-b` (`--ignore-space-change`). |
 | Whitespace | Ignore all | Whitespace is never a difference, indentation included. Git's `-w` (`--ignore-all-space`). |
-| Ignore blank lines | on or off (default off) | A change that only adds or removes blank lines is not a difference. Git's `--ignore-blank-lines`. |
+| Ignore blank lines | on or off (default off) | A difference made up of blank lines alone does not count. Git's `--ignore-blank-lines`. |
 | Ignore Windows line endings | on or off (default off) | A file saved with Windows line endings no longer differs on every line from the same file saved with Unix ones. Git's `--ignore-cr-at-eol`. |
-| Ignore lines matching | a regular expression; empty by default | A change whose lines all match, such as a timestamp or a build number, is not a difference. Applied when you press Return or leave the field. Git's `--ignore-matching-lines`. |
+| Ignore lines matching | a regular expression; empty by default | A difference whose lines all match, such as a timestamp or a build number, does not count. Applied when you press Return or leave the field. Git's `--ignore-matching-lines`. |
 
-While a result is being built, all of these except Show are off and Show is Changes only: a take copies a difference's lines exactly, so nothing may be left out of one. Your settings are untouched; see [Forced while building a result](#forced-while-building-a-result).
+While a result is being built, all of these except Show are off and Show is Differences only: a take copies a difference's lines exactly, so nothing may be left out of one. Your settings are untouched; see [Forced while building a result](#forced-while-building-a-result).
 
 ### delta
 
 | setting | choice | what it does |
 | --- | --- | --- |
-| Highlight | Characters, the default | Only the characters that actually differ are picked out, because a one-character change is the one a reader is most likely to miss. delta's `--word-diff-regex=.`. |
-| Highlight | Words | A changed word is marked whole. delta's own default, `--word-diff-regex=\w+`. |
+| Highlight | Characters, the default | Only the characters that actually differ are picked out, because a difference of one character is the one a reader is most likely to miss. delta's `--word-diff-regex=.`. |
+| Highlight | Words | A word that differs is marked whole. delta's default, `--word-diff-regex=\w+`. |
 | Highlight | Whole lines | Nothing is picked out within a line: removed and added lines are coloured as wholes, the way `diff` has always looked. delta's `--max-line-distance=0`. |
 | Hunk headers | on or off (default off) | On: delta's header above each difference, a boxed line number unless your gitconfig styles it otherwise. Off: no header, since the panel headers already say what is being compared. While a result is being built, each header is replaced by the control that takes it. |
-| Use my `[delta]` gitconfig | on or off (default on) | On: your gitconfig's `[delta]` settings and `DELTA_FEATURES` apply, as in your terminal. Off: delta's own defaults, and a diff that does not depend on your gitconfig or on the folder delgui was started in. |
+| Use my `[delta]` gitconfig | on or off (default on) | On: your gitconfig's `[delta]` settings and `DELTA_FEATURES` apply, as in your terminal. Off: delta's defaults, and a diff that does not depend on your gitconfig or on the folder delgui was started in. |
 | Feature presets | one checkbox per `[delta "name"]` section, plus anything named in `delta.features`; seeded from your gitconfig on first run | Later choices take precedence. Unticking every box turns them all off. Turning inheritance off pauses the selection, including across restarts. |
 
 Highlight colours part of a changed line and never decides which lines are changed. That is why it is here and not under Differences, and why it stays as you set it while a result is being built.
@@ -334,7 +334,7 @@ If either is missing or unsupported, delgui prints why to stderr and exits 1. St
 | `git` is neither on `PATH` nor in the folders above | delgui says so and exits. Every comparison runs `git diff` first, so Git is required, not optional. |
 | Git cannot read panel buffers and is older than the version above | delgui names the version it found and where, and exits. |
 | `git` fails | delgui compares two short texts when it starts. If that fails, it quotes Git's complaint and exits. A later failure is reported in a banner. |
-| delta or Git takes longer than its [timeout](#limits) | The render is stopped and reported, suggesting Changes only or smaller inputs. |
+| delta or Git takes longer than its [timeout](#limits) | The render is stopped and reported, suggesting Differences only or smaller inputs. |
 | delta or Git produces more output than its [cap](#limits) | Reported, rather than read into memory. |
 | the panels change while a render runs | Nothing is reported: that render is abandoned, and a render of the panels as they are now takes its place. |
 | delta or Git cannot be started, or its output cannot be read | Fatal at startup; reported in a banner during a render. |
@@ -368,7 +368,7 @@ git --no-pager diff --no-index --no-color --no-ext-diff --no-textconv --text -O/
           --features=
 ```
 
-A and B reach Git through pipes (`/dev/fd/N`). delgui pipes the patch to delta and uses the same patch for navigation and taking changes. Git exiting 1 with a patch means the inputs differ. The [design research](https://github.com/NicolasSchuler/delgui/blob/main/docs/research.md) compares this output with delta’s two-file mode.
+A and B reach Git through pipes (`/dev/fd/N`). delgui pipes the patch to delta and uses the same patch for navigation and taking differences. Git exiting 1 with a patch means the inputs differ. The [design research](https://github.com/NicolasSchuler/delgui/blob/main/docs/research.md) compares this output with delta’s two-file mode.
 
 | argument | why |
 | --- | --- |
@@ -377,8 +377,8 @@ A and B reach Git through pipes (`/dev/fd/N`). delgui pipes the patch to delta a
 | `--no-ext-diff` `--no-textconv` | Never run a configured helper against private panel content. |
 | `--text` | Show the lines that differ even if your attributes file calls every file binary, or the text has a NUL character in it. |
 | `-O/dev/null` | Two texts have no order. Without this, Git stops when it cannot find the file that `diff.orderFile` names. |
-| `--unified=3` | The Show setting: 0 for Changes only, 3 for Some context, and 4000000 for Whole file, which covers any file the panel size limit admits. |
-| `--inter-hunk-context=0` | Keeps separate changes independently selectable in Changes only and while building a result. |
+| `--unified=3` | The Show setting: 0 for Differences only, 3 for Some context, and 4000000 for Whole file, which covers any file the panel size limit admits. |
+| `--inter-hunk-context=0` | Keeps neighbouring differences apart in Differences only and while building a result. |
 | `--ignore-space-change`, `--ignore-all-space`, `--ignore-blank-lines`, `--ignore-cr-at-eol`, `--ignore-matching-lines=PATTERN` | The Differences settings, each only when on. They reach Git's diff step and never delta. The pattern is one argument, so a leading dash stays part of it. |
 | `--paging=never` | There is no pager. |
 | `--width=120` | The number of columns of the diff font that fit the window, worked out from its pixel width and the glyph width, starting from 120. delta lays its whole output out against it, so a resize is a re-render, debounced by 120 ms. |
@@ -388,7 +388,7 @@ A and B reach Git through pipes (`/dev/fd/N`). delgui pipes the patch to delta a
 | `--wrap-max-lines=8` | The Wrap toggle: 8 when on, 0 when off. Both positions are stated, so wrapping never depends on your gitconfig. |
 | `--hunk-header-style=line-number` | Passed while Hunk headers is off. delgui needs one row to find per difference, so delta draws the smallest header it can and delgui removes it before drawing; the result matches `--hunk-header-style=omit` exactly. With Hunk headers on, no style is passed and delta draws its own header, or your gitconfig's. |
 | `--hunk-header-decoration-style=none` | Passed with the style above, so the header row being removed carries no box or rule. |
-| `--hunk-label=␟` | One marked row per difference, so the app can say where each one was drawn. If the patch contains the marker, delgui leaves the original content intact and disables hunk actions. Otherwise Previous change, Next change and the "n of m" counter need it too. The marks are taken back out before drawing. With Hunk headers on, the kept header's decoration comes out as wide as the label made it. |
+| `--hunk-label=␟` | One marked row per difference, so the app can say where each one was drawn. If the patch contains the marker, delgui leaves the original content intact and disables hunk actions. Otherwise Previous difference, Next difference and the "n of m" counter need it too. The marks are taken back out before drawing. With Hunk headers on, the kept header's decoration comes out as wide as the label made it. |
 | `--dark` or `--light` | The window's theme: Light, Dark, or under System whichever the OS currently is. delta picks its plus and minus backgrounds by querying the terminal, which a GUI does not have, so delgui states the answer. This is a separate axis from the syntax theme, and getting it wrong is how you end up with a light diff on dark chrome. |
 | `--syntax-theme=NAME` | The Syntax theme setting, when one is chosen. |
 | `--default-language=NAME` | The syntax chip of the candidate on screen, or else the baseline's, when either has one. delta infers syntax from the right-hand file name, and panels reach it as `/dev/fd/N` snapshots with no name to infer from, so this is always what decides the syntax. |
@@ -404,7 +404,7 @@ Set for that render only, never written to the saved settings.
 
 | setting | forced to | why |
 | --- | --- | --- |
-| Show | Changes only (0 lines) | At Git's default of three, a thirteen-line file with four independent changes comes back as a *single* hunk — one button for the whole file. |
+| Show | Differences only (0 lines) | At Git's default of three, a thirteen-line file with four separate differences comes back as a *single* hunk — one button for the whole file. |
 | Whitespace | Exact | A take splices a difference's lines wholesale, and the check that makes every take correct requires the regions between differences to be identical on both sides — which is precisely what an ignore makes false. |
 | Ignore blank lines | off | The same reason as Whitespace. |
 | Ignore Windows line endings | off | The same reason as Whitespace. |

@@ -31,7 +31,7 @@ from A and choose **Use B's version** above the change containing `cfg.validate(
 **The count compares the result with the selected version.** You can save at any count.
 Switching tabs can make the count go up because you’re comparing against a different version.
 
-During a merge, delgui shows **Changes only** and turns off ignore filters. Your choices
+During a merge, delgui shows **Differences only** and turns off ignore filters. Your choices
 return when you stop building. If delgui cannot match the visible changes to the exact lines
 it would copy, it hides the take buttons and displays the reason. You can still edit by hand.
 

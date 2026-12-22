@@ -45,7 +45,7 @@ pub const GRANULARITIES: [(Granularity, &str); 3] = [
 
 /// How much unchanged text each difference is shown with.
 ///
-/// `Whole` is what "show me the file, with the changes marked" means; it reaches
+/// `Whole` is what "show me the file, with the differences marked" means; it reaches
 /// git as a context width large enough to cover any file the app will open, and
 /// `MAX_PANEL_BYTES` is four megabytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -62,7 +62,7 @@ impl Context {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Tight => "Changes only",
+            Self::Tight => "Differences only",
             Self::Normal => "Some context",
             Self::Whole => "Whole file",
         }
