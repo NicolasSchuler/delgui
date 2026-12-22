@@ -7,9 +7,11 @@ checksum for each archive plus a combined `sha256.sum`, generates GitHub build
 provenance attestations for the target archives, builds the shell
 installer `delgui-installer.sh` and Homebrew formula `delgui.rb`, publishes
 the release assets as a GitHub Release whose notes come from `CHANGELOG.md`,
-and pushes `Formula/delgui.rb` to `NicolasSchuler/homebrew-tap`. The workflow
-is **generated** by [`dist`](https://github.com/axodotdev/cargo-dist) from
-`dist-workspace.toml`.
+and opens a pull request that updates `Formula/delgui.rb` in
+`NicolasSchuler/homebrew-tap`. The workflow is **generated** by
+[`dist`](https://github.com/axodotdev/cargo-dist) from `dist-workspace.toml`.
+The pull request comes from `.github/workflows/homebrew-tap.yml`, which is
+written by hand and called by the generated workflow.
 Each archive includes the binary, `README.md`, `LICENSE`, `CHANGELOG.md`,
 `llm.txt`, `llms.txt` and the `docs/` folder. The README and both model guides
 link to the manual and screenshots for that exact version.
@@ -23,24 +25,35 @@ link to the manual and screenshots for that exact version.
   `$CARGO_HOME/bin` (`~/.cargo/bin` by default) because `install-path =
   "CARGO_HOME"`. `install-updater = false`, so no self-updater is installed
   alongside it.
-- **Homebrew formula:** `publish-jobs = ["homebrew"]` pushes `Formula/delgui.rb`
-  to [`NicolasSchuler/homebrew-tap`](https://github.com/NicolasSchuler/homebrew-tap),
-  allowing `brew install NicolasSchuler/tap/delgui`. Because
-  `[dist.dependencies.homebrew]` declares `git-delta` and `git` as runtime
-  dependencies, installing via Homebrew supplies both required binaries
-  automatically.
+- **Homebrew formula:** `publish-jobs = ["./homebrew-tap"]` runs
+  `homebrew-tap.yml` once the GitHub Release exists. For each stable release it
+  renders `Formula/delgui.rb` with `scripts/render_homebrew_formula.py` and
+  opens a pull request on
+  [`NicolasSchuler/homebrew-tap`](https://github.com/NicolasSchuler/homebrew-tap).
+  `brew install NicolasSchuler/tap/delgui` installs the new version after that
+  pull request is merged. The formula depends on `git-delta` and `git`, so
+  installing via Homebrew supplies both required binaries automatically.
+
+  Make lasting changes to the formula in the script. The next release's pull
+  request undoes anything changed only in the tap.
+
+  dist also attaches a `delgui.rb` of its own to the release, with the
+  dependencies from `[dist.dependencies.homebrew]`. It warns that its Homebrew
+  publish job is disabled. That is expected: the job would push that generated
+  formula over the maintained one.
 - **Signing & rollout:** The binaries are not signed or notarised. `v0.2.0` was
   released before the shell installer and Homebrew formula were switched on;
   `v0.3.0` is the first release that ships them.
 
 ## Homebrew tap credentials
 
-`GITHUB_TOKEN` is scoped to this repository alone, so the `publish-homebrew-formula`
-job authenticates to `NicolasSchuler/homebrew-tap` using a fine-grained PAT with
-`Contents: Read and write` on that tap, stored as a **repository-level Actions
+`GITHUB_TOKEN` is scoped to this repository alone, so `homebrew-tap.yml` pushes
+its branch and opens the pull request with a fine-grained PAT. On
+`NicolasSchuler/homebrew-tap` the PAT needs both `Contents: Read and write` and
+`Pull requests: Read and write`. It is stored as a **repository-level Actions
 secret** named `HOMEBREW_TAP_TOKEN` on `NicolasSchuler/delgui` (not an
-environment-scoped secret, because `cargo-dist`'s generated job does not attach
-a GitHub Actions `environment`).
+environment-scoped secret, because the job does not attach a GitHub Actions
+`environment`).
 
 If the token expires or rotates, update `HOMEBREW_TAP_TOKEN` under
 **Settings → Secrets and variables → Actions → Repository secrets**.

@@ -259,7 +259,26 @@ jobs:
             "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz"
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  ${archive}" | sha256sum -c -
           tar -xzf "${archive}" -C "${RUNNER_TEMP}" actionlint
-          "${RUNNER_TEMP}/actionlint" .github/workflows/ci.yml .github/workflows/pages.yml
+          "${RUNNER_TEMP}/actionlint" .github/workflows/ci.yml .github/workflows/homebrew-tap.yml .github/workflows/pages.yml
+      - name: Test Homebrew formula renderer
+        run: |
+          python3 - <<'PY'
+          import importlib.util, pathlib, sys
+          spec = importlib.util.spec_from_file_location("render", pathlib.Path("scripts/render_homebrew_formula.py"))
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          sums = "\n".join(f"{'a'*64}  delgui-{t}.tar.xz" for t in mod.TARGETS) + "\n"
+          rendered = mod.render("0.4.0", sums)
+          assert 'v0.4.0/delgui-aarch64-apple-darwin.tar.xz' in rendered
+          assert 'depends_on "git-delta"' in rendered
+          for bad_ver, bad_sums in [("0.4.0-rc.1", sums), ("0.4.0", "")]:
+              try:
+                  mod.render(bad_ver, bad_sums)
+              except ValueError:
+                  pass
+              else:
+                  sys.exit(f"expected ValueError for ({bad_ver!r}, {bad_sums!r})")
+          PY
       - name: Run zizmor
         uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:

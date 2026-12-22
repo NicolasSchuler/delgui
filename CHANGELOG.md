@@ -109,6 +109,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `main`. The manual describes only the version it comes with; what to know when you come from
   0.2.0 is in the install guide.
 - The released program is about 29% smaller.
+- Each stable release opens a pull request on the Homebrew tap. It used to push
+  a generated formula over the maintained one. `brew` installs the new version
+  after the pull request is merged.
 - (Rust API) Breaking: `Input` is now a byte-buffer newtype (`Input::new`, `Input::as_bytes -> &[u8]`)
   and can no longer name a file; `Delta::syntax_themes`, `Delta::languages` and `config::discover`
   now return `Result<_, DeltaError>` and replace the `try_` functions; `Options::ignore` groups the
