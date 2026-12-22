@@ -3,6 +3,7 @@
 .DS_Store
 
 # Subagent worktrees & local env overrides
+.agents/
 .claude/worktrees/
 .claude/settings.local.json
 .worktrees/
