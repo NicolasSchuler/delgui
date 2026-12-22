@@ -249,7 +249,7 @@ impl App {
                         .id(egui::Id::new("ignore-lines"))
                         .desired_width(ui::control_width(ui))
                         .hint_text("regular expression");
-                    let response = ui::typed(ui, |ui| ui.add_enabled(exact.is_none(), field));
+                    let response = ui::text_line(ui, exact.is_none(), field);
                     ui.ctx().accesskit_node_builder(response.id, |node| {
                         node.set_label("Ignore lines matching regular expression");
                         node.set_description(hint);

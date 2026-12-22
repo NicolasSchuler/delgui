@@ -12,7 +12,7 @@ use std::cmp::Reverse;
 use std::io::Write as _;
 use std::path::PathBuf;
 
-use super::{App, DestructiveAction, DocumentId, MAX_PANELS, panel_limit_notice};
+use super::{App, DestructiveAction, DocumentId, MAX_PANELS, SaveAction, panel_limit_notice};
 use crate::desktop;
 use crate::ui::Tone;
 
@@ -293,7 +293,7 @@ impl App {
                 }
             }
             Remedy::SaveElsewhere => {
-                self.save_result(self.alternate_save_action());
+                self.save_result(SaveAction::SaveAs);
             }
             Remedy::OpenInOtherPanel => {
                 if let Some(i) = self.free_panel() && let Some(path) = desktop::choose_file() {

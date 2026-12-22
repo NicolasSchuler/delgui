@@ -456,7 +456,7 @@ fn a_paused_panel_says_when_its_file_changed_underneath() {
     let ctx = egui::Context::default();
     let chips = |app: &mut App| {
         let (ctx, screen) = modal_test_context();
-        let mut output = ctx.run_ui(screen_input(screen), |ui| app.panel_row(ui, &ctx));
+        let mut output = ctx.run_ui(screen_input(screen), |ui| app.panel_row(ui));
         output.textures_delta.clear();
         node_texts(&output.platform_output.accesskit_update.unwrap())
     };

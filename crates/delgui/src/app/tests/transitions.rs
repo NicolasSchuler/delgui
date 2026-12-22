@@ -546,17 +546,17 @@ fn a_link_to_git_is_an_export_but_a_link_to_an_input_is_protected() {
     let (mut app, target) = git_fixture(dir.path());
     let copy = dir.path().join("link");
     std::os::unix::fs::symlink(&target, &copy).unwrap();
-    assert_eq!(app.save_result_to(app.reference, copy.clone(), SaveAction::Export), SaveOutcome::Saved);
+    assert_eq!(app.save_result_to(app.reference, copy.clone(), SaveAction::SaveAs), SaveOutcome::Saved);
     assert_eq!(std::fs::read(copy).unwrap(), b"first");
     assert_eq!(std::fs::read(&target).unwrap(), b"conflict");
     assert!(app.merge_unresolved());
     let protected = dir.path().join("input-link");
     std::os::unix::fs::symlink(dir.path().join("local"), &protected).unwrap();
-    let refused = app.save_result_to(app.reference, protected.clone(), SaveAction::Export);
+    let refused = app.save_result_to(app.reference, protected.clone(), SaveAction::SaveAs);
     assert!(matches!(refused, SaveOutcome::Refused(_)));
     assert!(protected.is_symlink());
     assert_eq!(std::fs::read(protected).unwrap(), b"local");
-    let failed = app.save_result_to(app.reference, dir.path().join("no-parent/copy"), SaveAction::Export);
+    let failed = app.save_result_to(app.reference, dir.path().join("no-parent/copy"), SaveAction::SaveAs);
     assert!(matches!(failed, SaveOutcome::Refused(_)));
     assert!(app.panels[app.reference].dirty);
     assert_eq!(std::fs::read(target).unwrap(), b"conflict");
@@ -585,7 +585,7 @@ fn a_git_target_that_is_a_link_is_replaced_and_a_copy_never_reaches_it() {
     let (near, far) = (dir.path().join("near"), dir.path().join("far"));
     symlink("linked", &near).unwrap();
     symlink("near", &far).unwrap();
-    assert_eq!(app.save_result_to(app.reference, far.clone(), SaveAction::Export), SaveOutcome::Saved);
+    assert_eq!(app.save_result_to(app.reference, far.clone(), SaveAction::SaveAs), SaveOutcome::Saved);
     assert_eq!(std::fs::read(&far).unwrap(), b"first");
     assert!(!far.is_symlink() && near.is_symlink() && !linked.exists());
 

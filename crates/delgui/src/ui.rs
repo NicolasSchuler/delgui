@@ -221,6 +221,15 @@ pub fn typed(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> egui::Response) -> egui::
     response
 }
 
+/// Add a line to type in, as high as the controls beside it and with its text as far
+/// from the edge. By itself egui makes it only as high as its text.
+pub fn text_line(ui: &mut Ui, enabled: bool, line: egui::TextEdit<'_>) -> egui::Response {
+    let height = ui.spacing().interact_size.y;
+    let line = line.min_size(Vec2::new(0.0, height)).vertical_align(Align::Center)
+        .margin(Vec2::new(ui.spacing().button_padding.x, 2.0));
+    typed(ui, |ui| ui.add_enabled(enabled, line))
+}
+
 /// Draw the handle that resizes `panel`: a hairline along its edge with a short
 /// grip, both in the accent colour while the handle is pointed at, dragged or has
 /// the keyboard. `name` says what it does, for someone who cannot see it.

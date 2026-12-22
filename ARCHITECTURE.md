@@ -46,7 +46,7 @@ crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
                          delgui-core::watch]
     app/render_controller single-flight worker, Cancel, RenderKey cache and last failure [-> document,
                          effects, settings, versions, delgui-core::{ansi, comparison, delta, fit, merge}]
-    app/messages         what went wrong or is left to do, and the button for it [-> desktop, document, ui]
+    app/messages         what went wrong or is left to do, and the button for it [-> desktop, document, merge_session, ui]
     app/navigation       per-pair hunk, Find, and scroll positions [-> document]
     app/preferences      committed settings, drafts, reset, discovery, effective Options [-> render_controller,
                          settings, delgui-core::{config, delta}]

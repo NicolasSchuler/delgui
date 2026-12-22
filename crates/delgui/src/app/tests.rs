@@ -18,6 +18,7 @@ mod journeys;
 mod layout;
 mod lifecycle;
 mod look;
+mod manual;
 mod merging;
 mod messages;
 mod navigation;

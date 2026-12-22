@@ -6,7 +6,9 @@ use egui::{Color32, Pos2, Rect, pos2, vec2};
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
 
 use super::painter::draw_only;
-use super::window::{Window, click, file, handle, open, open_sized, place_of, places, plain, rectangles, settle, texts};
+use super::window::{
+    Window, click, file, handle, open, open_sized, place_of, places, plain, press, rectangles, settle, texts,
+};
 use super::*;
 use crate::settings::UI_PT;
 use crate::theme::contrast;
@@ -235,6 +237,25 @@ fn a_ring_marks_the_line_of_a_menu_that_has_the_keyboard() {
             assert_eq!(control.rect(), place, "{menu}: the keyboard is not on {line:?}");
             check_ring(&window, &line, place);
         }
+    }
+}
+
+/// egui makes a line to type in only as high as its text.
+#[test]
+fn a_line_to_type_in_is_as_high_as_the_controls_beside_it() {
+    let (_dir, files) = pair();
+    for ui_pt in [10.0, 13.0, 20.0] {
+        let settings = Settings { ui_pt, settings_open: true, ..plain() };
+        let mut window = open(settings, Launch { files: files.clone(), ..Launch::default() });
+        let same = |window: &Window, line: &str, beside: &str| {
+            let [line_height, control] = [line, beside].map(|name| place_of(window, name).height());
+            assert!((line_height - control).abs() < 0.6, "{ui_pt} pt: {line:?} is {line_height} high, and {beside:?} {control}");
+        };
+        same(&window, "Ignore lines matching", "App theme");
+        press(&mut window, egui::Modifiers::COMMAND, Key::F);
+        same(&window, "Find in rendered diff", "Next difference");
+        click(&mut window, "Panel B language: ");
+        same(&window, "Language of panel B", "Detect automatically");
     }
 }
 

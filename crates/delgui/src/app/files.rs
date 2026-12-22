@@ -223,7 +223,6 @@ fn write_then_replace(
     }))
 }
 
-
 /// Rename replaces a directory entry, even when two names currently point to
 /// the same inode. Resolve parent aliases without following the last symlink.
 pub(super) fn same_entry(a: &Path, b: &Path) -> bool {

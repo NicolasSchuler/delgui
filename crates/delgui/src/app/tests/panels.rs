@@ -733,7 +733,7 @@ fn the_language_field_of_a_file_panel_takes_more_than_one_character() {
     let pass = |app: &mut App, events: Vec<egui::Event>| {
         let mut input = screen_input(screen);
         input.events = events;
-        let mut output = ctx.run_ui(input, |ui| app.panel_row(ui, &ctx));
+        let mut output = ctx.run_ui(input, |ui| app.panel_row(ui));
         output.textures_delta.clear();
         output.platform_output.accesskit_update.unwrap()
     };

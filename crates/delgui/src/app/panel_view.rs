@@ -68,7 +68,7 @@ impl App {
 
     /// One card per panel: what it holds, where it came from, and everything you
     /// can do to it behind a single menu that does not move.
-    pub(super) fn panel_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    pub(super) fn panel_row(&mut self, ui: &mut egui::Ui) {
         let t = ui::tokens(ui);
         let n = self.panels.len();
         // Cleared as well as resized: a panel that has since become the result
@@ -303,7 +303,6 @@ impl App {
                 PanelRequest::Remove => self.request_destructive(DestructiveAction::Remove(i)),
             }
         }
-        let _ = ctx;
     }
 
     /// Everything a panel can do, in one button that stays where it was. The
@@ -424,19 +423,18 @@ impl App {
                     let widgets = &mut ui.visuals_mut().widgets;
                     widgets.inactive.bg_stroke = Stroke::new(1.0, t.text_muted);
                     widgets.hovered.bg_stroke = Stroke::new(1.0, t.text_primary);
-                    ui::typed(ui, |ui| ui.add(
-                        egui::TextEdit::singleline(&mut text)
-                            // Its own id, not one counted from the widgets
-                            // above it. The sentence above is drawn only until
-                            // an override exists, so the first character typed
-                            // removed it, the field's position-derived id
-                            // changed, and focus -- which is held by id --
-                            // stayed with a widget that was no longer there:
-                            // "klingon" arrived as "k".
-                            .id(self.panels[i].language_id())
-                            .desired_width(140.0)
-                            .hint_text("rs, py, json…"),
-                    ))
+                    let field = egui::TextEdit::singleline(&mut text)
+                        // Its own id, not one counted from the widgets
+                        // above it. The sentence above is drawn only until
+                        // an override exists, so the first character typed
+                        // removed it, the field's position-derived id
+                        // changed, and focus -- which is held by id --
+                        // stayed with a widget that was no longer there:
+                        // "klingon" arrived as "k".
+                        .id(self.panels[i].language_id())
+                        .desired_width(140.0)
+                        .hint_text("rs, py, json…");
+                    ui::text_line(ui, true, field)
                 }).inner;
                 ui.ctx().accesskit_node_builder(language.id, |node| {
                     node.set_label(format!("Language of panel {}", title(i)));
@@ -554,7 +552,7 @@ impl App {
                 ui,
                 |ui| {
                     let row_width = ui.available_width();
-                    let selector = egui::ScrollArea::horizontal()
+                    egui::ScrollArea::horizontal()
                         .id_salt("pair-selector")
                         .auto_shrink([false, true])
                         .show(&mut ui::lane(ui, Vec2::new(row_width, strip_height)), |ui| {
@@ -724,86 +722,85 @@ impl App {
                                 }
                             }
                         });
-                    let _ = selector;
                 },
                 |ui| {
                     if merging {
-                    if ui::ghost(ui, "Stop building")
-                        .on_hover_text("Keep the text, put the take controls away.")
-                        .clicked()
-                    {
-                        stop = true;
-                    }
-                    if ui::ghost_enabled(ui, "Undo", can_undo)
-                        .on_hover_text("Put the result back as it was before the last take")
-                        .on_disabled_hover_text(self.result.undo_unavailable_reason())
-                        .clicked()
-                    {
-                        undo = true;
-                    }
-                    if let Some(tally) = &tally {
-                        if let Some((label, details)) = &tally.take
-                            && ui::ghost(ui, label).on_hover_text(details).clicked()
+                        if ui::ghost(ui, "Stop building")
+                            .on_hover_text("Keep the text, put the take controls away.")
+                            .clicked()
                         {
-                            take_undisputed = true;
+                            stop = true;
                         }
-                        // The names of the versions keep half of the strip.
-                        let whole = ui::small(format!("{}{}", tally.changes, tally.kept));
-                        let fits = ui.available_width() - ui::text_width(ui, whole.clone()) >= strip_width / 2.0;
-                        let count = ui.label((if fits { whole } else { ui::small(&tally.changes) }).color(t.text_muted));
-                        ui.ctx().accesskit_node_builder(count.id, |node| node.set_label(format!("{}{}", tally.changes, tally.kept)));
-                        if !fits && !tally.kept.is_empty() {
-                            count.on_hover_text(format!("{}{}", tally.changes, tally.kept));
+                        if ui::ghost_enabled(ui, "Undo", can_undo)
+                            .on_hover_text("Put the result back as it was before the last take")
+                            .on_disabled_hover_text(self.result.undo_unavailable_reason())
+                            .clicked()
+                        {
+                            undo = true;
                         }
-                    }
-                } else {
-                    let button = egui::Button::new("Combine…")
-                        .corner_radius(radius::CONTROL)
-                        .min_size(Vec2::new(0.0, 26.0));
-                    if let Some(reason) = self.combine_unavailable_reason() {
-                        ui.add_enabled(false, button).on_disabled_hover_text(reason);
+                        if let Some(tally) = &tally {
+                            if let Some((label, details)) = &tally.take
+                                && ui::ghost(ui, label).on_hover_text(details).clicked()
+                            {
+                                take_undisputed = true;
+                            }
+                            // The names of the versions keep half of the strip.
+                            let whole = ui::small(format!("{}{}", tally.changes, tally.kept));
+                            let fits = ui.available_width() - ui::text_width(ui, whole.clone()) >= strip_width / 2.0;
+                            let count = ui.label((if fits { whole } else { ui::small(&tally.changes) }).color(t.text_muted));
+                            ui.ctx().accesskit_node_builder(count.id, |node| node.set_label(format!("{}{}", tally.changes, tally.kept)));
+                            if !fits && !tally.kept.is_empty() {
+                                count.on_hover_text(format!("{}{}", tally.changes, tally.kept));
+                            }
+                        }
                     } else {
-                        let menu = egui::containers::menu::MenuButton::from_button(button);
-                        let response = ui::ringed(ui, radius::CONTROL, |ui| menu.ui(ui, |ui| {
-                            ui.label(ui::micro(ui, "start a result from").color(t.text_muted));
-                            for (i, label) in &seeds {
-                                if ui::menu_item(ui, label).clicked() {
-                                    seed = Some(Seed::Panel(*i));
+                        let button = egui::Button::new("Combine…")
+                            .corner_radius(radius::CONTROL)
+                            .min_size(Vec2::new(0.0, 26.0));
+                        if let Some(reason) = self.combine_unavailable_reason() {
+                            ui.add_enabled(false, button).on_disabled_hover_text(reason);
+                        } else {
+                            let menu = egui::containers::menu::MenuButton::from_button(button);
+                            let response = ui::ringed(ui, radius::CONTROL, |ui| menu.ui(ui, |ui| {
+                                ui.label(ui::micro(ui, "start a result from").color(t.text_muted));
+                                for (i, label) in &seeds {
+                                    if ui::menu_item(ui, label).clicked() {
+                                        seed = Some(Seed::Panel(*i));
+                                        ui.close();
+                                    }
+                                }
+                                if ui::menu_item(ui, "Start empty").clicked() {
+                                    seed = Some(Seed::Empty);
                                     ui.close();
                                 }
-                            }
-                            if ui::menu_item(ui, "Start empty").clicked() {
-                                seed = Some(Seed::Empty);
-                                ui.close();
-                            }
-                        }).0);
-                        response.on_hover_text(
-                            "Build a new panel out of these: take the differences you want \
-                             from either side, edit it by hand, then save or copy it.",
-                        );
-                    }
-                    if result_exists
-                        && ui::ghost(ui, "Back to the result")
-                            .on_hover_text("Make the result the baseline again")
+                            }).0);
+                            response.on_hover_text(
+                                "Build a new panel out of these: take the differences you want \
+                                 from either side, edit it by hand, then save or copy it.",
+                            );
+                        }
+                        if result_exists
+                            && ui::ghost(ui, "Back to the result")
+                                .on_hover_text("Make the result the baseline again")
+                                .clicked()
+                        {
+                            resume = result_panel;
+                        }
+                        // An action, so it sits with the actions rather than beside
+                        // the description on the left. Spelled out rather than
+                        // drawn as `⇄`: `ui::icon` may only be handed glyphs the
+                        // font chain is known to have.
+                        if ui::ghost_enabled(ui, "Swap", pair_has_text)
+                            .on_hover_text(format!(
+                                "Compare these two the other way round, so what is removed \
+                                 here is added there.  {}",
+                                keys::swap_label(),
+                            ))
+                            .on_disabled_hover_text("Both panels are empty")
                             .clicked()
-                    {
-                        resume = result_panel;
-                    }
-                    // An action, so it sits with the actions rather than beside
-                    // the description on the left. Spelled out rather than
-                    // drawn as `⇄`: `ui::icon` may only be handed glyphs the
-                    // font chain is known to have.
-                    if ui::ghost_enabled(ui, "Swap", pair_has_text)
-                        .on_hover_text(format!(
-                            "Compare these two the other way round, so what is removed \
-                             here is added there.  {}",
-                            keys::swap_label(),
-                        ))
-                        .on_disabled_hover_text("Both panels are empty")
-                        .clicked()
-                    {
-                        swap = true;
-                    }
+                        {
+                            swap = true;
+                        }
                     }
                 },
             );

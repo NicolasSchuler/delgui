@@ -92,7 +92,7 @@ fn compact_source_cards_share_a_top_and_fit_their_row() {
         let mut output = ctx.run_ui(screen_input(screen), |ui| {
             ui.set_max_height(106.0);
             bounds = ui.available_rect_before_wrap();
-            app.panel_row(ui, &ctx);
+            app.panel_row(ui);
         });
         output.textures_delta.clear();
         let [a, b] = app.panel_rects.as_slice() else { panic!("two cards") };
@@ -175,7 +175,7 @@ fn a_newly_added_panel_scrolls_into_the_minimum_width_viewport() {
     // visible on the following pass. A third pass proves the landed state is
     // stable rather than only protected by egui's newly-focused grace pass.
     for _ in 0..3 {
-        let mut output = ctx.run_ui(screen_input(screen), |ui| app.panel_row(ui, &ctx));
+        let mut output = ctx.run_ui(screen_input(screen), |ui| app.panel_row(ui));
         last_update = output.platform_output.accesskit_update.take();
         output.textures_delta.clear();
     }
@@ -226,7 +226,7 @@ fn a_long_panel_name_leaves_every_header_item_inside_the_card() {
         )),
         ..Default::default()
     };
-    let mut output = ctx.run_ui(input, |ui| app.panel_row(ui, &ctx));
+    let mut output = ctx.run_ui(input, |ui| app.panel_row(ui));
     let update = output
         .platform_output
         .accesskit_update
@@ -291,7 +291,7 @@ fn panel_header_distinguishes_active_paused_and_failed_follow() {
         app.panels[1].edited = edited;
         app.panels[1].disk_stale = unreadable.then(|| "Could not read it.".into());
         let (ctx, screen) = modal_test_context();
-        let mut output = ctx.run_ui(screen_input(screen), |ui| app.panel_row(ui, &ctx));
+        let mut output = ctx.run_ui(screen_input(screen), |ui| app.panel_row(ui));
         output.textures_delta.clear();
         let update = output.platform_output.accesskit_update.unwrap();
         for state in ["FOLLOWING", "FOLLOW PAUSED", "RELOAD FAILED"] {
@@ -703,7 +703,19 @@ fn where_there_is_room_a_message_takes_it_from_the_diff_alone() {
 }
 
 #[test]
-fn a_larger_window_never_shows_less_of_the_diff() {
+fn a_higher_window_never_shows_less_of_the_diff() {
+    let sizes = (SMALL.y as usize..1_400).step_by(23).map(|height| Vec2::new(SMALL.x, height as f32));
+    the_diff_never_shrinks(sizes, |before, now| now.y >= before.y - 0.5);
+}
+
+#[test]
+fn a_wider_window_never_shows_less_of_the_diff() {
+    // At 760 the result leaves the bottom for its side, and the diff gets taller for it.
+    let sizes = (SMALL.x as usize..1_800).step_by(20).map(|width| Vec2::new(width as f32, WIDE.y));
+    the_diff_never_shrinks(sizes, |before, now| now.x * now.y >= before.x * before.y);
+}
+
+fn the_diff_never_shrinks(sizes: impl Iterator<Item = Vec2> + Clone, shows_as_much: impl Fn(Vec2, Vec2) -> bool) {
     let dir = tempfile::tempdir().unwrap();
     let files = versions(dir.path());
     let sides = ResultPlacement::ALL.map(|placement| (placement, merge(dir.path())));
@@ -711,23 +723,13 @@ fn a_larger_window_never_shows_less_of_the_diff() {
         let settings = Settings { result_placement: placement, ..plain() };
         let what = if launch.mergetool.is_some() { "building" } else { "comparing" };
         let mut window = open_sized(SMALL, settings, launch);
-        let mut diff_at = |size: Vec2| {
+        let mut before = Vec2::ZERO;
+        for size in sizes.clone() {
             window.set_size(size);
             // A scrollbar that comes or goes makes room in the frame after.
             window.run_steps(3);
-            place_of(&window, "Diff scroll region").size()
-        };
-        let mut before = diff_at(SMALL);
-        for height in (SMALL.y as usize..1_400).step_by(23) {
-            let now = diff_at(Vec2::new(SMALL.x, height as f32));
-            assert!(now.y >= before.y - 0.5, "{what}, {placement:?}: {before:?} became {now:?} at a height of {height}");
-            before = now;
-        }
-        let mut before = diff_at(Vec2::new(SMALL.x, WIDE.y));
-        for width in (SMALL.x as usize..1_800).step_by(20) {
-            let now = diff_at(Vec2::new(width as f32, WIDE.y));
-            // At 760 the result leaves the bottom for its side, and the diff gets taller for it.
-            assert!(now.x * now.y >= before.x * before.y, "{what}, {placement:?}: {before:?} became {now:?} at a width of {width}");
+            let now = place_of(&window, "Diff scroll region").size();
+            assert!(shows_as_much(before, now), "{what}, {placement:?}: {before:?} became {now:?} at {size:?}");
             before = now;
         }
     }

@@ -1,7 +1,5 @@
-mod result_view;
-mod panel_view;
-mod diff_view;
 mod dialogs;
+mod diff_view;
 mod document;
 mod editor;
 mod effects;
@@ -11,10 +9,12 @@ mod font_list;
 mod merge_session;
 mod messages;
 mod navigation;
+mod panel_view;
 mod preferences;
 mod reader_tree;
 mod render_controller;
 mod result;
+mod result_view;
 mod settings_view;
 mod versions;
 
@@ -164,9 +164,6 @@ const MERGE_STATUS_REFRESH: Duration = Duration::from_secs(1);
 /// and past a handful the columns are too narrow to read anyway.
 pub(crate) const MAX_PANELS: usize = 6;
 
-/// Takes to remember. These are snapshots of a buffer that may be megabytes, so
-/// they are bounded twice; the Undo control goes quiet at the end of the history
-/// rather than silently doing nothing.
 /// How long a "Copied" or "Saved" confirmation stays up.
 const FLASH: Duration = Duration::from_secs(4);
 
@@ -204,6 +201,9 @@ static NO_PANEL_CHOSEN: LazyLock<String> =
 const ONE_COLUMN_NEVER_WRAPS: &str =
     "Wrap works side by side only. In one column, scroll sideways to read a long line.";
 
+/// Takes to remember. These are snapshots of a buffer that may be megabytes, so
+/// they are bounded twice; the Undo control goes quiet at the end of the history
+/// rather than silently doing nothing.
 pub(crate) const UNDO_DEPTH: usize = 100;
 pub(crate) const UNDO_BYTES: usize = 64_000_000;
 
@@ -2194,19 +2194,21 @@ impl App {
     /// Flip one of the toolbar's view modes, as its button does.
     fn flip_view(&mut self, mode: fn(&mut Settings) -> &mut bool) {
         let settings = &mut self.preferences.settings;
-        let before = (settings.side_by_side, settings.line_numbers, settings.wrap);
+        let before = (settings.side_by_side, settings.line_numbers);
         let on = mode(settings);
         *on = !*on;
         self.take_view_control(before);
     }
 
-    fn take_view_control(&mut self, before: (bool, bool, bool)) {
+    /// Stop inheriting from the gitconfig if it would turn on again what was just turned
+    /// off. `side_by_side` and `line_numbers` are what the two were before.
+    fn take_view_control(&mut self, (side_by_side, line_numbers): (bool, bool)) {
         let inherited = self.preferences.gitconfig.inherited_view_modes(self.preferences.features.iter().map(String::as_str));
         // Turning side-by-side off also removes our empty number-column
         // override, so a Numbers-off choice must remain effective in unified.
         let disables_inherited_mode =
-            (before.0 && !self.preferences.settings.side_by_side && inherited.side_by_side)
-            || ((before.0 || before.1) && !self.preferences.settings.line_numbers
+            (side_by_side && !self.preferences.settings.side_by_side && inherited.side_by_side)
+            || ((side_by_side || line_numbers) && !self.preferences.settings.line_numbers
                 && !self.preferences.settings.side_by_side && inherited.line_numbers);
         if self.preferences.settings.inherit_gitconfig && disables_inherited_mode {
             self.preferences.settings.inherit_gitconfig = false;
@@ -2395,7 +2397,7 @@ impl App {
                     let _ = self.save_result(SaveAction::Save);
                 }
                 Action::SaveResultAs => {
-                    let _ = self.save_result(self.alternate_save_action());
+                    let _ = self.save_result(SaveAction::SaveAs);
                 }
                 Action::TakeCurrentDifference => {
                     let hunk_count = self.shown_diff().map_or(0, |cached| cached.hunks.len());
@@ -2761,7 +2763,7 @@ impl App {
 
         // Build focusable widgets in their visual order. The mode rail gets a
         // bounded lane so the utility buttons retain room at 720 pt / 20 pt.
-        let before = (self.preferences.settings.side_by_side, self.preferences.settings.line_numbers, self.preferences.settings.wrap);
+        let before = (self.preferences.settings.side_by_side, self.preferences.settings.line_numbers);
         let opts = &mut self.preferences.settings;
         const ADD_PANEL: &str = "+ Panel";
         const SETTINGS: &str = "Settings";
@@ -3350,7 +3352,7 @@ impl eframe::App for App {
             egui::Panel::top(sources).frame(Frame::new().fill(t.surface).inner_margin(SOURCES_MARGIN)),
             available,
             source_panel_sizes(available, building, self.open_sources, least),
-            |ui| self.panel_row(ui, ctx),
+            |ui| self.panel_row(ui),
         );
 
         egui::Panel::top("pair")

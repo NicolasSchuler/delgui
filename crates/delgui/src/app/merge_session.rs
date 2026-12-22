@@ -16,7 +16,6 @@ use super::{MergeTool, Panel};
 pub(super) enum SaveAction {
     Save,
     SaveAs,
-    Export,
 }
 
 /// How a request to save the result ended.

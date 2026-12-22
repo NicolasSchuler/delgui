@@ -1400,72 +1400,6 @@ fn label_selection_active(ctx: &Context) -> bool {
         .has_selection()
 }
 
-/// Build the former one-block layout used by regression tests.
-///
-/// Production rendering now uses bounded chunks: egui stitches selection across
-/// adjacent labels, while the scroll view can omit chunks outside its viewport.
-///
-/// The rows are used exactly as given: trimming belongs to `ansi::body`, which
-/// has to be the only place that decides where the body starts, or the row
-/// indices the hunks were located against silently shift.
-///
-/// `columns` must be the width delta itself laid out against, not the window's
-/// current width: the padding below has to land where delta thought the right
-/// edge was, and during a re-render those two disagree.
-#[cfg(test)]
-pub fn to_layout_job(
-    rows: &[Line],
-    columns: usize,
-    font: FontId,
-    palette: &Palette,
-    line_height: f32,
-) -> LayoutJob {
-    let mut job = LayoutJob::default();
-    job.wrap.max_width = f32::INFINITY;
-    let plain = TextFormat {
-        font_id: font.clone(),
-        // A blank line takes its height from the format of whatever *opened*
-        // the paragraph -- which is this newline. Leave it unset and every empty
-        // row in the diff is shorter than the rows around it.
-        line_height: Some(line_height),
-        ..Default::default()
-    };
-
-    for (idx, line) in rows.iter().enumerate() {
-        if idx > 0 {
-            job.append("\n", 0.0, plain.clone());
-        }
-        let mut used = 0usize;
-        for span in &line.spans {
-            used += UnicodeWidthStr::width(span.text.as_str());
-            job.append(
-                &span.text,
-                0.0,
-                format_for(&span.style, font.clone(), palette, line_height),
-            );
-        }
-        // `ESC[K` asks the terminal to paint the current background out to the
-        // right edge. delta already knows the column count -- we passed it via
-        // --width -- so padding with spaces in that background reproduces it
-        // exactly, and keeps the whole diff inside one selectable text block.
-        if let Some(bg) = line.fill_to_eol
-            && columns > used
-        {
-            let pad = " ".repeat(columns - used);
-            let style = Style {
-                bg: Some(bg),
-                ..Default::default()
-            };
-            job.append(
-                &pad,
-                0.0,
-                format_for(&style, font.clone(), palette, line_height),
-            );
-        }
-    }
-    job
-}
-
 fn format_for(style: &Style, font: FontId, palette: &Palette, line_height: f32) -> TextFormat {
     let (mut fg, mut bg) = (
         style
@@ -2726,15 +2660,5 @@ mod tests {
             prepared.chunk_count(),
             "off-screen chunks stopped being children of the diff scroll view",
         );
-    }
-
-    #[test]
-    fn legacy_layout_job_keeps_padding_until_the_owner_integrates_prepared_labels() {
-        let rows = [Line {
-            spans: vec![span("abc", None)],
-            fill_to_eol: Some(Color::Indexed(1)),
-        }];
-        let job = to_layout_job(&rows, 8, FontId::monospace(12.0), &palette(), 16.0);
-        assert_eq!(job.text, "abc     ");
     }
 }

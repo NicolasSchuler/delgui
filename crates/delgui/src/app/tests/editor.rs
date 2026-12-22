@@ -116,7 +116,7 @@ fn a_long_text_wakes_the_window_to_be_wrapped() {
     let mut frame = |width: f32, time: f64| {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 300.0));
         let input = egui::RawInput { time: Some(time), ..screen_input(screen) };
-        let mut output = ctx.run_ui(input, |ui| app.panel_row(ui, &ctx));
+        let mut output = ctx.run_ui(input, |ui| app.panel_row(ui));
         output.textures_delta.clear();
         let lines = output.shapes.iter().find_map(|clipped| match &clipped.shape {
             egui::Shape::Text(shape) if shape.galley.text().len() > 50_000 => Some(shape.galley.clone()),

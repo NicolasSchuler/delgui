@@ -546,12 +546,11 @@ impl App {
                             }
                         });
                     }
-                    let response = ui.add(
-                        egui::TextEdit::singleline(&mut self.find_query)
-                            .id(find_id)
-                            .desired_width(180.0)
-                            .hint_text("Search rendered text"),
-                    );
+                    let field = egui::TextEdit::singleline(&mut self.find_query)
+                        .id(find_id)
+                        .desired_width(180.0)
+                        .hint_text("Search rendered text");
+                    let response = ui::text_line(ui, true, field);
                     ui.ctx().accesskit_node_builder(response.id, |node| {
                         node.set_label("Find in rendered diff");
                     });

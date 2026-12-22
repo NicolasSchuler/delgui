@@ -144,10 +144,6 @@ impl App {
 
     /// Save As is an export in mergetool mode, so name the effect rather than
     /// suggesting that it retargets Git's canonical MERGED file.
-    pub(super) fn alternate_save_action(&self) -> SaveAction {
-        if self.mergetool.is_some() { SaveAction::Export } else { SaveAction::SaveAs }
-    }
-
     pub(super) fn alternate_result_save_label(&self) -> &'static str {
         if self.mergetool.is_some() {
             "Export copy…"
@@ -198,7 +194,7 @@ impl App {
                 ui.close();
             }
             if !first_save && ui::menu_item(ui, self.alternate_result_save_label()).clicked() {
-                act.save = Some(self.alternate_save_action());
+                act.save = Some(SaveAction::SaveAs);
                 ui.close();
             }
             ui.label(ui::micro(ui, "place").color(t.text_muted));

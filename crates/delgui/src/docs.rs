@@ -550,7 +550,7 @@ pub fn reference() -> String {
     d.push_str("| setting | choice | what it does |\n| --- | --- | --- |\n");
     for c in Context::ALL {
         let lines = match c {
-            // A million is the argument, not the offer: it is "the whole file".
+            // The number behind it is no offer: it means "the whole file".
             Context::Whole => String::new(),
             other => format!(" ({} lines)", other.lines()),
         };
@@ -1190,15 +1190,8 @@ mod imports;
 mod tests {
     use super::imports::Sources;
     use super::*;
-    use crate::app::{App, Catalogs, Launch};
-    use delgui_core::delta::Delta;
-    use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable as _;
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
-    use std::time::{Duration, Instant};
-
-    type Window = Harness<'static, App>;
 
     fn root() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -1230,63 +1223,6 @@ mod tests {
         let mut found = Vec::new();
         collect(&base, &base, &mut found);
         found
-    }
-
-    /// The app over the real delta, as a first launch opens it apart from the
-    /// size. Read by what it paints and used by its controls, because that is
-    /// all a page can describe.
-    fn open(size: egui::Vec2, settings: Settings, launch: Launch) -> Window {
-        let delta = Delta::discover().expect("this test requires `delta` on PATH");
-        let settings = Settings { inherit_gitconfig: false, ..settings };
-        Harness::builder().with_size(size).with_os(egui::os::OperatingSystem::Mac).build_eframe(|cc| {
-            cc.egui_ctx.set_fonts(crate::fonts::test_definitions());
-            crate::theme::install(&cc.egui_ctx, settings.ui_pt, settings.mono_pt);
-            App::new(delta.clone(), Catalogs::look_up(&delta), settings, launch)
-        })
-    }
-
-    /// The text a reader can see in the last frame, piece by piece.
-    fn painted(window: &Window) -> Vec<String> {
-        fn collect(shape: &egui::Shape, clip: egui::Rect, found: &mut Vec<String>) {
-            match shape {
-                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, clip, found)),
-                egui::Shape::Text(text) if clip.expand(0.5).contains_rect(text.visual_bounding_rect()) => {
-                    found.push(text.galley.text().to_owned());
-                }
-                _ => {}
-            }
-        }
-        let mut found = Vec::new();
-        for clipped in &window.output().shapes {
-            collect(&clipped.shape, clipped.clip_rect, &mut found);
-        }
-        found
-    }
-
-    /// Steps until `sought` is among the painted text. delta answers from its
-    /// own thread, so this waits for what a reader would wait for.
-    fn wait_for(window: &mut Window, sought: impl Fn(&str) -> bool) -> String {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            window.step();
-            let texts = painted(window);
-            if let Some(found) = texts.iter().find(|text| sought(text)) {
-                return found.clone();
-            }
-            assert!(Instant::now() < deadline, "it never appeared; the window shows {texts:#?}");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    /// Clicks the first control whose spoken name starts with `name`.
-    fn click(window: &mut Window, name: &str) {
-        window
-            .query_all_by(|node| node.label().is_some_and(|label| label.starts_with(name)))
-            .next()
-            .unwrap_or_else(|| panic!("nothing is called {name:?}; the window shows {:#?}", painted(window)))
-            .click();
-        // A menu measures itself in one frame and takes its place in the next.
-        window.run_ok();
     }
 
     /// The generated file is committed, so a change to a default, a chord, a
@@ -1836,57 +1772,5 @@ mod tests {
             }
         }
         assert!(stray.is_empty(), "these describe an older release outside docs/install.md:\n{}", stray.join("\n"));
-    }
-
-    /// What a side placement costs is a count the window shows, so the reference
-    /// quotes that count rather than an estimate.
-    #[test]
-    fn the_reference_states_the_columns_a_side_placement_costs() {
-        let columns = |placement| {
-            let launch = Launch { preload: Some("one\ntwo\n".into()), combine: true, ..Launch::default() };
-            let settings = Settings { result_placement: placement, ..Settings::default() };
-            let mut window = open(egui::vec2(1600.0, 900.0), settings, launch);
-            click(&mut window, "Compare");
-            let shown = wait_for(&mut window, |text| text.ends_with(" columns"));
-            shown.trim_end_matches(" columns").parse::<usize>().expect("a column count")
-        };
-        let [bottom, left, right] = ResultPlacement::ALL.map(columns);
-        assert_eq!(left, right, "the two sides cost the same");
-        let cost = format!("about {} of the {bottom} diff columns in a 1600 px window", bottom - right);
-        assert!(reference().contains(&cost), "the reference does not say {cost:?}");
-    }
-
-    /// A newcomer follows the first page step by step, so the walk is taken here
-    /// as it is written: a label, a count or a button that the page names and
-    /// the window does not show fails, and so does a count it leaves out.
-    #[test]
-    fn the_first_comparison_page_describes_what_the_window_shows() {
-        let page = read("docs/guide.md");
-        let on_the_page = |label: &'static str| {
-            assert!(page.contains(&format!("**{label}**")), "docs/guide.md does not name {label:?}");
-            label
-        };
-        let mut window = open(egui::vec2(1240.0, 860.0), Settings::default(), Launch::default());
-        for (panel, text) in ["Panel A editor", "Panel B editor"].iter().zip(tutorial_inputs()) {
-            click(&mut window, panel);
-            window.event(egui::Event::Paste(text.into()));
-            window.step();
-        }
-        for count in ["1 of 1", "2 differences in 1 block"].map(on_the_page) {
-            wait_for(&mut window, |text| text == count);
-        }
-
-        click(&mut window, on_the_page("Combine…"));
-        click(&mut window, on_the_page("A · Pasted text"));
-        wait_for(&mut window, |text| text == "2 changes from B");
-        let take = on_the_page("Use B's version");
-        assert_eq!(painted(&window).iter().filter(|text| *text == take).count(), 2, "a button for each change");
-        click(&mut window, take);
-        wait_for(&mut window, |text| text == "1 change from B");
-        let result = window.get_by(|node| node.label().is_some_and(|label| label.starts_with("Result editor")));
-        let result = result.value().expect("the result editor holds text");
-        for line in ["timeout_seconds=45", "retries=2"] {
-            assert!(page.contains(&format!("`{line}`")) && result.lines().any(|l| l == line), "{line} in {result:?}");
-        }
     }
 }
