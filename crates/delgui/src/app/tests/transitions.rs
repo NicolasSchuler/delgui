@@ -453,8 +453,9 @@ fn watch_rerender_replaces_the_gui_snapshot_and_copyable_patch() {
 
 #[test]
 fn retrying_catalogs_uses_current_preferences_and_keeps_unfinished_input() {
+    let mut saved = Settings::default();
     let mut prefs = Preferences::load(
-        Settings::default(), Err(DeltaError::NotFound), Err(DeltaError::GitNotFound), &mut Vec::new(),
+        saved.clone(), &mut saved, Err(DeltaError::NotFound), Err(DeltaError::GitNotFound), &mut Vec::new(),
     );
     let ctx = egui::Context::default();
     let delta = Delta::discover().unwrap();
@@ -463,7 +464,7 @@ fn retrying_catalogs_uses_current_preferences_and_keeps_unfinished_input() {
     let numbers = prefs.settings.line_numbers;
     prefs.ignore_draft = "[".into();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while prefs.poll_retry().is_none() {
+    while prefs.poll_retry(&mut saved).is_none() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(2));
     }

@@ -13,8 +13,10 @@ delgui puts it in a separate **result** panel. Your input files stay as they wer
    difference from the result on the left to B on the right.
 3. Click **Use B's version** above a difference to replace just those lines in the result.
    To take the one with the blue bar from the keyboard, press <kbd>⌘⇧Enter</kbd> or
-   <kbd>Ctrl+Shift+Enter</kbd>. If it is out of view, the first press only shows it.
-   **Take all** takes every change from B that does not replace something you already have.
+   <kbd>Ctrl+Shift+Enter</kbd>. If it is out of view, the first press only shows it. The
+   shortcut skips what would replace a change you already have. That needs the button.
+   With several changes left, **Take all** takes them in one step. It says **Take 2 of 5** if
+   the others would replace something, and leaves those to you.
 4. Switch to another tab to take changes from that version. If two versions changed the
    same lines, a note beside the button says what you would lose. Take the closer one and
    edit the result by hand.

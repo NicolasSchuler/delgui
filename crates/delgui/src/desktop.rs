@@ -31,9 +31,8 @@ pub fn choose_destination(name: String, folder: Option<PathBuf>) -> Option<PathB
 /// The clipboard's contents as text, or `None` if the clipboard cannot be
 /// opened or holds no text.
 ///
-/// Every failure folds into `None` because both callers -- `--paste` at launch
-/// and pasting into a fresh panel -- have the same answer to all of them: there
-/// is nothing to paste. Both say so; the second points at dropping a file.
+/// Every failure folds into `None`, because all callers have the same answer to
+/// all of them: there is nothing to paste.
 #[cfg(not(test))]
 pub fn clipboard_text() -> Option<String> {
     pasteable(arboard::Clipboard::new().ok()?.get_text().ok()?)

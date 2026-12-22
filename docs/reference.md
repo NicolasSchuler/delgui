@@ -63,7 +63,7 @@ Open the shortcut list with `⌘/` on macOS, `Ctrl+/` on Linux or the **?** butt
 | --- | --- | --- |
 | **Save the result to a file.** Asks where the first time. In a [Git merge](git.md), writes `MERGED`. | <kbd>`⌘S`</kbd> | <kbd>`Ctrl+S`</kbd> |
 | **Save the result as a new file.** In a Git merge, **Export copy…** to a separate file leaves the conflict unresolved. | <kbd>`⌘⇧S`</kbd> | <kbd>`Ctrl+Shift+S`</kbd> |
-| **Take the current difference into the result.** Takes the difference with the blue bar and goes on to the next change. If it is out of view, the first press only shows it. Never puts original text back. | <kbd>`⌘⇧Enter`</kbd> | <kbd>`Ctrl+Shift+Enter`</kbd> |
+| **Take the current difference into the result.** Takes the difference with the blue bar and goes on to the next change. If it is out of view, the first press only shows it. What would replace something in the result, or put original text back, needs its button. | <kbd>`⌘⇧Enter`</kbd> | <kbd>`Ctrl+Shift+Enter`</kbd> |
 | **Undo the last take.** In a source panel, and in a result you have typed in, this affects typing. | <kbd>`⌘Z`</kbd> | <kbd>`Ctrl+Z`</kbd> |
 | **Redo the last take.** In a source panel, and in a result you have typed in, this affects typing. | <kbd>`⌘⇧Z`</kbd> | <kbd>`Ctrl+Shift+Z`</kbd> |
 
@@ -229,7 +229,7 @@ Above each difference in the diff is a button that copies the candidate’s line
 | --- | --- |
 | Use B's version | Brings in a change that B made. A note beside it says if another change would go. |
 | Restore A's text | Takes a change out of the result again. B has the same text there as A, the version you started from. In a merge for Git it reads **Restore the original text**. |
-| Take all | Brings in every change from B, except those in an open conflict and those that would replace something in the result. Undo takes them all back at once. |
+| Take all | Brings in every change from B in one step, if there are several. It says **Take 2 of 5** if the others are in an open conflict or would replace something in the result. Undo takes them all back at once. |
 
 ### Result placement
 
@@ -429,7 +429,7 @@ A and B reach Git through pipes (`/dev/fd/N`). delgui pipes the patch to delta a
 | `--features=` | The ticked feature presets, separated by spaces. Passed even when empty, so that unticking everything genuinely disables them: without it, `delta.features` would apply. Left out when gitconfig is off and nothing is ticked. |
 | `--no-gitconfig` | Use my `[delta]` gitconfig, when off. delta's output also depends on the folder it runs in, which picks up a repository's own `[delta]` section; this flag is the only way to rule both out, because delta ignores `GIT_CONFIG_GLOBAL`. |
 
-`--hunk-header-style=line-number` is stated even though it is delta's default, because a `[delta]` section can set the style to `omit`, and then there would be no row to find.
+`--hunk-header-style=line-number` is stated because a `[delta]` section can set the style to `omit`, and then there would be no row to find. delta's own default is `line-number syntax`, which only adds colours to a row that is removed anyway.
 
 ### Forced while building a result
 

@@ -172,8 +172,8 @@ offscreen, by one script:
 scripts/showcase.sh
 ```
 
-It runs the ignored scenes in
-[`crates/delgui/src/app/showcase.rs`](crates/delgui/src/app/showcase.rs). Each builds the real
+It runs the ignored test in
+[`crates/delgui/src/app/showcase.rs`](crates/delgui/src/app/showcase.rs). Each scene builds the real
 app with an empty gitconfig and default preferences, then renders at 2× through
 `egui_kittest` and wgpu. No window opens, focus stays on your desktop and the clipboard
 is untouched. Each scene has a dark PNG and a `-light.png` variant.
@@ -196,11 +196,12 @@ print its dimensions and size, which should stay under 250 KB.
   attributes file can change the hunk headers. The scenes themselves leave out your gitconfig and
   `BAT_THEME`.
 - The output depends on the installed delta and on the system's interface font. Run the script
-  deliberately, when the app's look or the example pair changes. It is not part of the test
+  deliberately, when the app's look or the example pair changes. Drawing is not part of the test
   suite and never runs in CI.
-- Each scene checks what its image needs before it writes anything: no wrapped diff line, no
-  banner, the *4 differences in 1 block* note on screen in the hero, and in the merge scene three
-  **Use B's version** rows inside the diff above the result, and the result editor shown whole.
+- Each scene checks what its image needs before it is drawn: no wrapped diff line, no banner, the
+  *4 differences in 1 block* note on screen in the hero, and in the merge scene three **Use B's
+  version** rows inside the diff above the result, and the result editor shown whole. On a Mac the
+  test suite makes the same checks, without drawing anything.
 - Review every image before committing it anyway: no tofu boxes, a complete diff, the *1 of 1*
   counter and its note in the hero, the *3 changes from B* count and the three take rows in
   the merge scene, and nothing from your own machine.

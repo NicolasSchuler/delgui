@@ -309,8 +309,8 @@ impl App {
     /// old header grew and shrank as a panel changed state, so the control you
     /// were reaching for moved out from under the cursor.
     ///
-    /// The two items that need the whole `App` back before they can run say so
-    /// by returning; the rest borrow it here and are done.
+    /// What needs the whole `App` back before it can run is returned; the rest
+    /// borrows it here and is done.
     pub(super) fn panel_menu(&mut self, ui: &mut egui::Ui, i: usize, t: &Tokens) -> Option<PanelRequest> {
         let mut request = None;
         let button = egui::Button::new(RichText::new("⋯").color(t.text_secondary))

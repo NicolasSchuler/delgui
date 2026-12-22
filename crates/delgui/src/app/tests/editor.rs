@@ -398,6 +398,29 @@ fn editing_a_text_with_windows_line_ends_keeps_them() {
     assert_eq!(text(&window, 0), "onex\r\n\r\ntwo\r\nthree");
 }
 
+/// A take above the cursor changes the text under it, and the cursor can then be between the two
+/// characters of a line end. What a dead key shows until it is done has to go again from there too.
+#[test]
+fn what_is_composed_after_a_take_leaves_nothing_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let [ten, nine] = ["10", "9"].map(|n| format!("a = {n}\r\nb\r\none\r\ntwo\r\n"));
+    let files = vec![file(dir.path(), "a.txt", &ten), file(dir.path(), "b.txt", &nine)];
+    let mut window = open(plain(), Launch { files, combine: true, ..Launch::default() });
+    click_first_line(&mut window, "Result editor");
+    for key in [Key::ArrowDown, Key::ArrowDown, Key::End] {
+        press(&mut window, egui::Modifiers::NONE, key);
+    }
+    press(&mut window, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Enter);
+    assert_eq!(text(&window, 2), nine);
+    let shown = |text: &str| egui::ImeEvent::Preedit { text: text.into(), active_range_chars: None };
+    for step in [shown("´"), shown(""), egui::ImeEvent::Commit("é".into())] {
+        window.event(egui::Event::Ime(step));
+        window.step();
+    }
+    settle(&mut window);
+    assert_eq!(text(&window, 2), nine.replace("one", "oneé"));
+}
+
 #[test]
 fn a_new_line_ends_like_the_lines_around_it() {
     let dir = tempfile::tempdir().unwrap();

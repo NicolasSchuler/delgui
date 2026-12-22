@@ -70,9 +70,7 @@ impl TextBuffer for Lines<'_> {
         if text.is_empty() {
             return 0;
         }
-        // In front of a line end instead of into it. The cursor goes by what is returned.
-        let moved = usize::from(self.splits_line_end(at));
-        let at = self.byte_index_from_char_index(at).0 - moved;
+        let at = self.byte_index_from_char_index(at).0;
         let (before, after) = self.0.split_at(at);
         // As the line ends that it goes into, or the one before it if that is the last one.
         let windows = match (after.find('\n'), before.rfind('\n')) {
@@ -82,7 +80,7 @@ impl TextBuffer for Lines<'_> {
         };
         let text = if windows { text.replace("\r\n", "\n").replace('\n', "\r\n").into() } else { Cow::Borrowed(text) };
         self.0.to_mut().insert_str(at, &text);
-        text.chars().count() - moved
+        text.chars().count()
     }
 
     fn delete_char_range(&mut self, range: Range<CharIndex>) {
@@ -91,12 +89,16 @@ impl TextBuffer for Lines<'_> {
     }
 
     /// egui has every deletion go through here: of a selection, a character, a word or a line.
+    /// So does everything it inserts, to go to the place that this returns. Without a selection
+    /// that is only the cursor, which is in the middle of a line end if the text around it was
+    /// replaced from elsewhere.
     fn delete_selected_ccursor_range(&mut self, [min, max]: [CCursor; 2]) -> CCursor {
         let (mut start, mut end) = (min.index, max.index);
-        if start < end {
-            if self.splits_line_end(start) {
-                start.0 -= 1;
-            }
+        let selected = start < end;
+        if self.splits_line_end(start) {
+            start.0 -= 1;
+        }
+        if selected {
             if self.splits_line_end(end) {
                 // Behind other text the line end was not meant, however it looks to egui.
                 end.0 = if end.0 == start.0 + 1 { end.0 + 1 } else { end.0 - 1 };

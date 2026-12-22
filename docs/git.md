@@ -83,9 +83,10 @@ Each conflicted file gets its own window.
    `trustExitCode` enabled, Git stages the resolved file. Review the staged result with
    `git diff --cached` before continuing your merge or rebase.
 
-**delgui asks before it saves an unfinished merge.** It names the lines of each conflict you have
-not decided and of each change that is gone from the result. **Go back** shows you the first one.
-**Save anyway** tells Git that the file is finished as it is.
+**delgui asks before it saves an unfinished merge.** It names the lines of conflicts you have not
+decided and of changes that are gone from the result. If there are more than four, it counts the
+rest. **Go back** shows you the first one. **Save anyway** tells Git that the file is finished as
+it is.
 
 **No conflict left?** Sometimes the changes of both sides go together without your help. Git still
 waits for you to save the result. Closing the window without that leaves the conflict open.

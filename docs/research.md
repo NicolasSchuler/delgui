@@ -163,10 +163,11 @@ filters events back down by name. `survives_an_atomic_rename_save` performs two
 consecutive rename-saves and fails if the second goes unnoticed.
 
 Two consequences worth knowing. macOS FSEvents delivers with latency and will
-report writes from just *before* the watch was established, so the first poll
-after registering has to be discarded or the app re-diffs spuriously on startup.
-And a save is rarely a single event, while a file caught mid-write reads as
-truncated -- so events are coalesced for 180 ms before re-reading.
+report writes from just *before* the watch was established, while a save between
+reading a file and watching it has no event at all. So following starts with one
+more look at the file, and a file with the same text starts no comparison. And a
+save is rarely a single event, while a file caught mid-write reads as truncated
+-- so events are coalesced for 180 ms before re-reading.
 
 ## 9. Prior art
 
@@ -558,7 +559,7 @@ for every megabyte it is handed: both panels for the diff step, the patch for de
 4 MB panels make a 6.9 MB patch and get 70 s, nine times the slowest run measured here and well
 over twice the 29.8 s case; a 50 KB pair gets 15.4 s where it had 15. Because delta's allowance
 follows the patch, shrinking the patch shrinks the allowance too — but the 15 s floor does not
-shrink, so a smaller patch still clears it, and the timeout banner says so: choosing *Changes
+shrink, so a smaller patch still clears it, and the timeout banner says so: choosing *Differences
 only* took the sparse 4 MB pair from 3.2 s at whole-file context to 0.42 s, and the busy one from
 4.2 s to 2.7 s.
 

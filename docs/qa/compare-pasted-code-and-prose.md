@@ -30,7 +30,7 @@ def load(path):
 
 ## Walkthrough
 
-1. Paste the older snippet into A and the newer one into B. A small chip under each panel should read `py`. Hover a chip: the tooltip should say the language was sniffed from the content and that you can click to set it yourself. In the diff, Python keywords and strings should be coloured, and the added `, "records"` should be the only marked change.
+1. Paste the older snippet into A and the newer one into B. A small chip in each panel's header should read `py`. Hover a chip: the tooltip should say the language was sniffed from the content and that you can click to set it yourself. In the diff, Python keywords and strings should be coloured, and the added `, "records"` should be the only marked change.
 2. Replace both panels with prose. Select all in A and paste the contents of `examples/motivation_draft1.txt`, then do the same in B with `examples/motivation_draft2.txt`. Both chips should read `prose`. The diff should show the changed words with no syntax colouring on the surrounding text.
 3. Click B's chip, type `md` into the field, and close the menu. The chip should read `md`. Record whether the rendering changes. Reopen the chip and choose **Detect automatically**. The chip should return to `prose`.
 4. Replace A with `{"retries": 3, "mode": "safe"}` and B with `{"retries": 5, "mode": "safe"}`. Both chips should read `json`, and only the digit should be marked as changed.

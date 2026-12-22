@@ -667,7 +667,7 @@ impl App {
         } = launch;
         // Before anything below repairs it: a repair is a change this session
         // made, and has to win over the stale value still in the file.
-        let last_saved = settings_before_repairs.unwrap_or_else(|| settings.clone());
+        let mut last_saved = settings_before_repairs.unwrap_or_else(|| settings.clone());
         let mut panels = vec![Panel::empty(), Panel::empty()];
         let mut messages = Messages::default();
         let mut mergetool_load_failed = false;
@@ -748,7 +748,7 @@ impl App {
             startup_notices.push(message.clone());
         }
         let show_settings = settings.settings_open;
-        let preferences = Preferences::load(settings, themes, gitconfig, &mut startup_notices);
+        let preferences = Preferences::load(settings, &mut last_saved, themes, gitconfig, &mut startup_notices);
         for notice in startup_notices {
             messages.report(About::Note, Tone::Warning, notice, None);
         }
@@ -1008,6 +1008,8 @@ impl App {
             panel.changed();
             if panel.result {
                 self.result.changed(panel);
+            } else {
+                self.result.recognise(panel);
             }
         }
         self.renders.retain_documents(&self.panels);
@@ -1113,8 +1115,9 @@ impl App {
         if self.is_fresh() {
             self.messages.settle(&About::Take);
             let lacks = self.shown_diff().and_then(|cached| cached.effects.as_ref()?.lacks);
+            let result = self.result_panel().map(|i| self.panels[i].version());
             if self.merging() && let Some(session) = &mut self.mergetool {
-                session.lacks = lacks;
+                session.lacks = result.zip(lacks);
             }
         }
     }
@@ -1144,14 +1147,11 @@ impl App {
             title(self.reference), self.panels[self.reference].name().replace(['\r', '\n', '\t'], " "),
             title(self.shown), self.panels[self.shown].name().replace(['\r', '\n', '\t'], " "),
         );
+        // Git writes hunks for whatever the texts contain, because it is always given `--text`.
         let patch = String::from_utf8_lossy(&cached.patch);
-        if let Some((_, hunks)) = patch.split_once("\n@@ ") {
-            text.push_str("@@ ");
-            text.push_str(hunks);
-        } else {
-            // Git treats text containing NUL as binary and emits no line hunks.
-            text.push_str("Files differ without a text hunk.\n");
-        }
+        let (_, hunks) = patch.split_once("\n@@ ")?;
+        text.push_str("@@ ");
+        text.push_str(hunks);
         Some(text)
     }
 
@@ -1375,12 +1375,13 @@ impl App {
     }
 
     /// The first difference from `n` on, and then from the top, that brings in a change
-    /// of the version on screen. Where nobody knows what a take does, that is `n`.
+    /// of the version on screen and costs the result nothing. Where nobody knows what a
+    /// take does, that is `n`.
     fn next_change(&self, n: usize) -> Option<usize> {
         let cached = self.shown_diff()?;
         let Some(effects) = &cached.effects else { return Some(n) };
         let count = effects.takes.len();
-        (0..count).map(|i| (n + i) % count).find(|&i| effects.takes[i].effect != Effect::RestoresOriginal)
+        (0..count).map(|i| (n + i) % count).find(|&i| effects.takes[i].effect == Effect::OwnChange)
     }
 
     fn show_candidate(&mut self, i: usize) {
@@ -1552,8 +1553,9 @@ impl App {
         if let Some(conflict) = left.conflicts.first() {
             self.show_place(conflict.clone(), None);
         }
+        let result = self.result_panel().map(|i| self.panels[i].version());
         if let Some(session) = &mut self.mergetool {
-            session.lacks = Some(left.into());
+            session.lacks = result.map(|version| (version, left.into()));
         }
     }
 
@@ -1782,7 +1784,7 @@ impl App {
             return self.refuse_merge_save();
         }
         let Some(i) = self.result_panel() else {
-            let text = "There is no result to save yet. Combine… under the diff starts one from any panel.";
+            let text = "There is no result to save yet. Combine… above the diff starts one from any panel.";
             self.messages.report(About::NoResult, Tone::Warning, text, None);
             return SaveOutcome::Refused(text.into());
         };
@@ -2305,7 +2307,15 @@ impl App {
             }
             Action::TakeCurrentDifference if self.is_fresh() => match self.shown_diff() {
                 Some(diff) if diff.problem.is_none() && (diff.hunks.is_empty() || self.next_change(0).is_none()) => {
-                    format!("There is nothing left to take from panel {}", title(shown))
+                    let takes = diff.effects.as_ref().map_or(&[][..], |effects| &effects.takes);
+                    if takes.iter().any(|take| take.effect != Effect::RestoresOriginal) {
+                        format!(
+                            "What is left in panel {} would replace something in the result. Use its button for that.",
+                            title(shown),
+                        )
+                    } else {
+                        format!("There is nothing left to take from panel {}", title(shown))
+                    }
                 }
                 _ => return None,
             },
@@ -2404,7 +2414,7 @@ impl App {
                     if hunk_count > 0 {
                         let current = self.navigation.hunk_cursor.min(hunk_count - 1);
                         // A shortcut pressed again and again must not take out of the result
-                        // what others put there. That has a button.
+                        // what others put there, nor decide a conflict again. That has a button.
                         match self.next_change(current) {
                             Some(n) if n == current && self.navigation.in_view.contains(&n) => self.take_hunk(n, ctx),
                             // Nobody has seen yet what would be taken. The next press takes it.
@@ -2524,10 +2534,11 @@ impl App {
     /// The last answer stays until the comparison after a take has the next one,
     /// but not if nobody knows when that will be.
     fn lacks(&self) -> Option<Lacks> {
-        let session = self.mergetool.as_ref().filter(|_| self.merging())?;
-        let coming = (self.renders.in_flight().is_some() || self.auto_renders())
+        let result = &self.panels[self.result_panel()?];
+        let (version, lacks) = self.mergetool.as_ref().filter(|_| self.merging())?.lacks?;
+        let coming = || self.compares() && (self.renders.in_flight().is_some() || self.auto_renders())
             && self.renders.failure(&self.current_key()).is_none();
-        session.lacks.filter(|_| coming || self.is_fresh())
+        (version == result.version() || coming()).then_some(lacks)
     }
 
     fn result_last_save_is_current(&self, i: usize) -> bool {
@@ -2700,12 +2711,11 @@ impl App {
 
     fn poll_catalog(&mut self, ctx: &egui::Context) {
         self.ensure_catalog(ctx);
-        if let Some(notices) = self.preferences.poll_retry() {
+        if let Some(notices) = self.preferences.poll_retry(&mut self.last_saved) {
             self.messages.reopen();
             for notice in notices {
                 self.messages.report(About::Note, Tone::Warning, notice, None);
             }
-            self.preferences.adopt_inherited_view_modes();
             self.touch();
         }
         if let Some(rx) = &self.catalog_rx {

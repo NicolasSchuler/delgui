@@ -62,7 +62,7 @@ crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
     app/editor           the text editor of the input panels and of the result, its line width, focus
                          ring, undo history and marked place [-> document, navigation, theme, ui]
     app/settings_view    settings drawer, and where the keyboard goes when it closes [-> dialogs, font_list,
-                         fonts, preferences, settings, theme, ui, delgui-core::delta]
+                         fonts, preferences, settings, theme, ui, delgui-core::{config, delta}]
     app/font_list        the open list a font is chosen from, and the thread that draws its names
                          [-> fonts, theme, ui]
     app/dialogs          help and the questions before discarding, resetting, quitting or saving [-> desktop,

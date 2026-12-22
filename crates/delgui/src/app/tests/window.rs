@@ -85,17 +85,23 @@ pub(super) fn open_sized(size: Vec2, settings: Settings, launch: Launch) -> Wind
 }
 
 pub(super) fn open_with(delta: Delta, size: Vec2, settings: Settings, launch: Launch) -> Window {
+    show(App::new_with_environment(delta, settings, launch, Vec::new(), DeltaConfig::default()), size)
+}
+
+/// This app in a window, at rest.
+pub(super) fn show(app: App, size: Vec2) -> Window {
     let mut window = Harness::builder()
         .with_size(size)
         .with_theme(egui::Theme::Dark)
         .with_os(egui::os::OperatingSystem::Mac)
         .renderer(painter::Painter::default())
         .build_eframe(|cc| {
+            let settings = &app.preferences.settings;
             cc.egui_ctx.set_fonts(fonts::test_definitions());
             crate::theme::install(&cc.egui_ctx, settings.ui_pt, settings.mono_pt);
             cc.egui_ctx.set_theme(settings.theme.preference());
             cc.egui_ctx.all_styles_mut(|style| style.visuals.text_cursor.blink = false);
-            Eframe(App::new_with_environment(delta, settings, launch, Vec::new(), DeltaConfig::default()))
+            Eframe(app)
         });
     settle(&mut window);
     window
@@ -113,6 +119,11 @@ pub(super) fn settle(window: &mut Window) {
         quiet = if busy { 0 } else { quiet + 1 };
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Whether a button that stays pressed, a radio button or a box is on.
+pub(super) fn is_on(window: &Window, name: &str) -> bool {
+    window.get_by_label(name).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
 }
 
 /// The names on screen that start with `prefix`.

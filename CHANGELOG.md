@@ -6,6 +6,201 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- A Git merge starts with every change that only one side made. The result says how many changes
+  Git merged by itself and how many conflicts are left, and the window opens at the first one.
+- delgui asks before it saves an unfinished merge, and names the lines of undecided conflicts and
+  of changes that would be lost.
+- **Save and return to Git** saves and closes the window in one step. **Take all** takes every
+  change that replaces nothing.
+- A blue bar marks the current difference, and a blue outline the match that Find has gone to.
+- While a result is built, the result and the version beside it scroll to the difference you go to
+  and mark its lines. A click on a place such as "line 16" does the same.
+- <kbd>⌘D</kbd> or <kbd>Ctrl+D</kbd> goes to the diff. While you build a result, <kbd>Tab</kbd> then
+  reaches the button of the current difference.
+- **Find in the result** goes on in the result when the diff has no match.
+- delgui finds delta and Git where Homebrew, MacPorts and Cargo install them and in
+  `~/.local/bin`, so it can start from Finder or the Dock. A program on `PATH` always comes
+  first. The one exception: if Apple's own Git is older than 2.42, one from these folders takes
+  its place.
+- On a Mac, `just app` builds `delgui.app` from a checkout, to start delgui from Finder, the Dock
+  or Spotlight. It is meant for the Mac that builds it.
+- The font lists in Settings have a search field, show each name in its own font and work with
+  the arrow keys, Enter and Esc. The list for the diff begins with the fixed-width fonts.
+- A note beside the difference counter says how many changed lines are cut off. **Show in one
+  column** shows more of them.
+- Settings › Syntax says when the window does not use the theme from your gitconfig or
+  `BAT_THEME`, and how to use it anyway.
+- The edges that resize the panels, the result and Settings show a line with a short grip. It
+  turns blue while you point at it, drag it or reach it with Tab.
+- While one of the two panels is empty, the diff area offers **Paste** and **Open…** to fill it.
+- A shortcut that can do nothing right now says why, for example <kbd>⌘1</kbd> on the baseline.
+- **Reset to defaults…** at the end of Settings lists what would change, asks first, and can be
+  undone until you close Settings.
+- <kbd>Esc</kbd> closes Settings, and the keyboard goes back to where it was.
+
+### Changed
+
+- While a result is built, a button that only removes a change says **Restore the original
+  text**, and a note says when a version replaces somebody's change. The strip above the diff
+  counts the changes you can still take.
+- **Next difference**, **Previous difference** and the shortcut that takes a difference go by what
+  is on screen: when you scroll the current difference out of view, the nearest one in view becomes
+  current.
+- After a take, also with a click, work goes on with the change that follows.
+  <kbd>⌘⇧Enter</kbd> or <kbd>Ctrl+Shift+Enter</kbd> takes only what replaces nothing in the result,
+  and shows a difference that is out of view before it takes it.
+- <kbd>⌘Z</kbd> or <kbd>Ctrl+Z</kbd> undoes a take also while the cursor is in the result, until you
+  type there. Redo works the same way.
+- The keyboard starts on the diff when a result is started, not in the result.
+- Two panels with text are compared at once, however the text got there. **Compare** is still
+  needed for slow pairs, and to see one text against an empty panel.
+- Closing the window asks only about work done in delgui: text you typed or edited, or a result
+  you changed and neither saved nor copied since. Text you only pasted or opened no longer raises
+  a question. A merge for Git, **Clear panel**, **Remove panel** and replacing a panel ask as
+  before.
+- <kbd>⌘O</kbd> or <kbd>Ctrl+O</kbd> fills the panel you are in if it is empty, then the first
+  empty one, before it replaces the candidate.
+- Two or more files dropped while A and B are empty always start at A. On Wayland, where files
+  cannot be dropped, the window no longer suggests it.
+- While a result is built, the diff gets most of the window: the texts above it shrink, in a
+  small window to their headers. A dragged split is remembered as a share of the window, and
+  separately for comparing and for building a result. Splits dragged in an earlier version start
+  over once.
+- Side by side with **Wrap** on, a long line continues for as many rows as the longest change
+  needs, up to 60 instead of 8. One column shows up to 6,000 characters of a line instead of
+  3,000. In changed lines of more than about 3,000 characters, whole words are marked.
+- One message is shown above the diff, the most important one, with a button for the next step
+  such as **Try again**, **Reload from disk**, **Save as…** or **Close window**. **+2 more** opens
+  the others and **Read all** a long one.
+- A dialog has at most one blue button, and that one keeps your work. Buttons that throw work
+  away have red words. **Cancel**, **Keep working**, **Go back** or **Close** comes last and has the
+  keyboard, so Return and Esc never lose anything.
+- **Previous change**, **Next change** and **Changes only** are now **Previous difference**,
+  **Next difference** and **Differences only**.
+- File names use the room there is, and lose their middle rather than their end when it is too
+  little. The tooltip has the whole path.
+- Line numbers are easier to read. Colours from your gitconfig still come first. With **Side by
+  side** and **Numbers** both off, lines keep their `+` or `-`.
+- A pair over 1 MB follows your edits and saves by itself after the first **Compare**, as long as
+  comparing it takes less than half a second. Slower pairs wait for **Compare**, as before.
+- **Compare** draws the diff again even if nothing changed. **Wrap** is disabled in one column,
+  where it has no effect, and says why.
+- Comparisons no longer follow the Git settings of the repository you start delgui in, such as
+  `diff.algorithm`. Your own gitconfig still applies, and so does a repository's `[delta]`
+  section.
+- Undo while typing goes back up to 100 steps or 64 MB in each panel. Each step is a copy of the
+  whole text, so six full panels could take over 2 GB.
+- On macOS, labels use the system font's cut for text instead of the one for headlines. On Linux,
+  the interface is set in Ubuntu Light instead of a fixed-width font. No label is smaller than
+  9 points.
+- In Settings, the two themes and the two fonts have names of their own: **App theme**,
+  **Syntax theme**, **Interface font** and **Diff font**. The Git and delta command and the
+  versions are under **Diagnostics**, which is folded until you open it.
+- Settings that have no effect while you build a result are greyed out and say why. Your choices
+  come back afterwards.
+- The font lists leave out fonts without letters, such as Braille, emoji and symbol fonts. The
+  language menu is narrower and in plain words.
+- delgui prints nothing in the terminal during normal use, and one line starting with `delgui:`
+  when a comparison, an open or a save fails. A mistyped option no longer prints the whole help.
+- When delta or Git is too old, the message says which copy was found and what to do.
+- `delgui --help` links to the documentation of the installed version instead of the one on
+  `main`. The manual describes only the version it comes with; what to know when you come from
+  0.2.0 is in the install guide.
+- The released program is about 29% smaller.
+- (Rust API) `Input` holds bytes and is made with `Input::new`; it can no longer name a file, and
+  `Input::as_bytes` always has them. `Delta::syntax_themes`, `Delta::languages` and
+  `config::discover` return a `Result` and replace the `try_` functions. `Options::ignore` holds
+  the ignore rules as `IgnoreRules`, and `IgnoreRules::describe` replaces `Options::ignoring`.
+  `WRAP_MAX_LINES` is now `fit::MIN_WRAP_LINES`. `DeltaError::TooOld` has the `path` of the program.
+- (Rust API) New: the module `fit`, `Comparison::fit`, `comparison::exact_hunks`,
+  `Options::{limits, inherited, tab_width}`, `DeltaConfig::{bat_theme, inherited_by}`,
+  `config::is_builtin_feature`, `DeltaError::GitTooOld`, `MINIMUM_GIT_VERSION`, `INSTALL_FOLDERS`
+  and `DEFAULT_TAB_WIDTH`. For a merge, `merge::independent` finds what each side changed alone,
+  `Changes::outstanding` what a result still lacks, and `merge::effect` what a take does to it.
+
+### Fixed
+
+- Confirming **Clear panel**, **Reload**, **Start over** or **Remove panel** while a screen reader,
+  or another program that uses the accessibility interface, was attached could end delgui, and
+  with it any unsaved text.
+- Files dropped from Finder or a Linux file manager are opened instead of refused. On X11, where
+  delgui cannot tell which panel you point at, they fill empty panels first, and a line in the
+  diff area says where they will go.
+- Saving a result to a symbolic link writes the file it leads to and keeps the link. The link used
+  to be replaced, and the file kept its old text.
+- A change far along a long line could be missing from the diff with no sign of it.
+- A syntax theme that delta does not know, or that is made for the other background, no longer
+  leaves code almost invisible when it comes from your gitconfig or `BAT_THEME`.
+- Chinese, Japanese and Korean text, emoji and accents no longer push the rest of a line out of
+  its columns. A tab is as wide in the panels as in the diff.
+- Find finds text that goes on in the next row, and text with a tab. In one column it also scrolls
+  to the side, to a match far along a long line. When the text is in the part of a line that is
+  cut off, Find says so and goes to that difference.
+- A match and the next difference no longer end up in the dimmed row at the top of the diff, and
+  going to the last difference no longer leaves empty rows below it.
+- The handles that resize the parts of the window have names for screen readers.
+- In small windows the diff, a take button and a line of the result stay in view, also with a
+  message on screen or Find open. A larger window no longer shows less of the diff.
+- In a merge, a change that only one side made no longer goes missing from the commit without a
+  word.
+- **Save as…** onto the file that Git is waiting for counts as a save to it, also when its name is
+  typed in another upper or lower case.
+- A `.gitattributes`, a damaged `.git/config` or a missing main repository in the folder you start
+  delgui in no longer stops it or turns every comparison into "Binary files differ". The same goes
+  for a global attributes file and for text with a NUL character.
+- On macOS, comparisons no longer fail now and then with "Could not access '/dev/fd/…'" while
+  other programs are busy. A comparison that stops unexpectedly no longer blocks all later ones.
+- A failed save or open stays on screen until it succeeds or you dismiss it. Before, the next
+  comparison removed it. **Save and quit** and **Save result, then continue** say why a save failed
+  and stay open.
+- With two panels left, <kbd>⌘⇧W</kbd> or <kbd>Ctrl+Shift+W</kbd> clears the candidate. It used to
+  ask and then do nothing. A panel emptied by hand no longer shows the diff of its former text.
+- After a failed comparison the window gives the reason instead of "Ready to compare". If the
+  check at start-up fails, the message quotes Git's reason.
+- When your gitconfig turns on **Side by side** or **Numbers**, the buttons say so as soon as the
+  window opens. They used to be off, and the end of a long changed line could be missing without a
+  note.
+- A font in the settings that is gone or cannot be read is replaced by the default font, and a
+  message says so.
+- Side by side, Whole file and the other view settings work while a followed file is missing.
+- Typing at the end of a line in a text with Windows line endings no longer breaks that line
+  ending, and new lines get the line endings of the text.
+- Text pasted with <kbd>⌘⇧V</kbd>, the capture shortcut or the **Paste** button no longer differs
+  from the text beside it in every line only because the clipboard has Windows line endings.
+- **Follow changes on disk** also shows a save from right before you turned it on, reloads a file
+  that is open in two panels in both, and reloads a file that is written to all the time about
+  once a second.
+- The diff follows typing after 0.15 or 0.3 seconds and resizing after 0.12 seconds, as
+  documented. It could take up to twice as long. A window opened with files compares them at once,
+  and it opens sooner.
+- With a screen reader attached, moving the pointer and scrolling over large files no longer
+  stutter. On macOS, screen readers read messages out.
+- Resizing the window stays smooth with long texts.
+- A click in the empty part of a panel or of the result puts the cursor into its text, and the
+  outline of the focused editor is whole however long the text is.
+- One value in the settings file that delgui cannot read, such as one from a newer version or a
+  typing mistake, no longer resets all other settings. A message names the setting, and the value
+  stays in the file until you choose another. A file that is damaged or cut short gives back every
+  setting that can still be read.
+- Empty checkboxes and radio buttons, scrollbars and the ring around what has the keyboard can be
+  seen in both themes, also in Settings and in menus. A text size can be read while you type it.
+- The last column of the diff is no longer cut off when it scrolls. The colours of changed lines
+  begin and end exactly at their characters, and lines and tables have no gaps between rows.
+- Nothing overlaps in the header of a narrow panel, the parts of the window line up, and buttons
+  no longer move while you point at them, while a comparison runs or while the counter grows.
+- Files that delta knows by their whole name, such as `Makefile`, `Dockerfile`, `CMakeLists.txt`,
+  `Cargo.lock`, `.gitignore` and `go.mod`, get the same colours as in the terminal, also when Git
+  opens them for a merge. Pasted prose with words such as "new", "public" and "class" stays plain,
+  long JSON is recognised, and Rust that begins with `#![…]` is not taken for a shell script.
+- Presets with a dot in their name work, and presets that delta itself cannot see are not offered.
+  `GIT_TRACE` in your shell no longer breaks the list of presets. With **Use my `[delta]`
+  gitconfig** off, `BAT_THEME` no longer changes the colours.
+- The preferences file is written only after a change, not every 30 seconds.
+- The first tutorial, the reference and the Git page match what the window shows and what the
+  program does.
+
 ## [0.3.1] - 2026-12-19
 
 ### Added

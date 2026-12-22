@@ -55,8 +55,8 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
 - **The app's theme has to be stated to delta.** delta picks its plus/minus backgrounds by querying
   the terminal, which a GUI has none of, and it flips them for a light *syntax theme* too. So
   `Options::appearance` passes `--dark`/`--light` from `ctx.theme()`, `render::Palette` is built
-  from the same `theme::Tokens`, and ANSI index 4 *is* the chrome accent — it is the only palette
-  entry delta reaches for by default, and it draws every hunk rule and column divider.
+  from the same `theme::Tokens`, and ANSI index 4 is a blue that goes with the accent — it is the
+  only palette entry delta reaches for by default, and it draws every hunk rule and column divider.
   `LINE_NUMBER_STYLES` adds red, green and bright black for the line numbers, whose own colours in
   delta go down to 1.4:1 on the window's background, and a test in `theme.rs` holds those three
   palette entries to 4.5:1.
@@ -149,6 +149,10 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   epaint *panics* on unparseable data, one pass later, from inside eframe's event loop — and then
   through `fonts::probe`, which measures glyph widths because `Fonts::has_glyph` false-negatives on
   any font that also supplies `◻`.
+- **New fonts are in use one pass after they are set.** They come with a new glyph atlas, so what was
+  shaped or measured before has to go. `App::sync_appearance` waits with that until the pass in which
+  the fonts are in use. Done at once, the diff is shaped with the old fonts again, and every glyph is
+  drawn as some other one from then on.
 - **The app keeps delta's columns, not the font.** delta pads the left half of a side-by-side diff
   by the columns it counts, two for `中` and none for an accent, and hardly any font draws them that
   wide. So `grid::Cells` moves the characters of a shaped row to their columns, and draws colours,
@@ -192,6 +196,9 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   not number exactly the hunks git reported. Merge mode then runs `verify`, which checks that the
   regions between hunks are identical on both sides — if that holds, every individual take is
   correct by construction. A failure hides the controls and says so; it never splices anyway.
+- **Differences are counted as runs of changed lines, not as hunks.** Only at zero context are the two
+  the same. With the whole file as context Git reports a single hunk, however many places differ. So
+  `merge::change_count` goes by the patch, and says the same number in every view.
 - **The filtered Git patch determines equality.** A render normally uses `--hunk-label`
   for navigation in both modes. `markers::prepare` removes the label or the whole header
   according to the view, and closes the box around a header it keeps, because delta made that box
@@ -291,11 +298,13 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   that has the same text. After that its buttons only say whose version they take.
 - **A save to `MERGED` looks for gaps first.** `MergeSession::unfinished` compares the text that is
   about to be written with the ancestor. It runs on the UI thread and takes about as long as the
-  start did, because the comparison on screen can be a keystroke behind. The question names every
-  conflict that nobody decided and every change that is gone again, with their lines, and **Save
-  anyway** counts for that one text. Anything taken or typed in a conflict decides all of it. Where
-  both sides only added something, that takes a new line in the same place. A line that is neither
-  the ancestor's nor a side's is taken for an edit, and nobody is asked about it.
+  start did, because the comparison on screen can be a keystroke behind. The question names the
+  conflicts that nobody decided and the changes that are gone again, with their lines. It lists four
+  and counts the rest, and **Save anyway** counts for that one text. Anything taken or typed in a
+  conflict decides all of it. Where both sides only added something, that takes a new line in the same
+  place. A new line right above or below a conflict decides nothing, unless a side adds one there:
+  then taking that side looks the same. A line that is neither the ancestor's nor a side's is taken
+  for an edit, and nobody is asked about it.
 - **A close request is decided in `App::logic`, not only in `ui`.** For a minimized or covered
   window eframe runs `logic` alone (`update_logic_only`), closes unless that sent `CancelClose`,
   and never replays the request to the next drawn frame — so a guard living only in `ui` lost
@@ -435,12 +444,14 @@ what I see current".
 
 Two texts also differ where only the result was changed. Taking the candidate's lines there brings
 nothing in and only removes that change, so the button says **Restore the original text**, or
-**Restore A's text**, and neither **Take all** nor the shortcut does it. The render job works out what
-each take does (`merge::effect`) together with the diff. The revision of the original text is part of
-`RenderKey`, so a button never speaks about an older one. **Take all** goes by the candidate's changes
-to the original and not by the differences on screen: where lines repeat, Git may show one change in
-two pieces, and a piece is not something to take unseen. For the same reason the differences go
-through `merge::as_exact` before they are compared with those changes.
+**Restore A's text**, and neither **Take all** nor the shortcut does it. Neither replaces another
+change either: pressed again and again, the shortcut would decide the conflicts for one side that
+were just decided for the other. The render job works out what each take does (`merge::effect`)
+together with the diff. The revision of the original text is part of `RenderKey`, so a button never
+speaks about an older one. **Take all** goes by the candidate's changes to the original and not by the
+differences on screen: where lines repeat, Git may show one change in two pieces, and a piece is not
+something to take unseen. For the same reason the differences go through `merge::as_exact` before they
+are compared with those changes.
 
 The keyboard starts on the diff. In the result, the first stray key would go into the text that Git
 commits. **Next difference**, a take and a click on a place scroll the result and the candidate there

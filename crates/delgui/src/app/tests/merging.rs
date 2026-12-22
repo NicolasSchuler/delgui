@@ -304,13 +304,27 @@ fn no_way_to_save_for_git_goes_round_the_question() {
     assert!(!window.state().modal_active() && copy.exists() && !resolved.load(Ordering::Relaxed));
 }
 
+/// Put the cursor into the result, at one end of the line that begins like this.
+fn cursor_at(window: &mut Window, line: &str, behind: bool) {
+    let Some(i) = window.state().result_panel() else { return };
+    let (text, id) = (text(window, i), window.state().panels[i].editor_id());
+    let Some(start) = text.find(line) else { return };
+    let end = if behind { text[start..].find('\n').map_or(text.len(), |len| start + len) } else { start };
+    let cursor = egui::text::CCursor::new(text[..end].chars().count());
+    let mut state = egui::text_edit::TextEditState::load(&window.ctx, id).unwrap_or_default();
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(cursor)));
+    state.store(&window.ctx, id);
+    window.ctx.memory_mut(|memory| memory.request_focus(id));
+    window.step();
+}
+
 /// Whatever is pressed and typed, a text that lacks a change gets into Git's file
 /// only through the answer "Save anyway". What it lacks is read off its lines here,
 /// and not worked out by the rules of the window. See `random_use` for longer runs.
 #[test]
 fn random_use_never_saves_an_unfinished_merge_unasked() {
     let lacks = |text: &str| {
-        let original = |n: &usize| text.contains(&format!("line {}\nline {n}\nline {}\n", n - 1, n + 1));
+        let original = |n: &usize| text.lines().any(|line| line == format!("line {n}"));
         text.is_empty() || OURS.iter().chain(THEIRS).any(original)
     };
     let versions = sixty_line_versions();
@@ -338,8 +352,12 @@ fn random_use_never_saves_an_unfinished_merge_unasked() {
                     "take".into()
                 }
                 17 => {
-                    window.event(egui::Event::Text("x".into()));
-                    "type".into()
+                    let (typed, behind) = random.one_of(&[("x", false), ("a note\n", false), ("\na note", true)]);
+                    let changed = random.one_of(&[OURS, THEIRS]);
+                    let line = format!("line {}", random.one_of(changed));
+                    cursor_at(&mut window, &line, behind);
+                    window.event(egui::Event::Text(typed.into()));
+                    format!("type {typed:?} {} {line}", if behind { "behind" } else { "before" })
                 }
                 18 => {
                     desktop::answers::next_path(&merged);
@@ -541,6 +559,52 @@ fn a_typo_fixed_beside_an_undecided_addition_does_not_decide_it() {
     assert!(says(&window, "no conflict left · save to finish"), "{:?}", result(&window));
 }
 
+/// The note stands beside the lines in dispute, and they are still the original text.
+#[test]
+fn a_note_typed_above_an_undecided_conflict_does_not_decide_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let [base, ours, theirs] = ["10", "20", "30"].map(|seconds| format!("[limits]\ntimeout = {seconds}\nretries = 3\n"));
+    let (mut window, resolved) = mergetool(handed_over(dir.path(), [&base, &ours, &theirs]));
+    assert!(says(&window, "1 conflict left · not saved"));
+    type_into(&mut window, "Result editor", "");
+    press(&mut window, Modifiers::COMMAND, Key::ArrowUp);
+    press(&mut window, Modifiers::COMMAND, Key::ArrowRight);
+    press(&mut window, Modifiers::NONE, Key::Enter);
+    window.event(egui::Event::Text("# in seconds".into()));
+    settle(&mut window);
+    assert_eq!(result(&window), base.replace("[limits]\n", "[limits]\n# in seconds\n"));
+    assert!(says(&window, "1 conflict left · not saved"));
+    press(&mut window, Modifiers::COMMAND, Key::S);
+    assert!(says(&window, "Line 3 is still the original text. B and C both changed it."), "{:#?}", names(&window, ""));
+    assert!(!resolved.load(Ordering::Relaxed));
+    click(&mut window, "Go back");
+    click(&mut window, "Use B's version");
+    assert!(says(&window, "no conflict left · save to finish"), "{:?}", result(&window));
+}
+
+/// With an empty panel on screen nothing is compared, so nobody knows what an edit decides.
+#[test]
+fn a_merge_is_not_counted_any_more_after_an_edit_that_nothing_compares() {
+    let dir = tempfile::tempdir().unwrap();
+    let [base, ours, theirs] = ["10", "20", "30"].map(|seconds| format!("[limits]\ntimeout = {seconds}\nretries = 3\n"));
+    let (mut window, _) = mergetool(handed_over(dir.path(), [&base, &ours, &theirs]));
+    assert!(says(&window, "1 conflict left · not saved"));
+    click(&mut window, "+ Panel");
+    press(&mut window, Modifiers::COMMAND, Key::Num5);
+    settle(&mut window);
+    assert!(!window.state().compares(), "an empty panel is beside the result");
+    assert!(says(&window, "1 conflict left · not saved"), "nothing was typed yet");
+    let i = window.state().result_panel().unwrap();
+    let decided = result(&window).replace("timeout = 10", "timeout = 25");
+    window.state_mut().panels[i].accept_edit(decided).unwrap();
+    window.state_mut().result_edited(i);
+    settle(&mut window);
+    assert!(!says(&window, "conflict left") && says(&window, "not saved"), "{:#?}", names(&window, ""));
+    click(&mut window, "B · ");
+    settle(&mut window);
+    assert!(says(&window, "no conflict left · save to finish"), "{:#?}", names(&window, ""));
+}
+
 /// The panels are only what is on screen. What a merge is made of came from Git.
 #[test]
 fn a_merge_is_measured_against_git_s_files_whatever_happens_to_their_panels() {
@@ -621,6 +685,25 @@ fn a_button_that_takes_some_of_the_changes_says_how_many() {
     assert!(says(&window, "1 change from B"));
 }
 
+/// C has nothing to offer there: its own change is in the result already.
+#[test]
+fn work_beside_a_change_that_was_taken_is_not_offered_as_that_version() {
+    let dir = tempfile::tempdir().unwrap();
+    for (typed, behind) in [("\na note", true), ("a note\n", false)] {
+        let mut window = open(plain(), Launch { files: three_versions(dir.path()), combine: true, ..Launch::default() });
+        click(&mut window, "C · ");
+        click(&mut window, "Take all 3");
+        assert_eq!(result(&window), text(&window, 2));
+        cursor_at(&mut window, "line 40 by c", behind);
+        window.event(egui::Event::Text(typed.into()));
+        settle(&mut window);
+        assert!(result(&window).contains("a note\n"));
+        assert_eq!(names(&window, "Use C's version"), [""; 0], "{typed:?}");
+        assert_eq!(names(&window, "Restore A's text at line").len(), 1, "{typed:?}");
+        assert!(says(&window, "Nothing to take from C · 1 where C kept A's text"), "{:#?}", names(&window, ""));
+    }
+}
+
 /// Then nobody knows what a take puts back, so the buttons promise nothing.
 #[test]
 fn an_edited_starting_point_no_longer_names_the_buttons() {
@@ -634,6 +717,62 @@ fn an_edited_starting_point_no_longer_names_the_buttons() {
     assert_eq!((names(&window, "Restore"), names(&window, "Take")), (vec![], vec![]));
     assert_eq!(names(&window, "Use C's version").len(), 5);
     assert!(says(&window, "5 differences from C"));
+}
+
+/// Comparing with it again, reading its file again or a typo taken back leaves it the
+/// text that the result was started from.
+#[test]
+fn a_starting_point_with_the_same_text_keeps_naming_the_buttons() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = three_versions(dir.path());
+    let mut window = open(plain(), Launch { files: files.clone(), combine: true, ..Launch::default() });
+    click(&mut window, "Take all 4");
+    let named = |window: &mut Window, after: &str| {
+        click(window, "C · ");
+        let buttons = names(window, "Restore A's text").len();
+        assert!(buttons == 2 && says(window, "3 changes from C · 2 where C kept A's text"), "{after}: {:#?}", names(window, ""));
+    };
+    named(&mut window, "at first");
+    click(&mut window, "A · ");
+    press(&mut window, Modifiers::COMMAND, Key::Enter);
+    settle(&mut window);
+    named(&mut window, "Compare");
+    for choice in ["Reload from disk", "Language", "Detect automatically"] {
+        if choice == "Reload from disk" {
+            click(&mut window, "Panel A options");
+            click(&mut window, choice);
+        } else {
+            click(&mut window, "Panel A language");
+            if choice == "Language" {
+                type_into(&mut window, "Language of panel A", "rs");
+                press(&mut window, Modifiers::NONE, Key::Escape);
+            } else {
+                click(&mut window, choice);
+            }
+        }
+        settle(&mut window);
+        named(&mut window, choice);
+    }
+    // An editor that saves by replacing the file leaves it missing for a moment.
+    let text = std::fs::read_to_string(&files[0]).unwrap();
+    for contents in [None, Some(&text)] {
+        match contents {
+            None => std::fs::remove_file(&files[0]).unwrap(),
+            Some(text) => std::fs::write(&files[0], text).unwrap(),
+        }
+        click(&mut window, "Panel A options");
+        click(&mut window, "Reload from disk");
+        settle(&mut window);
+    }
+    named(&mut window, "a file that came back");
+    type_into(&mut window, "Panel A editor", "x");
+    settle(&mut window);
+    click(&mut window, "C · ");
+    assert_eq!(names(&window, "Restore"), [""; 0]);
+    type_into(&mut window, "Panel A editor", "");
+    press(&mut window, Modifiers::COMMAND, Key::Z);
+    settle(&mut window);
+    named(&mut window, "an edit taken back");
 }
 
 #[test]
@@ -836,32 +975,53 @@ fn a_place_between_two_lines_is_marked_too() {
     assert_eq!(marked(&window, result), (vec!["line 40".into()], vec!["line 40".into()]));
 }
 
-/// ⌘⇧Enter, pressed until nothing happens, brings in what the version has. It must
-/// not go on and remove what the other side did.
+/// ⌘⇧Enter, pressed until nothing happens, brings in what the version adds. It must not
+/// go on and remove or replace what the other side did. That has a button.
 #[test]
-fn the_take_shortcut_goes_from_change_to_change_and_removes_nothing() {
+fn the_take_shortcut_goes_from_change_to_change_and_replaces_nothing() {
+    let take = |window: &mut Window| press(window, Modifiers::COMMAND | Modifiers::SHIFT, Key::Enter);
     let dir = tempfile::tempdir().unwrap();
     let mut window = open(plain(), Launch { files: three_versions(dir.path()), combine: true, ..Launch::default() });
     click(&mut window, "Take all 4");
     click(&mut window, "C · ");
-    let take = |window: &mut Window| press(window, Modifiers::COMMAND | Modifiers::SHIFT, Key::Enter);
     assert!(says(&window, "Difference 1 of 5: line 3 "), "{:#?}", names(&window, "Difference"));
     let before = result(&window).to_owned();
     take(&mut window);
     assert_eq!(result(&window), before, "line 3 is B's change");
-    assert!(says(&window, "Difference 2 of 5: line 9 "), "{:#?}", names(&window, "Difference"));
+    // Lines 9 and 21 would cost a change of B's.
+    assert!(says(&window, "Difference 5 of 5: line 40 "), "{:#?}", names(&window, "Difference"));
+    take(&mut window);
+    let taken = before.replace("line 40\n", "line 40 by c\n");
+    assert_eq!(result(&window), taken);
     for _ in 0..3 {
         take(&mut window);
+        assert_eq!(result(&window), taken);
+        assert!(says(&window, "What is left in panel C would replace something in the result. Use its button for that."));
     }
-    let taken = result(&window).to_owned();
-    for line in ["line 3 by b\n", "line 9 by c\n", "line 20\nline 21 by c\n", "line 30 by b\n", "line 40 by c\n"] {
-        assert!(taken.contains(line), "{line:?} in {taken}");
-    }
-    take(&mut window);
-    assert_eq!(result(&window), taken);
-    assert!(says(&window, "There is nothing left to take from panel C"));
+    click(&mut window, "Use C's version at line 9");
     click(&mut window, "Restore A's text at line 3 ");
-    assert!(result(&window).contains("line 2\nline 3\nline 4\n"), "the button still does it");
+    assert_eq!(result(&window), taken.replace("line 9 by b", "line 9 by c").replace("line 3 by b", "line 3"));
+
+    click(&mut window, "Use C's version at line 20");
+    take(&mut window);
+    assert!(says(&window, "There is nothing left to take from panel C"), "{:#?}", names(&window, ""));
+}
+
+/// The first conflict is decided for B, and the second for C with the shortcut.
+#[test]
+fn the_take_shortcut_does_not_decide_a_conflict_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = sixty_lines(&[]);
+    let versions = [base.clone(), sixty_lines(&[(&[5, 35], "ours")]), sixty_lines(&[(&[5, 35], "theirs")])];
+    let (mut window, _) = mergetool(handed_over(dir.path(), versions.each_ref().map(String::as_str)));
+    click(&mut window, "Use B's version at line 5");
+    click(&mut window, "C · ");
+    for _ in 0..4 {
+        press(&mut window, Modifiers::COMMAND | Modifiers::SHIFT, Key::Enter);
+    }
+    let decided = base.replace("line 5\n", "line 5 changed by ours\n").replace("line 35\n", "line 35 changed by theirs\n");
+    assert_eq!(result(&window), decided);
+    assert!(says(&window, "no conflict left · save to finish"));
 }
 
 /// The diff has the changed lines only. What it says "No matches" about can be
@@ -901,6 +1061,12 @@ fn find_goes_to_a_text_that_only_the_result_has() {
     window.event(egui::Event::Text("nowhere".into()));
     settle(&mut window);
     assert!(says(&window, "No matches") && names(&window, "Find in the result").is_empty());
+    // The next frame, still with the old diff, goes by the result as it is now.
+    let typed = text(&window, result).replace("a needle", "nowhere");
+    window.state_mut().panels[result].accept_edit(typed).unwrap();
+    window.state_mut().result_edited(result);
+    window.step();
+    assert_eq!(names(&window, "Find in the result").len(), 1);
 }
 
 /// Whether pressing this closed the window.

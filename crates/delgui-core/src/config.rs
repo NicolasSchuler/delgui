@@ -50,6 +50,12 @@ const BUILTIN_FEATURES: &[&str] = &[
     "side-by-side",
 ];
 
+/// Whether delta has a feature of this name without any `[delta "name"]` section,
+/// such as `line-numbers`.
+pub fn is_builtin_feature(name: &str) -> bool {
+    BUILTIN_FEATURES.contains(&name)
+}
+
 /// The `[delta]` configuration git reports, split the way delta reads it.
 ///
 /// Built by [`discover`]. delta still reads the gitconfig itself whenever it
@@ -84,8 +90,8 @@ impl DeltaConfig {
     }
 
     /// Feature names offered in the UI: those defined as sections, plus any
-    /// named in `delta.features` that has no section of its own (delta ships
-    /// several built-ins, such as `line-numbers` and `decorations`).
+    /// named in `delta.features` that has no section of its own. That can be one
+    /// of delta's own (see [`is_builtin_feature`]) or a name that delta ignores.
     pub fn selectable_features(&self) -> Vec<String> {
         let mut names: Vec<String> = self.features.keys().cloned().collect();
         for a in &self.active {

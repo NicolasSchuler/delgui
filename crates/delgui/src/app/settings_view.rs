@@ -4,6 +4,7 @@
 
 use std::ops::RangeInclusive;
 
+use delgui_core::config::is_builtin_feature;
 use delgui_core::delta::Whitespace;
 use egui::{Align, FontFamily, Frame, Layout, Margin, RichText, Stroke};
 
@@ -350,7 +351,12 @@ impl App {
                                         .collect::<Vec<_>>()
                                         .join("\n")
                                 })
-                                .unwrap_or_else(|| "a preset built into delta".into());
+                                .unwrap_or_else(|| if is_builtin_feature(&name) {
+                                    "a preset built into delta".into()
+                                } else {
+                                    "Your gitconfig has no section for it, and delta has no preset of its own with this \
+                                     name. delta ignores it.".into()
+                                });
                             if check(ui, &mut on, &name, &hover, None) {
                                 if on {
                                     self.preferences.features.push(name.clone());

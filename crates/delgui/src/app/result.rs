@@ -83,6 +83,17 @@ impl ResultState {
         panel.language = language;
     }
 
+    /// Another panel was read again, compared again or edited. If it still has the text
+    /// that the result was started from, or has it back, it is what a take is told by.
+    pub(super) fn recognise(&mut self, panel: &Panel) {
+        if let Start::Panel(id, revision) = &mut self.start
+            && id.source() == panel.id().source()
+            && self.seed.is_some_and(|seed| seed.matches(&panel.text))
+        {
+            (*id, *revision) = panel.version();
+        }
+    }
+
     pub(super) fn changed(&mut self, panel: &Panel) {
         self.matches_seed = self.seed.is_some_and(|seed| seed.matches(&panel.text));
         // For good, even if the next change brings the copied text back.

@@ -91,9 +91,9 @@ impl Tokens {
             danger: rgb(0xe0, 0x65, 0x5f),
             danger_quiet: rgb(0x2a, 0x14, 0x14),
             warning: rgb(0xd9, 0xa4, 0x41),
-            // Index 4 is the chrome accent on purpose: it is the only palette
-            // entry delta reaches for by default, so its hunk rules and column
-            // divider come out the same blue as the app's own accent.
+            // Index 4 is a blue that goes with the accent: it is the only palette entry
+            // delta reaches for by default, so its hunk rules and column divider look
+            // like a part of the app.
             ansi16: [
                 rgb(0x12, 0x14, 0x1a), // black
                 rgb(0xd2, 0x54, 0x4f), // red

@@ -116,7 +116,7 @@ impl Versions {
 
     /// Which side made these changes, hunks from the ancestor to `result`. None
     /// if they are not one side's changes line for line.
-    pub(super) fn author(&self, made: &[Hunk], result: &[&str]) -> Option<Branch> {
+    pub(super) fn author(&self, made: &[&Hunk], result: &[&str]) -> Option<Branch> {
         let made_by = |side: &Version| {
             let lines = merge::lines(&side.text);
             !made.is_empty() && made.iter().all(|made| {

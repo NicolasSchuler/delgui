@@ -215,8 +215,10 @@ pub(super) struct Preferences {
 }
 
 impl Preferences {
+    /// `saved` is what the preferences file holds, as far as this window knows.
     pub(super) fn load(
         mut settings: Settings,
+        saved: &mut Settings,
         themes: Result<Vec<(String, bool)>, DeltaError>,
         config: Result<DeltaConfig, DeltaError>,
         notices: &mut Vec<String>,
@@ -248,6 +250,11 @@ impl Preferences {
                 }
                 features.retain(|name| selectable.contains(name));
             }
+        }
+        // In `saved` as well: what only the gitconfig switches on is not a choice made
+        // here, and the next start may be in a repository that says nothing about it.
+        for settings in [&mut settings, saved] {
+            raise_inherited_view_modes(&gitconfig, &features, settings);
         }
         Self {
             appearance: None,
@@ -328,7 +335,7 @@ impl Preferences {
 
     /// Once a retry is over, the choices it could not keep. Whether the lists
     /// are there now is in `themes_available` and `config_available`.
-    pub(super) fn poll_retry(&mut self) -> Option<Vec<String>> {
+    pub(super) fn poll_retry(&mut self, saved: &mut Settings) -> Option<Vec<String>> {
         let catalogs = match self.retry.as_ref()?.try_recv() {
             Ok(catalogs) => catalogs,
             Err(TryRecvError::Empty) => return None,
@@ -341,7 +348,7 @@ impl Preferences {
         // changes made while the worker was running. Keep uncommitted text.
         let mut notices = Vec::new();
         let mut updated = Self::load(
-            self.persisted(self.settings.settings_open), catalogs.themes, catalogs.config, &mut notices,
+            self.persisted(self.settings.settings_open), saved, catalogs.themes, catalogs.config, &mut notices,
         );
         updated.ignore_draft = std::mem::take(&mut self.ignore_draft);
         updated.appearance = self.appearance;

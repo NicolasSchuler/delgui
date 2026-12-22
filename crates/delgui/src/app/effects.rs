@@ -104,8 +104,8 @@ impl Original {
             Taking {
                 effect,
                 replaces: versions.filter(|_| effect == Effect::Contested)
-                    .and_then(|versions| versions.author(merge::replaced(hunk, made), &lines)),
-                disputed: versions.is_some_and(|versions| versions.changes().conflict_at(hunk, own).is_some()),
+                    .and_then(|versions| versions.author(&merge::replaced(hunk, own, made), &lines)),
+                disputed: versions.is_some_and(|versions| versions.changes().conflict_at(hunk, own, made).is_some()),
                 included: effect != Effect::RestoresOriginal && undisputed.iter().any(|change| merge::shares_lines(change, hunk)),
             }
         }).collect();

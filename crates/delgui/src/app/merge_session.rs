@@ -10,7 +10,7 @@ use delgui_core::merge::Outstanding;
 
 use super::files::{atomic_write, matches_snapshot, paths_refer_to_same_file, save_destination, target_bytes};
 use super::versions::{Lacks, Versions};
-use super::{MergeTool, Panel};
+use super::{DocumentId, MergeTool, Panel};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SaveAction {
@@ -51,8 +51,8 @@ pub(super) struct MergeSession {
     pub(super) merged: PathBuf,
     /// Git's three versions, or why they could not be compared with each other.
     pub(super) versions: Result<Arc<Versions>, String>,
-    /// What the result lacked when it was last compared.
-    pub(super) lacks: Option<Lacks>,
+    /// What the result lacked when it was last compared, and which text of it that was.
+    pub(super) lacks: Option<((DocumentId, u64), Lacks)>,
     /// The text for which the user chose to save it as it is.
     accepted: Option<String>,
     resolved: Arc<AtomicBool>,

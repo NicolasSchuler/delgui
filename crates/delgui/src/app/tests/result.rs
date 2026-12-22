@@ -738,6 +738,34 @@ fn disabled_undo_says_when_an_edit_cleared_the_take_history() {
     assert_eq!(app.result.undo_unavailable_reason(), "Nothing taken yet");
 }
 
+/// What was taken belongs to a text that is gone, so Undo has nothing to offer.
+#[test]
+fn clearing_a_result_ends_its_take_history() {
+    let ctx = egui::Context::default();
+    let mut app = merging_app("a\nb\n", "a\nB\n", vec![(hunk(1..2, 1..2), 0..1)]);
+    app.take_hunk(0, &ctx);
+    app.clear_panel(2);
+    assert!(!app.result.can_undo() && !app.result.can_redo());
+    assert_eq!(app.result.undo_unavailable_reason(), "Nothing taken yet");
+}
+
+/// Another text can have the same words, and is not the one that the take changed.
+#[test]
+fn a_take_is_undone_and_redone_only_in_the_text_it_was_made_in() {
+    let ctx = egui::Context::default();
+    for undone in [false, true] {
+        let mut app = merging_app("a\n", "b\n", vec![(hunk(0..1, 0..1), 0..1)]);
+        app.take_hunk(0, &ctx);
+        if undone {
+            app.undo_take(&ctx);
+        }
+        let same = app.panels[2].text.clone();
+        app.panels[2].replace(same);
+        let answer = if undone { app.result.redo(&app.panels[2]) } else { app.result.undo(&app.panels[2]) };
+        assert!(answer.is_err(), "{answer:?}, undone before: {undone}");
+    }
+}
+
 /// "Save as…" suggested `<candidate>.merged.<ext>` again for a result that
 /// already had a file, and "Export copy…" was named after whichever of
 /// Git's temporary side files happened to be shown.

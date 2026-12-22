@@ -4,10 +4,10 @@
 
 use delgui_core::delta::Granularity;
 use egui::Modifiers;
-use egui::accesskit::{Role, Toggled};
+use egui::accesskit::Role;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
 
-use super::window::{Window, click, file, names, open, open_sized, plain, press, says, settle, text};
+use super::window::{Window, click, file, is_on, names, open, open_sized, plain, press, says, settle, text};
 use super::*;
 use crate::fonts::Face;
 
@@ -39,11 +39,6 @@ fn controls(window: &Window) -> Vec<String> {
         .filter_map(|node| node.label()).collect();
     let place = |name: &str| all.iter().position(|label| label == name).unwrap_or_else(|| panic!("no {name:?} in {all:?}"));
     all[place("Close settings")..=place("Reset to defaults…")].to_vec()
-}
-
-/// Whether a radio button or a box is on.
-fn is_on(window: &Window, name: &str) -> bool {
-    window.get_by_label(name).accesskit_node().toggled() == Some(Toggled::True)
 }
 
 fn focused(window: &Window) -> Option<String> {

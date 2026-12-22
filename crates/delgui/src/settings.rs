@@ -349,6 +349,17 @@ impl Settings {
                 settings.ui_pt, settings.mono_pt
             ));
         }
+        for (part, saved, used) in [
+            ("interface", &original.ui_font, &settings.ui_font),
+            ("diff", &original.mono_font, &settings.mono_font),
+        ] {
+            if let Some(font) = saved.as_ref().filter(|_| saved != used) {
+                notices.push(format!(
+                    "The {part} font {} can no longer be read, so delgui went back to its default font.",
+                    font.family
+                ));
+            }
+        }
         Loaded { settings, original, notices }
     }
 
@@ -770,6 +781,11 @@ mod tests {
         ron::from_str(&fields.to_string()).unwrap()
     }
 
+    /// What is said, besides that the fonts of `all_changed` are not installed.
+    fn said(loaded: &Loaded) -> Vec<&str> {
+        loaded.notices.iter().map(String::as_str).filter(|notice| !notice.contains("can no longer be read")).collect()
+    }
+
     #[test]
     fn unreadable_preferences_are_reported_and_kept_beside_the_new_file() {
         let dir = profile("unreadable");
@@ -850,10 +866,9 @@ mod tests {
                 let loaded = Settings::load(Some(&file));
                 assert_eq!(loaded.original, all_changed_but(&name), "{field}");
                 let label = names_of(|field| field == name)[0];
-                let notice = loaded.notices.iter().find(|notice| notice.contains(&format!("“{label}”")));
-                let notice = notice.unwrap_or_else(|| panic!("nothing names {label} for {field}: {:?}", loaded.notices));
+                let [notice] = said(&loaded)[..] else { panic!("one thing is to be said about {field}: {:?}", loaded.notices) };
+                assert!(notice.contains(&format!("“{label}”")), "nothing names {label} for {field}: {notice}");
                 assert!(notice.contains("Your other settings are not affected"), "{notice}");
-                assert_eq!(loaded.notices.len(), 1, "{:?}", loaded.notices);
                 assert_eq!(fs::read(&file).unwrap(), before, "reading {field} changed the file");
             }
             assert!(tried >= 3, "{name} was tried with {tried} values only");
@@ -1000,8 +1015,7 @@ mod tests {
             let loaded = Settings::load(Some(&file));
             assert_eq!(loaded.original, all_changed(), "{version}");
             assert_eq!(fs::read_to_string(&file).unwrap(), text, "{version}");
-            // The fonts are not installed, which is a repair of its own.
-            assert!(loaded.notices.is_empty(), "{version}: {:?}", loaded.notices);
+            assert!(said(&loaded).is_empty(), "{version}: {:?}", loaded.notices);
             assert!(!dir.path().join("app.unreadable.ron").exists(), "{version}");
         }
     }

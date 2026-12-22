@@ -1225,10 +1225,9 @@ impl Options {
         // and the app emits `=omit` by default, so an out-of-band `=raw` on top
         // of it would kill the whole diff rather than just the take controls.
         if *marked_hunks && !hunk_headers {
-            // A row to find, and as little of one as possible, because it is
-            // about to be dropped. Stated even though `line-number` is delta's
-            // default, because a `[delta]` section can set it to `omit` -- and
-            // then there is no row to find at all.
+            // A row to find, and as little of one as possible, because it is about to be
+            // dropped. It has to be stated, because a `[delta]` section can set the style
+            // to `omit`, and then there is no row to find at all.
             a.push("--hunk-header-style=line-number".into());
             a.push("--hunk-header-decoration-style=none".into());
         } else if !marked_hunks && !hunk_headers {

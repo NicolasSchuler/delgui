@@ -344,6 +344,8 @@ pub struct Changes {
     /// Lines of the ancestor that the sides changed in different ways. Empty,
     /// but still a place, where both only inserted something.
     pub conflicts: Vec<Range<usize>>,
+    /// Where one side inserted something in a conflict: before these lines.
+    insertions: Vec<usize>,
 }
 
 /// Sort the changes of two sides into those Git merges by itself and conflicts.
@@ -376,6 +378,7 @@ pub fn independent(ours: Side<'_>, theirs: Side<'_>) -> Changes {
                 .or_else(|| b.next_if(|hunk| hunk.old.start <= region.end))
             {
                 region.end = region.end.max(hunk.old.end);
+                changes.insertions.extend(hunk.old.is_empty().then_some(hunk.old.start));
             }
             changes.conflicts.push(region);
         }
@@ -415,6 +418,8 @@ impl Changes {
     /// Taking or typing anything in a conflict decides it, also where the sides
     /// changed several lines of it separately. Where both only added something,
     /// that takes a new line there: work on the lines around it decides nothing.
+    /// Neither does a new line above or below a conflict, unless one of the
+    /// sides has one there, because then this is how taking that side looks.
     pub fn outstanding(&self, since_seed: &[Hunk], made: &[Hunk]) -> Outstanding {
         let mut taken: Vec<&Hunk> = self.ours.iter().chain(&self.theirs).collect();
         taken.sort_by_key(|hunk| hunk.old.start);
@@ -437,12 +442,16 @@ impl Changes {
                 .filter_map(|hunk| place(&hunk.old, made))
                 .collect()
         };
+        let undecided = |range: &Range<usize>| {
+            let lines = seeded(range.start, range.len());
+            let inserted = |at: usize| since_seed.iter().any(|hunk| hunk.old == (at..at));
+            let taken = [(range.start, lines.start), (range.end, lines.end)]
+                .into_iter()
+                .any(|(line, at)| self.insertions.contains(&line) && inserted(at));
+            if taken { None } else { place(&lines, since_seed) }
+        };
         Outstanding {
-            conflicts: self
-                .conflicts
-                .iter()
-                .filter_map(|range| place(&seeded(range.start, range.len()), since_seed))
-                .collect(),
+            conflicts: self.conflicts.iter().filter_map(undecided).collect(),
             ours: lost(&self.ours),
             theirs: lost(&self.theirs),
         }
@@ -451,9 +460,10 @@ impl Changes {
     /// Which of the [`conflicts`](Self::conflicts) taking `hunk` would decide.
     ///
     /// `hunk` leads from a result to one of the two sides, as [`as_exact`] places
-    /// it, and `own` are that side's exact hunks against the ancestor.
-    pub fn conflict_at(&self, hunk: &Hunk, own: &[Hunk]) -> Option<usize> {
-        let own = touching(own, &hunk.new, |hunk| &hunk.new);
+    /// it. `own` are that side's exact hunks against the ancestor, and `made`
+    /// those of the result.
+    pub fn conflict_at(&self, hunk: &Hunk, own: &[Hunk], made: &[Hunk]) -> Option<usize> {
+        let own = concerned((own, &hunk.new), (made, &hunk.old));
         self.conflicts.iter().position(|range| own.iter().any(|change| collide(range, &change.old)))
     }
 }
@@ -481,46 +491,62 @@ pub enum Effect {
 /// Classify a hunk from a result to a candidate, as [`as_exact`] places it.
 ///
 /// `own` are the exact hunks from the original text to the candidate, and `made`
-/// those from it to the result. Only ranges are compared. Two of them touch if
-/// they share a line. An empty one, which is a deletion or an insertion point,
-/// touches what it sits in or next to, at the start and the end of a file too.
+/// those from it to the result. Only ranges are compared. A change counts if the
+/// hunk has a line that it added, or the other version still has one there that
+/// it removed. A change that removed more than it added counts as well if the
+/// other version has something else in that place.
 ///
-/// - If no own change touches the hunk's candidate lines, they are original text:
+/// - If no own change counts, the candidate's lines are original text:
 ///   [`Effect::RestoresOriginal`].
 /// - If own changes cover all of them, it is the candidate's change. A hunk
-///   without candidate lines is covered as soon as an own change touches it: it
-///   repeats a deletion the candidate made.
+///   without candidate lines is always covered: it repeats a deletion the
+///   candidate made.
 /// - If they cover a part of them, the rest is original text: [`Effect::Mixed`].
 ///
 /// A covered hunk can still remove unrelated work, because Git may show two
 /// neighbouring changes as one hunk (see [`Changes::outstanding`]). It is
-/// [`Effect::Mixed`] too if it touches a change in `made` that was made in
+/// [`Effect::Mixed`] too if it undoes a change in `made` that was made in
 /// another place of the original than the own changes, and
-/// [`Effect::Contested`] if it touches one in the same place.
+/// [`Effect::Contested`] if it undoes one in the same place.
 pub fn effect(hunk: &Hunk, own: &[Hunk], made: &[Hunk]) -> Effect {
-    let own = touching(own, &hunk.new, |hunk| &hunk.new);
-    let made = replaced(hunk, made);
+    let undone = replaced(hunk, own, made);
+    let own = concerned((own, &hunk.new), (made, &hunk.old));
     let covered = own.iter().fold(hunk.new.start, |line, change| {
         if change.new.start <= line { line.max(change.new.end) } else { line }
     });
-    let elsewhere = |change: &Hunk| !own.iter().any(|own| collide(&own.old, &change.old));
+    let elsewhere = |change: &&Hunk| !own.iter().any(|own| collide(&own.old, &change.old));
     if own.is_empty() {
         Effect::RestoresOriginal
-    } else if covered < hunk.new.end || made.iter().any(elsewhere) {
+    } else if covered < hunk.new.end || undone.iter().any(elsewhere) {
         Effect::Mixed
-    } else if made.is_empty() {
+    } else if undone.is_empty() {
         Effect::OwnChange
     } else {
         Effect::Contested
     }
 }
 
-/// Which of the changes a result has would go if `hunk` was taken.
+/// Which of the changes in `made` would go if `hunk` was taken. The arguments are
+/// those of [`effect`].
+pub fn replaced<'a>(hunk: &Hunk, own: &[Hunk], made: &'a [Hunk]) -> Vec<&'a Hunk> {
+    concerned((made, &hunk.old), (own, &hunk.new))
+}
+
+/// The changes of one version that count for a hunk between it and another one, as
+/// [`effect`] has it.
 ///
-/// `made` are the exact hunks from the original text to the result, as for
-/// [`effect`].
-pub fn replaced<'a>(hunk: &Hunk, made: &'a [Hunk]) -> &'a [Hunk] {
-    touching(made, &hunk.old, |change| &change.new)
+/// Each version comes with its exact hunks against the original text and its lines
+/// in the hunk.
+fn concerned<'a>((changes, here): (&'a [Hunk], &Range<usize>), (others, there): (&[Hunk], &Range<usize>)) -> Vec<&'a Hunk> {
+    let counts = |change: &&Hunk| {
+        let shares_a_line = change.new.start.max(here.start) < change.new.end.min(here.end);
+        let still_there = |line| place(&(line..line + 1), others).is_some_and(|at| there.contains(&at.start));
+        let deleted = || change.old.len() > change.new.len() && touches(&change.new, here) && there.len() > here.len();
+        shares_a_line || change.old.clone().any(still_there) || deleted()
+    };
+    // A deletion beside the hunk can be one with a change of the line above it.
+    let first = changes.partition_point(|change| change.new.end < here.start);
+    changes[first..].iter().take_while(|change| change.new.start <= here.end).filter(counts).collect()
 }
 
 /// Whether two hunks lead to some of the same lines of a candidate, or to the
@@ -568,10 +594,12 @@ fn touching<'a>(hunks: &'a [Hunk], range: &Range<usize>, side: fn(&Hunk) -> &Ran
 }
 
 /// Where lines of the left buffer are in the right one, or `None` if a hunk
-/// changed them. The place between two lines is changed by what is added there,
-/// and not by an edit of the line above or below it.
+/// changed them. What is added above or below lines does not change them. The
+/// place between two lines is changed by what is added there, and not by an edit
+/// of the line above or below it.
 fn place(range: &Range<usize>, hunks: &[Hunk]) -> Option<Range<usize>> {
-    let changes = |hunk: &Hunk| !range.is_empty() || hunk.new.len() > hunk.old.len();
+    let beside = |hunk: &Hunk| hunk.old.is_empty() && (hunk.old.start == range.start || hunk.old.start == range.end);
+    let changes = |hunk: &Hunk| if range.is_empty() { hunk.new.len() > hunk.old.len() } else { !beside(hunk) };
     if touching(hunks, range, |hunk| &hunk.old).iter().any(changes) {
         return None;
     }

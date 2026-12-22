@@ -937,7 +937,7 @@ fn a_merge_is_complete_once_its_one_conflict_is_decided() {
     let noted = format!("a note\n{start}");
     assert_eq!(what_is_left(&noted), Outstanding { conflicts: only(35..36), ..Outstanding::default() });
 
-    let decide = exact(&start, &ours).into_iter().find(|hunk| changes.conflict_at(hunk, &exact(&base, &ours)) == Some(0));
+    let decide = exact(&start, &ours).into_iter().find(|hunk| changes.conflict_at(hunk, &exact(&base, &ours), &[]) == Some(0));
     let decided = merge::take(&start, &ours, &decide.expect("ours differs in line 35")).unwrap();
     assert_eq!(what_is_left(&decided), Outstanding::default());
     let line_35 = "line 35 changed by ours\n";
@@ -988,6 +988,61 @@ fn an_edit_beside_an_undecided_addition_does_not_decide_it() {
     assert_eq!(lost, Outstanding { ours: only(5..5), ..Outstanding::default() });
     let kept = start.replace("line 5\n", "line five\n").replace("added by ours", "added by our side");
     assert_eq!(changes.outstanding(&exact(&start, &kept), &exact(&base, &kept)), Outstanding::default());
+}
+
+/// The lines of a conflict are all still there then, and so is the question. A line that
+/// stands where one of the sides adds some is different: that is how taking it looks.
+#[test]
+fn a_line_added_beside_an_undecided_conflict_does_not_decide_it() {
+    let base = numbered(&[], "").replace("line 33\n", "\n\n\n");
+    let changed = |numbers: &[usize], by: &str| {
+        numbers.iter().fold(base.clone(), |text, n| text.replace(&format!("line {n}\n"), &format!("line {n} by {by}\n")))
+    };
+    let (ours, theirs) = (changed(&[1, 10, 36, 37, 60], "ours"), changed(&[1, 36, 37, 60], "theirs"));
+    let (changes, start) = seed(&base, &ours, &theirs);
+    assert_eq!(changes.conflicts, [0..1, 37..39, 61..62]);
+    let left = |result: &str| changes.outstanding(&exact(&start, result), &exact(&base, result));
+    let all = |conflicts: [std::ops::Range<usize>; 3]| Outstanding { conflicts: conflicts.to_vec(), ..Outstanding::default() };
+
+    for (edit, places) in [
+        (start.replace("line 1\n", "a note\nline 1\n"), [1..2, 38..40, 62..63]),
+        (start.replace("line 1\n", "line 1\na note\n"), [0..1, 38..40, 62..63]),
+        (start.replace("line 36\n", "a note\nline 36\n"), [0..1, 38..40, 62..63]),
+        (start.replace("line 37\n", "line 37\na note\n"), [0..1, 37..39, 62..63]),
+        // One more empty line above others. Git says that the last of them is the new one.
+        (start.replace("line 34\n", "\nline 34\n"), [0..1, 38..40, 62..63]),
+        (start.replace("line 60\n", "a note\nline 60\nfn added() {\n}\n"), [0..1, 37..39, 62..63]),
+    ] {
+        assert_eq!(left(&edit), all(places), "{:?}", exact(&start, &edit));
+    }
+    let with = |other: &str| start.replace("line 36\nline 37\n", other);
+    for decided in [
+        with("line 36 by ours\nline 37 by ours\n"), with("line 36\na note\nline 37\n"), with("line 36\n"), with(""),
+        with("a note\nline 36 by both\nline 37\n"),
+    ] {
+        assert_eq!(left(&decided).conflicts.len(), 2, "{:?}", exact(&start, &decided));
+    }
+
+    // The same for a change that somebody put back to the ancestor's text.
+    for note in ["a note\nline 10\n", "line 10\na note\n"] {
+        let back = start.replace("line 10 by ours\n", note);
+        assert_eq!(left(&back).ours.len(), 1, "{:?}", exact(&base, &back));
+    }
+}
+
+#[test]
+fn taking_lines_that_one_side_adds_beside_a_conflict_decides_it() {
+    let base = numbered(&[], "");
+    for added in ["added by ours\nline 35\n", "line 35\nadded by ours\n"] {
+        let (ours, theirs) = (base.replace("line 35\n", added), numbered(&[35], "theirs"));
+        let (changes, start) = seed(&base, &ours, &theirs);
+        assert_eq!(changes.conflicts, only(34..35));
+        let left = |result: &str| changes.outstanding(&exact(&start, result), &exact(&base, result)).conflicts.len();
+        assert_eq!([&start, &ours, &theirs].map(|text| left(text)), [1, 0, 0]);
+        // On the other side of the line neither of them adds anything.
+        let beside = if added.starts_with("added") { "line 35\na note\n" } else { "a note\nline 35\n" };
+        assert_eq!(left(&base.replace("line 35\n", beside)), 1);
+    }
 }
 
 #[test]
@@ -1094,6 +1149,200 @@ fn additions_and_deletions_are_told_apart_at_both_ends_of_a_file() {
     assert_eq!(effects(original, "a\nb\n", "b\nc\n"), [Effect::OwnChange, Effect::RestoresOriginal]);
 }
 
+/// One edit of a few lines: replace or delete one of them, or add one below so many.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Edit {
+    Replace(usize),
+    Delete(usize),
+    Add(usize),
+}
+
+const BLOCK: usize = 4;
+
+fn every_edit() -> impl Iterator<Item = Option<Edit>> + Clone {
+    let edits = (0..BLOCK).flat_map(|n| [Edit::Replace(n), Edit::Delete(n)]).chain((0..=BLOCK).map(Edit::Add));
+    std::iter::once(None).chain(edits.map(Some))
+}
+
+/// Lines `case a` to `case d` with these edits, each by somebody. A later one has the last word.
+fn block(case: usize, edits: &[(Option<Edit>, &str)]) -> Vec<String> {
+    let mut lines: Vec<Option<String>> = (0..BLOCK).map(|n| Some(format!("{case} {}", char::from(b'a' + n as u8)))).collect();
+    let mut added = vec![Vec::new(); BLOCK + 1];
+    for (edit, who) in edits {
+        match *edit {
+            Some(Edit::Replace(n)) => lines[n] = Some(format!("{case} {} by {who}", char::from(b'a' + n as u8))),
+            Some(Edit::Delete(n)) => lines[n] = None,
+            Some(Edit::Add(n)) => added[n].push(format!("{case} new by {who}")),
+            None => {}
+        }
+    }
+    (0..=BLOCK).flat_map(|n| added[n].drain(..).chain(lines.get_mut(n).and_then(Option::take)).collect::<Vec<_>>()).collect()
+}
+
+/// Many small texts in one, so that Git runs once for all of them, and where each begins.
+/// A line of its own keeps every text apart from the next.
+fn joined(blocks: &[Vec<String>]) -> (String, Vec<usize>) {
+    let (mut text, mut starts, mut line) = (String::new(), Vec::new(), 0);
+    for (case, block) in blocks.iter().enumerate() {
+        text += &format!("== {case}\n");
+        starts.push(line + 1);
+        line += 1 + block.len();
+        block.iter().for_each(|line| text += &format!("{line}\n"));
+    }
+    (text, starts)
+}
+
+/// Two versions that share one edit, or none, and have another one each. What a button
+/// promises has to agree with the lines that come and go.
+#[test]
+fn a_take_is_called_what_it_does_whatever_is_beside_it() {
+    let cases: Vec<[Option<Edit>; 3]> = every_edit()
+        .flat_map(|shared| every_edit().map(move |mine| [shared, mine]))
+        .flat_map(|[shared, mine]| every_edit().map(move |theirs| [shared, mine, theirs]))
+        .collect();
+    let texts = |who: &str, own: usize| {
+        let blocks: Vec<_> = cases.iter().enumerate().map(|(case, edits)| match own {
+            0 => block(case, &[]),
+            _ => block(case, &[(edits[0], "both"), (edits[own], who)]),
+        }).collect();
+        joined(&blocks).0
+    };
+    let (original, result, candidate) = (texts("", 0), texts("me", 1), texts("them", 2));
+    let (own, made) = (exact(&original, &candidate), exact(&original, &result));
+    let (left, right) = (merge::lines(&result), merge::lines(&candidate));
+    let is_original = |line: &&str| !line.contains(" by ");
+    let mut seen = [0; 4];
+    for hunk in &exact(&result, &candidate) {
+        let (goes, comes) = (&left[hunk.old.clone()], &right[hunk.new.clone()]);
+        let case: usize = goes.iter().chain(comes).next().unwrap().split(' ').next().unwrap().parse().unwrap();
+        let brings = !comes.iter().all(is_original) || goes.iter().any(is_original);
+        let costs = !goes.iter().all(is_original) || comes.iter().any(is_original);
+        let effect = merge::effect(hunk, &own, &made);
+        let what = format!("{effect:?} for {:?}: {goes:?} becomes {comes:?}", cases[case]);
+        // Without a line of the original to go by, a deletion and something else in its place
+        // cannot be told from a deletion and something new beside it.
+        let deletes = |who: usize| [cases[case][0], cases[case][who]].iter().any(|edit| matches!(edit, Some(Edit::Delete(_))));
+        match effect {
+            Effect::OwnChange => assert!(brings && !costs, "{what}"),
+            Effect::RestoresOriginal => assert!(!brings, "{what}"),
+            Effect::Contested | Effect::Mixed => {
+                assert!(brings || deletes(2) && goes.len() > comes.len(), "{what}");
+                assert!(costs || deletes(1) && comes.len() > goes.len(), "{what}");
+            }
+        }
+        // Whose changes a note names: lines of the result that go, or original ones that come back.
+        let replaced = merge::replaced(hunk, &own, &made);
+        assert!(replaced.is_empty() || costs || deletes(1) && comes.len() > goes.len(), "{what} replaces {replaced:?}");
+        assert!(!replaced.is_empty() || !costs, "{what} replaces nothing");
+        seen[effect as usize] += 1;
+    }
+    assert!(seen.iter().all(|count| *count > 100), "{seen:?}");
+}
+
+/// Where the original lines `range` of a block are in a version of it, if they are all still
+/// there. An empty range is the place between two lines, and is gone once something was
+/// added there. `edges` are those where an added line counts as well.
+fn still_there(version: &[String], range: std::ops::Range<usize>, edges: [bool; 2]) -> Option<std::ops::Range<usize>> {
+    // Which line of the original this is, or takes the place of, and whether it is unchanged.
+    let lines: Vec<(Option<usize>, bool)> = version.iter().map(|line| {
+        let name = line.split(' ').nth(1).unwrap();
+        ((name != "new").then(|| usize::from(name.as_bytes()[0] - b'a')), !line.contains(" by "))
+    }).collect();
+    let kept = |line: usize| lines.iter().position(|known| *known == (Some(line), true));
+    // Between the unchanged lines above and below a place there is a line that nobody had before.
+    let added = |at: usize| {
+        let from = (0..at).rev().find_map(kept).map_or(0, |above| above + 1);
+        let to = (at..BLOCK).find_map(kept).unwrap_or(version.len());
+        lines[from..to].iter().any(|(line, _)| line.is_none())
+    };
+    let start = lines.iter().position(|(line, _)| line.is_some_and(|line| line >= range.start)).unwrap_or(version.len());
+    let changed = if range.is_empty() {
+        added(range.start)
+    } else {
+        range.clone().enumerate().any(|(n, line)| lines.get(start + n) != Some(&(Some(line), true)))
+            || edges[0] && added(range.start) || edges[1] && added(range.end)
+    };
+    (!changed).then(|| start..start + range.len())
+}
+
+/// A merge of two single edits, and one more edit of what it starts with or of the ancestor.
+#[derive(Clone, Copy, Debug)]
+struct Merge {
+    ours: Option<Edit>,
+    theirs: Option<Edit>,
+    /// The result is the ancestor and not what Git merges by itself.
+    bare: bool,
+    /// By line of what is there, wherever that line came from.
+    then: Option<Edit>,
+}
+
+/// What is undecided or gone has to agree with the lines that are there.
+#[test]
+fn what_a_merge_lacks_is_what_is_still_the_original_text() {
+    let edits = (0..6).flat_map(|n| [Edit::Replace(n), Edit::Delete(n)]).chain((0..7).map(Edit::Add));
+    let cases: Vec<Merge> = every_edit()
+        .flat_map(|ours| every_edit().map(move |theirs| (ours, theirs)))
+        .flat_map(|(ours, theirs)| [false, true].map(|bare| (ours, theirs, bare)))
+        .flat_map(|(ours, theirs, bare)| {
+            std::iter::once(None).chain(edits.clone().map(Some)).map(move |then| Merge { ours, theirs, bare, then })
+        })
+        .collect();
+    let blocks = |who: &str, edit: fn(&Merge) -> Option<Edit>| {
+        cases.iter().enumerate().map(|(n, case)| block(n, &[(edit(case), who)])).collect::<Vec<_>>()
+    };
+    let (original, ours, theirs) = (blocks("", |_| None), blocks("ours", |case| case.ours), blocks("theirs", |case| case.theirs));
+    let (base, places) = joined(&original);
+    let (changes, start) = seed(&base, &joined(&ours).0, &joined(&theirs).0);
+
+    let mut results: Vec<Vec<String>> = Vec::new();
+    for line in start.lines() {
+        if line.starts_with("== ") { results.push(Vec::new()) } else { results.last_mut().unwrap().push(line.to_owned()) }
+    }
+    for (n, case) in cases.iter().enumerate() {
+        let lines = &mut results[n];
+        if case.bare {
+            lines.clone_from(&original[n]);
+        }
+        match case.then {
+            Some(Edit::Replace(at)) if at < lines.len() => {
+                let name = lines[at].split(' ').take(2).collect::<Vec<_>>().join(" ");
+                lines[at] = format!("{name} by me");
+            }
+            Some(Edit::Delete(at)) if at < lines.len() => drop(lines.remove(at)),
+            Some(Edit::Add(at)) if at <= lines.len() => lines.insert(at, format!("{n} new by me")),
+            _ => {}
+        }
+    }
+    let (result, starts) = joined(&results);
+    let left = changes.outstanding(&exact(&start, &result), &exact(&base, &result));
+
+    // A place at the end of a block is the first line of the next one.
+    let expected = |ranges: Vec<std::ops::Range<usize>>, in_conflict: bool| -> Vec<_> {
+        ranges.into_iter().filter_map(|range| {
+            let n = places.partition_point(|place| *place <= range.start) - 1;
+            let within = range.start - places[n]..range.end - places[n];
+            let adds = |at: usize| in_conflict && [cases[n].ours, cases[n].theirs].contains(&Some(Edit::Add(at)));
+            let there = still_there(&results[n], within.clone(), [adds(within.start), adds(within.end)])?;
+            Some((n, starts[n] + there.start..starts[n] + there.end))
+        }).collect()
+    };
+    let old = |hunks: &[Hunk]| hunks.iter().map(|hunk| hunk.old.clone()).collect::<Vec<_>>();
+    for (what, found, expected) in [
+        ("undecided", &left.conflicts, expected(changes.conflicts.clone(), true)),
+        ("gone, by ours", &left.ours, expected(old(&changes.ours), false)),
+        ("gone, by theirs", &left.theirs, expected(old(&changes.theirs), false)),
+    ] {
+        assert!(expected.len() > 300, "{what}: only {}", expected.len());
+        for (n, range) in &expected {
+            assert!(found.contains(range), "not said to be {what}: {:?}, {:?}", cases[*n], results[*n]);
+        }
+        for range in found {
+            let n = starts.partition_point(|start| *start <= range.start) - 1;
+            assert!(expected.contains(&(n, range.clone())), "said to be {what}: {range:?} of {:?}, {:?}", cases[n], results[n]);
+        }
+    }
+}
+
 /// What a warning beside a take is built from: whose change goes, and who else
 /// changed the same lines.
 #[test]
@@ -1101,16 +1350,15 @@ fn a_take_names_the_changes_it_removes_and_those_beside_it() {
     let original = numbered(&[], "");
     let result = numbered(&[10, 20], "ours").replace("line 30\n", "");
     let candidate = numbered(&[20, 40], "theirs");
-    let made = exact(&original, &result);
+    let (made, own) = (exact(&original, &result), exact(&original, &candidate));
     let takes = exact(&result, &candidate);
     let removed: Vec<_> = takes.iter()
-        .map(|take| merge::replaced(take, &made).iter().map(|change| change.old.clone()).collect::<Vec<_>>())
+        .map(|take| merge::replaced(take, &own, &made).iter().map(|change| change.old.clone()).collect::<Vec<_>>())
         .collect();
     // The candidate kept lines 10 and 30, changed line 20 too, and line 40 alone.
     assert_eq!(removed, [only(9..10), only(19..20), only(29..30), vec![]]);
-    assert_eq!(merge::replaced(&takes[0], &[]), [], "a result without changes loses none");
+    assert!(merge::replaced(&takes[0], &own, &[]).is_empty(), "a result without changes loses none");
 
-    let own = exact(&original, &candidate);
     let beside = |take: &Hunk| own.iter().map(|change| merge::shares_lines(take, change)).collect::<Vec<_>>();
     assert_eq!(takes.iter().map(beside).collect::<Vec<_>>(), [[false, false], [true, false], [false, false], [false, true]]);
     // A deletion leads to no line, only to the place between two of them.

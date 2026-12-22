@@ -1,3 +1,6 @@
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
+
+use super::window::{Window, click, is_on, plain, show};
 use super::*;
 
 /// After the toolbar turned Side by side off -- which switches inheritance
@@ -392,6 +395,59 @@ fn app_with_profile(file: &Path) -> App {
     })
 }
 
+/// delta leaves out a name that nobody defined without a word, which can be a typing mistake.
+#[test]
+fn a_preset_without_a_section_says_whether_delta_knows_it() {
+    let gitconfig = DeltaConfig { active: vec!["line-numbers".into(), "decorations".into()], ..DeltaConfig::default() };
+    let settings = Settings { inherit_gitconfig: true, settings_open: true, ..plain() };
+    let window = show(
+        App::new_with_environment(test_delta(), settings, Launch::default(), Vec::new(), gitconfig), Vec2::new(1240.0, 860.0),
+    );
+    let hint = |name: &str| window.get_by_label(name).accesskit_node().description().unwrap_or_default();
+    assert_eq!(hint("line-numbers"), "a preset built into delta");
+    assert!(hint("decorations").ends_with("delta ignores it."), "{:?}", hint("decorations"));
+}
+
+/// delta has no option that turns an inherited view mode off, so a button that says "off"
+/// beside two columns is a wrong label. It took Wrap with it, and the count of cut lines.
+#[test]
+fn a_view_mode_from_the_gitconfig_shows_from_the_first_frame_and_is_not_saved_as_a_choice() {
+    let one_column = Settings {
+        side_by_side: false, line_numbers: false, inherit_gitconfig: true, features: Some(Vec::new()), ..plain()
+    };
+    for (key, expected) in [("side-by-side", [true, false]), ("line-numbers", [false, true])] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("app.ron");
+        one_column.save_to(&file, &one_column).unwrap();
+        let loaded = Settings::load(Some(&file));
+        let mut gitconfig = DeltaConfig::default();
+        gitconfig.settings.insert(key.into(), "true".into());
+        let launch = Launch {
+            settings_file: Some(file.clone()), settings_before_repairs: Some(loaded.original), ..Launch::default()
+        };
+        let mut window = show(
+            App::new_with_environment(test_delta(), loaded.settings, launch, Vec::new(), gitconfig), Vec2::new(1240.0, 860.0),
+        );
+        let on = |window: &Window| ["Side by side", "Numbers"].map(|name| is_on(window, name));
+        let saved = |window: &mut Window| {
+            eframe::App::save(&mut **window.state_mut(), &mut TestStorage::default());
+            Settings::load(Some(&file)).original
+        };
+        assert_eq!(on(&window), expected, "{key}");
+        let options = window.state().effective_options();
+        assert_eq!([options.side_by_side, options.line_numbers], expected);
+
+        // Written down, it would hold in every other repository as well.
+        window.state_mut().preferences.settings.mono_pt = 20.0;
+        assert_eq!(saved(&mut window), Settings { mono_pt: 20.0, ..one_column.clone() });
+
+        // Turned off here, it is a choice.
+        click(&mut window, if expected[0] { "Side by side" } else { "Numbers" });
+        assert_eq!(on(&window), [false, false]);
+        assert_eq!(saved(&mut window), Settings { mono_pt: 20.0, inherit_gitconfig: false, ..one_column.clone() });
+    }
+}
+
 #[test]
 fn a_save_without_a_change_leaves_the_file_alone() {
     let dir = tempfile::tempdir().unwrap();
@@ -454,6 +510,9 @@ fn opening_and_saving_a_profile_persists_missing_font_repairs() {
     let loaded = Settings::load(Some(&file));
     let fallback = loaded.settings.ui_font.clone();
     assert_ne!(fallback, original.ui_font);
+    assert_eq!(loaded.notices, ["interface", "diff"].map(|part| format!(
+        "The {part} font Delgui Test Missing Font can no longer be read, so delgui went back to its default font."
+    )));
     let mut app = test_app_with_launch(test_delta(), loaded.settings, Launch {
         settings_file: Some(file.clone()),
         settings_before_repairs: Some(loaded.original),
@@ -461,10 +520,12 @@ fn opening_and_saving_a_profile_persists_missing_font_repairs() {
     });
     eframe::App::save(&mut app, &mut TestStorage::default());
 
-    let saved = Settings::load(Some(&file)).original;
+    let again = Settings::load(Some(&file));
+    let saved = again.original;
     assert_eq!(saved.ui_font, fallback);
     assert!(saved.ui_font_strong.is_none());
     assert!(saved.mono_font.is_none());
+    assert_eq!(again.notices, [""; 0], "nothing is left to repair");
 }
 
 #[test]

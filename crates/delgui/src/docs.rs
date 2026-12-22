@@ -115,7 +115,7 @@ fn describe_action(action: Action) -> &'static str {
         Action::ToggleHelp => "Includes mouse gestures.",
         Action::SaveResult => "Asks where the first time. In a [Git merge](git.md), writes `MERGED`.",
         Action::SaveResultAs => "In a Git merge, **Export copy…** to a separate file leaves the conflict unresolved.",
-        Action::TakeCurrentDifference => "Takes the difference with the blue bar and goes on to the next change. If it is out of view, the first press only shows it. Never puts original text back.",
+        Action::TakeCurrentDifference => "Takes the difference with the blue bar and goes on to the next change. If it is out of view, the first press only shows it. What would replace something in the result, or put original text back, needs its button.",
         Action::UndoTake | Action::RedoTake => "In a source panel, and in a result you have typed in, this affects typing.",
     }
 }
@@ -727,8 +727,9 @@ pub fn reference() -> String {
          would go. |\n\
          | Restore A's text | Takes a change out of the result again. B has the same text there as A, \
          the version you started from. In a merge for Git it reads **Restore the original text**. |\n\
-         | Take all | Brings in every change from B, except those in an open conflict and those that \
-         would replace something in the result. Undo takes them all back at once. |\n\n\
+         | Take all | Brings in every change from B in one step, if there are several. It says \
+         **Take 2 of 5** if the others are in an open conflict or would replace something in the \
+         result. Undo takes them all back at once. |\n\n\
          ### Result placement\n\n\
          Which edge of the window the result panel takes. It is forced to Bottom in a window \
          narrower than 760 px.\n\n\
@@ -1100,7 +1101,7 @@ pub fn reference() -> String {
     let _ = writeln!(d, "Changed lines that are [too long](#delta) for either pattern get `--word-diff-regex={}`. |", LONG_LINE_TOKENS.replace('|', "\\|"));
     d.push_str("| `--features=` | The ticked feature presets, separated by spaces. Passed even when empty, so that unticking everything genuinely disables them: without it, `delta.features` would apply. Left out when gitconfig is off and nothing is ticked. |\n");
     d.push_str("| `--no-gitconfig` | Use my `[delta]` gitconfig, when off. delta's output also depends on the folder it runs in, which picks up a repository's own `[delta]` section; this flag is the only way to rule both out, because delta ignores `GIT_CONFIG_GLOBAL`. |\n\n");
-    d.push_str("`--hunk-header-style=line-number` is stated even though it is delta's default, because a `[delta]` section can set the style to `omit`, and then there would be no row to find.\n\n");
+    d.push_str("`--hunk-header-style=line-number` is stated because a `[delta]` section can set the style to `omit`, and then there would be no row to find. delta's own default is `line-number syntax`, which only adds colours to a row that is removed anyway.\n\n");
 
     d.push_str("### Forced while building a result\n\nSet for that render only, never written to the saved settings.\n\n| setting | forced to | why |\n| --- | --- | --- |\n");
     let _ = writeln!(

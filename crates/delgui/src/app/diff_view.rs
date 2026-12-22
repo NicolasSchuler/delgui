@@ -35,6 +35,8 @@ pub(super) struct Matches {
     pub(super) drawn: String,
     /// Where Previous and Next stop, in document order.
     pub(super) places: Vec<Match>,
+    /// Which text of the result was searched too, and whether it has the query.
+    pub(super) in_result: Option<((DocumentId, u64), bool)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -71,7 +73,16 @@ impl Matches {
         }).map(|(_, rows)| Match { rows: rows.start..rows.start + 1, cut_off: true }).collect();
         places.extend(cut_off);
         places.sort_by_key(|place| place.rows.start);
-        Self { query: query.to_owned(), drawn: text, places }
+        Self { query: query.to_owned(), drawn: text, places, in_result: None }
+    }
+
+    /// Whether the result has the query anywhere. Asked in every frame, and a long text
+    /// takes too long for that, so each version of it is searched once.
+    fn are_in(&mut self, result: &Panel) -> bool {
+        let version = result.version();
+        let known = self.in_result.filter(|(searched, _)| *searched == version);
+        let (_, found) = *self.in_result.insert(known.unwrap_or_else(|| (version, result.text.contains(&self.query))));
+        found
     }
 
     /// The columns that match `n` takes in its row, if it is in one.
@@ -620,7 +631,7 @@ impl App {
                     }
                     // The diff of a result has changed lines only, and the rest is in the result.
                     if let Some(result) = building && !self.find_query.is_empty() && places.is_empty()
-                        && self.panels[result].text.contains(&self.find_query)
+                        && self.find_matches.as_mut().is_some_and(|matches| matches.are_in(&self.panels[result]))
                     {
                         search_result = ui::ghost(ui, "Find in the result")
                             .on_hover_text("Go to the next place in the result that has this text.").clicked();

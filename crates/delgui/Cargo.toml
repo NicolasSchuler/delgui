@@ -38,9 +38,10 @@ global-hotkey = "0.10"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSView", "NSWindow"] }
 
-# Only for the offscreen screenshots in `src/app/showcase.rs`, which
-# `scripts/showcase.sh` runs. `eframe` drives the real `App` and `wgpu` draws it
-# into a texture instead of a window; both are already in the tree under eframe.
+# `eframe` drives the real `App` without a window, for the tests that use it like
+# a person does. `wgpu` draws it into a texture, only for the pictures of
+# `src/app/showcase.rs`, which `scripts/showcase.sh` takes. Both are already in the
+# tree under eframe.
 # Not `snapshot`: that is golden-image comparison with `dify`, which these
 # reviewed-by-eye captures never do, plus `open` and `tempfile`, used only by
 # the deprecated `debug_open_snapshot` to show a frame in an image viewer.
