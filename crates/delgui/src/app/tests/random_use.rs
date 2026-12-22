@@ -10,7 +10,7 @@
 use egui::Modifiers;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
 
-use super::window::{Window, drop_at, file, open_sized, plain};
+use super::window::{Window, drop_at, file, keystroke, open_sized, plain};
 use super::*;
 use crate::desktop::answers;
 
@@ -101,7 +101,7 @@ fn use_at_random(seed: u64, steps: usize) {
                 let bindings = keys::bindings();
                 let binding = &bindings[random.below(bindings.len())];
                 let (modifiers, key) = binding.chord();
-                window.key_press_modifiers(modifiers, key);
+                keystroke(modifiers, key).into_iter().for_each(|event| window.event(event));
                 format!("shortcut: {}", binding.describe)
             }
             16 => {

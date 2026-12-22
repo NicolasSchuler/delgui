@@ -16,7 +16,59 @@ use egui_kittest::kittest::{NodeT as _, Queryable as _};
 
 use super::*;
 
-pub(super) type Window = Harness<'static, App>;
+pub(super) type Window = Harness<'static, Eframe>;
+
+/// The app with what eframe has around it and kittest leaves out. The app sees the
+/// input before egui does: there it claims ⌘⇧V, and refuses a paste that is too large.
+/// And what it copies is on the clipboard for the next paste.
+pub(super) struct Eframe(App);
+
+impl std::ops::Deref for Eframe {
+    type Target = App;
+
+    fn deref(&self) -> &App {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Eframe {
+    fn deref_mut(&mut self) -> &mut App {
+        &mut self.0
+    }
+}
+
+impl eframe::App for Eframe {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        eframe::App::raw_input_hook(&mut self.0, ctx, input);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::App::save(&mut self.0, storage);
+    }
+
+    fn on_exit(&mut self) {
+        eframe::App::on_exit(&mut self.0);
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let events = ctx.input_mut(|input| std::mem::take(&mut input.events));
+        let mut input = egui::RawInput { events, ..Default::default() };
+        self.raw_input_hook(ctx, &mut input);
+        ctx.input_mut(|now| now.events = input.events);
+        eframe::App::logic(&mut self.0, ctx, frame);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        eframe::App::ui(&mut self.0, ui, frame);
+        ui.ctx().output(|output| {
+            for command in &output.commands {
+                if let egui::OutputCommand::CopyText(text) = command {
+                    desktop::answers::copy(text);
+                }
+            }
+        });
+    }
+}
 
 /// The preferences most window tests want: nobody's gitconfig, always dark.
 pub(super) fn plain() -> Settings {
@@ -43,7 +95,7 @@ pub(super) fn open_with(delta: Delta, size: Vec2, settings: Settings, launch: La
             crate::theme::install(&cc.egui_ctx, settings.ui_pt, settings.mono_pt);
             cc.egui_ctx.set_theme(settings.theme.preference());
             cc.egui_ctx.all_styles_mut(|style| style.visuals.text_cursor.blink = false);
-            App::new_with_environment(delta, settings, launch, Vec::new(), DeltaConfig::default())
+            Eframe(App::new_with_environment(delta, settings, launch, Vec::new(), DeltaConfig::default()))
         });
     settle(&mut window);
     window
@@ -116,9 +168,29 @@ pub(super) fn click(window: &mut Window, prefix: &str) {
     settle(window);
 }
 
+/// What egui hears of a key that is pressed and let go with these modifiers held.
+///
+/// egui-winit keeps the presses that copy, cut and paste to itself and sends an event
+/// for each instead, for a paste only if the clipboard holds text.
+pub(super) fn keystroke(mut modifiers: egui::Modifiers, key: Key) -> Vec<egui::Event> {
+    // The window believes it is on a Mac, where ⌘ is both of them.
+    modifiers.mac_cmd = modifiers.command;
+    let turned = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+    let down = match key {
+        Key::C if modifiers.command => Some(egui::Event::Copy),
+        Key::X if modifiers.command => Some(egui::Event::Cut),
+        Key::V if modifiers.command => {
+            desktop::clipboard_text().map(|text| egui::Event::Paste(text.replace("\r\n", "\n")))
+        }
+        _ => Some(turned(true)),
+    };
+    let held = [egui::Event::ModifiersChanged(modifiers)].into_iter().chain(down);
+    held.chain([turned(false), egui::Event::ModifiersChanged(egui::Modifiers::NONE)]).collect()
+}
+
 /// Press a shortcut and let the window come to rest.
 pub(super) fn press(window: &mut Window, modifiers: egui::Modifiers, key: Key) {
-    window.key_press_modifiers(modifiers, key);
+    keystroke(modifiers, key).into_iter().for_each(|event| window.event(event));
     settle(window);
 }
 
@@ -132,8 +204,9 @@ fn first_line(window: &Window, prefix: &str) -> egui::Pos2 {
     egui::pos2(rect.center().x, rect.top() + rect.height().min(32.0) / 2.0)
 }
 
-/// Click into the editor whose name starts with `editor` and type.
-pub(super) fn type_into(window: &mut Window, editor: &str, typed: &str) {
+/// Click into the first line in view of the editor whose name starts with `editor`,
+/// behind the end of a short one.
+pub(super) fn click_first_line(window: &mut Window, editor: &str) {
     let pos = first_line(window, editor);
     window.hover_at(pos);
     for pressed in [true, false] {
@@ -141,6 +214,11 @@ pub(super) fn type_into(window: &mut Window, editor: &str, typed: &str) {
         window.event(egui::Event::PointerButton { pos, button, pressed, modifiers });
     }
     window.step();
+}
+
+/// Click into the editor whose name starts with `editor` and type.
+pub(super) fn type_into(window: &mut Window, editor: &str, typed: &str) {
+    click_first_line(window, editor);
     window.event(egui::Event::Text(typed.into()));
     window.step();
 }

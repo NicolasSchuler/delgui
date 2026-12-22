@@ -95,6 +95,9 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   `FileWatcher` checks directory identity, rebinds replaced directories and handles rescan
   events. `Following` coalesces notifications per path. `watch_rerender` covers both the
   core rendering the new contents and the GUI reload, buffer snapshot and cache pipeline.
+  An event carries the name that the folder has for a file, which on a disk that ignores case need
+  not be the one it was opened by, so `event_keys_for` knows both. No event tells of a save between
+  reading a file and watching it: `Following::sync` reads every newly followed file again.
 - **Rendering is single-flight, debounced, and abandons stale work.** `App::schedule` starts a
   render only when none is running, and `poll` drops what comes back under a stale `RenderKey`, so a
   late answer neither replaces a newer diff nor reports an error for text that has changed since.
@@ -291,10 +294,20 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   `a_close_request_while_the_window_is_hidden_is_held_and_brings_it_back` pins it.
 - **Closing asks about work, the other questions about text.** `App::unsaved_panels` holds a close
   only for what was made in the window. `Panel::made_here` knows a text that one paste or one file
-  brought, also when undo returns to it. `ResultState::only_here` is the one place that knows whether
-  a result was saved or copied since its last change. Clear, Remove and Replace ask about any text
-  without a file (`panel_has_unsaved_content`), because one click loses it and the window goes on. A
-  merge for Git keeps that stricter rule for closing as well.
+  brought, also when undo returns to it. A paste of what was cut or copied out of such work brings
+  nothing from elsewhere (`App::copied_here`). `ResultState::only_here` is the one place that knows
+  whether a result was saved or copied since its last change. Clear, Remove and Replace ask about
+  any text without a file (`panel_has_unsaved_content`), because one click loses it and the window
+  goes on. A merge for Git keeps that stricter rule for closing as well.
+- **egui-winit keeps the keys that copy, cut and paste.** They arrive as events of their own, and a
+  paste only if the clipboard holds text, with `\n` for every `\r\n`. So `keys::PanelPastes` claims
+  ⌘⇧V by the modifiers at that event, and notices a paste without a text only when the key goes up.
+  What reads the clipboard itself gets `\r\n` (`App::with_line_ends_for`). A test presses such a key
+  through `window::keystroke`, never as a `Key` event that the app would not get.
+- **An editor's text keeps its line ends.** egui takes the `\r` of `\r\n` for a character of its own
+  without a width, puts the cursor behind it, and starts a new line with `\n` alone. `editor::Lines`
+  is the buffer that egui edits instead of the bare `String`: it never splits a line end, and a new
+  line ends like the ones around it.
 - **Keep macOS Quit on the window close path.** `menu::install` creates the
   `NSApplication` subclass before clipboard or window setup. It intercepts
   `terminate:` and leaves the delegate to winit. `raw_input_hook` consumes

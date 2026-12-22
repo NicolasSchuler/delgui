@@ -94,16 +94,20 @@ impl ResultState {
         self.copied = Some(TextStamp::of(&panel.text));
     }
 
-    /// Whether the result holds work that is nowhere else, which is what closing the
-    /// window asks about: a difference was taken or something typed, and the result
-    /// was neither saved nor copied as a whole since.
-    ///
-    /// This is the one place that knows about both. A save counts while the file still
-    /// holds it, and Copy until the result changes. A merge for Git is asked about by
-    /// a stricter rule, `App::unsaved_panels`.
-    pub(super) fn only_here(&self, panel: &Panel) -> bool {
+    /// Whether the result holds work that no file has: a difference was taken or something
+    /// typed, and it was not saved since. A save counts while the file still holds it.
+    pub(super) fn made_here(&self, panel: &Panel) -> bool {
         let saved = panel.saved_to.as_deref().is_some_and(|path| panel.saved_at(path));
-        (self.seed_made_here || !self.matches_seed) && self.copied.is_none() && !saved
+        // After a save, going back to the beginning is a change: the file has another version.
+        let as_started = self.matches_seed && !self.seed_made_here && panel.saved_to.is_none();
+        !as_started && !saved
+    }
+
+    /// Whether that work is nowhere else, which is what closing the window asks about.
+    /// Copy counts until the result changes. A merge for Git is asked about by a
+    /// stricter rule, `App::unsaved_panels`.
+    pub(super) fn only_here(&self, panel: &Panel) -> bool {
+        self.made_here(panel) && self.copied.is_none()
     }
 
     pub(super) fn replace_text(&mut self, panel: &mut Panel, text: String) {

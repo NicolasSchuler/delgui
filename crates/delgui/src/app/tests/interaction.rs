@@ -195,10 +195,10 @@ fn loaded_large_inputs_explain_compare_without_starting_an_automatic_render() {
     ctx.enable_accesskit();
     ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
     for (mut app, title, explanation, pending) in [
-        (test_app(), "Nothing to compare yet", "Put text in two panels", false),
-        (half, "Add the other version", "Panel B is still empty", false),
-        (large, "Ready to compare", "Automatic comparison is paused for large inputs", false),
-        (rendering, "Comparing…", "Preparing the differences", true),
+        (Box::new(test_app()), "Nothing to compare yet", "Put text in two panels", false),
+        (Box::new(half), "Add the other version", "Panel B is still empty", false),
+        (Box::new(large), "Ready to compare", "Automatic comparison is paused for large inputs", false),
+        (Box::new(rendering), "Comparing…", "Preparing the differences", true),
     ] {
         ctx.memory_mut(|m| *m = Default::default());
         crate::theme::install(&ctx, crate::settings::DEFAULT_UI_PT, app.preferences.settings.mono_pt);
@@ -311,7 +311,7 @@ fn native_panel_paste_leaves_modal_and_focus_loss_events_alone() {
         let mut input = egui::RawInput { events: events.clone(), ..Default::default() };
         eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
         assert_eq!(input.events, events);
-        assert!(app.pending_panel_pastes.is_empty());
+        assert!(app.panel_pastes.take().is_empty());
     }
 }
 

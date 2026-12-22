@@ -82,7 +82,8 @@ fn failed_discard_preserves_the_edit_and_surfaces_the_read_error() {
         app.revision, revision,
         "a failed reload must not invalidate the render"
     );
-    message(&mut app, "Could not read");
+    let said = message(&mut app, "Could not read").text;
+    assert!(said.ends_with("Your edits are still here."), "{said}");
 }
 
 #[test]
@@ -283,6 +284,82 @@ fn a_followed_file_whose_folder_vanished_without_an_event_is_noticed() {
     std::fs::remove_dir_all(root).ok();
 }
 
+/// The watcher tells nothing of a save that came before it.
+#[test]
+fn a_file_is_read_again_when_following_begins() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.txt");
+    std::fs::write(&path, "opened\n").unwrap();
+    let mut app = test_app();
+    app.panels[1].bind(path.clone()).unwrap();
+    let ctx = egui::Context::default();
+    app.sync_watches(&ctx);
+    assert!(app.following.pending.is_empty(), "nobody follows it yet");
+
+    // Two panels with one file, and only the first of them follows it.
+    std::fs::write(&path, "saved before that\n").unwrap();
+    for panel in [1, 0] {
+        if panel == 0 {
+            app.panels[0].bind(path.clone()).unwrap();
+            std::fs::write(&path, "saved again\n").unwrap();
+        }
+        app.panels[panel].watch = true;
+        app.sync_watches(&ctx);
+        assert!(app.following.pending.contains_key(&path), "panel {panel}: the save goes unnoticed");
+        // Where nothing can be followed, as in some sandboxes, the switch is off again.
+        app.panels[panel].watch = true;
+        app.following.changed(path.clone(), Instant::now() - WATCH_DEBOUNCE);
+        app.tick(&ctx);
+        assert_eq!(app.panels[panel].text, std::fs::read_to_string(&path).unwrap());
+        app.sync_watches(&ctx);
+        assert!(app.following.pending.is_empty(), "panel {panel}: read again without a reason");
+        app.panels[panel].watch = true;
+    }
+}
+
+/// A file dropped from a file manager has its whole path, and one from the command
+/// line the path that was typed there.
+#[test]
+fn a_file_in_two_panels_is_read_again_in_both_however_its_path_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    let plain = dir.path().join("notes.txt");
+    let detour = dir.path().join("sub").join("..").join("notes.txt");
+    std::fs::write(&plain, "before\n").unwrap();
+    let mut app = test_app();
+    for (panel, path) in [&plain, &detour].into_iter().enumerate() {
+        app.panels[panel].bind(path.clone()).unwrap();
+        app.panels[panel].watch = true;
+    }
+    std::fs::write(&plain, "after\n").unwrap();
+    // The watcher names a file once.
+    app.following.changed(plain, Instant::now() - WATCH_DEBOUNCE);
+    app.tick(&egui::Context::default());
+    assert_eq!([&*app.panels[0].text, &*app.panels[1].text], ["after\n"; 2]);
+}
+
+/// A log is written to all the time. It would never rest long enough.
+#[test]
+fn a_file_that_never_rests_is_read_again_all_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("server.log");
+    std::fs::write(&path, "one\n").unwrap();
+    let mut app = test_app();
+    app.panels[1].bind(path.clone()).unwrap();
+    app.panels[1].watch = true;
+    std::fs::write(&path, "one\ntwo\n").unwrap();
+    let ctx = egui::Context::default();
+    let now = Instant::now();
+    app.following.changed(path.clone(), now - WATCH_LIMIT / 2);
+    app.following.changed(path.clone(), now);
+    app.tick(&ctx);
+    assert_eq!(app.panels[1].text, "one\n", "it can rest any moment");
+    app.following.changed(path.clone(), now - WATCH_LIMIT);
+    app.following.changed(path, Instant::now());
+    app.tick(&ctx);
+    assert_eq!(app.panels[1].text, "one\ntwo\n");
+}
+
 // Keep "watch_rerender" in the name so nextest serializes FSEvents users.
 #[test]
 fn watch_rerender_replaced_ancestor_schedules_reload_on_the_same_liveness_tick() {
@@ -299,6 +376,8 @@ fn watch_rerender_replaced_ancestor_schedules_reload_on_the_same_liveness_tick()
     let ctx = egui::Context::default();
     app.sync_watches(&ctx);
     assert!(app.panels[1].watch, "{:?}", app.current_messages());
+    // The one that comes with following it.
+    app.following.pending.clear();
 
     std::fs::rename(&build, dir.path().join("old")).unwrap();
     std::fs::create_dir_all(&out).unwrap();

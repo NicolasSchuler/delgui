@@ -16,7 +16,8 @@ delgui --watch before.rs after.rs
 ```
 
 Save `after.rs` in your editor. Its panel should update, and its header shows
-**following** while it watches the file.
+**following** while it watches the file. A file that is written to all the time, such as a
+log, is reloaded about once a second.
 If the two inputs total more than [1 MB](reference.md#limits), click **Compare** once.
 The diff then follows the file too, unless comparing takes longer than half a second.
 

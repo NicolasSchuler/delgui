@@ -141,6 +141,10 @@ pub(crate) const ABANDON_AFTER: Duration = Duration::from_millis(250);
 /// truncated, so watch events are coalesced before re-reading.
 pub(crate) const WATCH_DEBOUNCE: Duration = Duration::from_millis(180);
 
+/// A file that is written to all the time, a log for one, never rests that long. It
+/// is read again at the latest after this.
+pub(crate) const WATCH_LIMIT: Duration = Duration::from_secs(1);
+
 /// How often a followed file's folder is checked for still being there.
 ///
 /// The one thing following cannot hear about. Removing or renaming the folder
@@ -526,9 +530,11 @@ pub struct App {
     pending_edit: Option<f64>,
     following: Following,
     hotkey: Option<Result<Hotkey, String>>,
-    /// Native shortcut payloads held until the focused editor has applied the
-    /// frame's ordinary typing and pastes.
-    pending_panel_pastes: Vec<String>,
+    /// Held until the focused editor has applied the frame's ordinary typing and pastes.
+    panel_pastes: keys::PanelPastes,
+    /// What was last copied or cut out of a text made here. Pasted as a panel of its
+    /// own, it can be the last copy of that work.
+    copied_here: Option<TextStamp>,
     /// Rects of the panels, recorded during layout so a dropped file can be
     /// routed to whichever one it landed on.
     panel_rects: Vec<egui::Rect>,
@@ -787,7 +793,8 @@ impl App {
             pending_edit: None,
             following: Following::new(),
             hotkey,
-            pending_panel_pastes: Vec::new(),
+            panel_pastes: keys::PanelPastes::default(),
+            copied_here: None,
             panel_rects: Vec::new(),
             asked: None,
             revision: 0,
@@ -1259,6 +1266,18 @@ impl App {
             .collect()
     }
 
+    /// Whether panel `i` holds work that was done in this window and that no file has.
+    fn made_here(&self, i: usize) -> bool {
+        let panel = &self.panels[i];
+        if panel.result { self.result.made_here(panel) } else { panel.made_here() }
+    }
+
+    /// Whether a paste of `text` moves work done here instead of bringing something that
+    /// exists elsewhere.
+    fn is_from_here(&self, text: &str) -> bool {
+        self.copied_here.is_some_and(|copied| copied == TextStamp::of_copy(text))
+    }
+
     fn add_panel(&mut self) {
         if self.panels.len() < MAX_PANELS {
             self.panels.push(Panel::empty());
@@ -1467,7 +1486,12 @@ impl App {
     }
 
     fn fill_panel(&mut self, slot: usize, text: String) {
+        let text = self.with_line_ends_for(slot, text);
+        let from_here = self.is_from_here(&text);
         self.panels[slot].replace(text);
+        if from_here {
+            self.panels[slot].came_from_here();
+        }
         self.touch_panel(slot);
         self.messages.settle(&About::Paste);
         if slot != self.reference {
@@ -1475,6 +1499,24 @@ impl App {
         }
         self.focused = slot;
         self.focus_panel = Some(slot);
+    }
+
+    /// A text from the clipboard, with the line ends of the one it will stand beside.
+    ///
+    /// egui-winit pastes `\n` where the clipboard has `\r\n`, and every other way here keeps
+    /// it. Two copies of one text that came in different ways would differ in every line.
+    fn with_line_ends_for(&self, slot: usize, text: String) -> String {
+        let beside = &self.panels[if slot == self.reference { self.shown } else { self.reference }].text;
+        if beside.is_empty() {
+            text
+        } else if !beside.contains("\r\n") {
+            text.replace("\r\n", "\n")
+        } else if text.contains("\r\n") {
+            text
+        } else {
+            // The clipboard can hold something else by now.
+            desktop::clipboard_text().filter(|whole| whole.replace("\r\n", "\n") == text).unwrap_or(text)
+        }
     }
 
     // ---- building a result -----------------------------------------------
@@ -1666,7 +1708,7 @@ impl App {
         self.panels[i].edited_by_hand();
         let text = &self.panels[i].text;
         let is_all = |event: &egui::Event| matches!(event, egui::Event::Paste(pasted) if pasted == text);
-        if ctx.input(|input| input.events.iter().any(is_all)) {
+        if ctx.input(|input| input.events.iter().any(is_all)) && !self.is_from_here(text) {
             self.panels[i].came_by_paste();
         }
         self.touch_edit(i);
@@ -1719,6 +1761,9 @@ impl App {
     fn copy_result(&mut self, ctx: &egui::Context) {
         let Some(i) = self.result_panel() else { return };
         ctx.copy_text(self.panels[i].text.clone());
+        if self.made_here(i) {
+            self.copied_here = Some(TextStamp::of_copy(&self.panels[i].text));
+        }
         self.result.copied(&self.panels[i]);
         self.flash = Some(("Copied".into(), Instant::now()));
     }
@@ -2274,12 +2319,15 @@ impl App {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context, actions: Vec<Action>) {
-        let pastes = std::mem::take(&mut self.pending_panel_pastes);
+        let pastes = self.panel_pastes.take();
         if self.modal_active() {
             return;
         }
         for text in pastes {
-            self.paste_into_new_panel(Some(text));
+            // If there is a text after all, something else took the key, such as a clipboard manager.
+            if text.is_some() || desktop::clipboard_text().is_none() {
+                self.paste_into_new_panel(text);
+            }
         }
         let typing = ctx.text_edit_focused();
         for action in actions {
@@ -2306,7 +2354,8 @@ impl App {
                 } else {
                     DestructiveAction::Clear(self.shown)
                 }),
-                Action::PasteIntoNewPanel => self.paste_into_new_panel(desktop::clipboard_text()),
+                // Its key press never arrives, see `keys::PanelPastes`.
+                Action::PasteIntoNewPanel => {}
                 Action::ShowDiff(i) => self.show_candidate(i),
                 Action::MakeReference => {
                     let shown = self.shown;
@@ -3155,7 +3204,7 @@ impl eframe::App for App {
                 }
                 true
             });
-            keys::take_panel_pastes(input, ctx.input(|i| i.modifiers), &mut self.pending_panel_pastes);
+            self.panel_pastes.claim(input, ctx.input(|i| i.modifiers));
         }
         let text = self.panels.iter().map(|panel| panel.text.len()).sum();
         self.reader_tree.before_frame(ctx, input, text);

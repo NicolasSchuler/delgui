@@ -1150,9 +1150,10 @@ pub fn reference() -> String {
     );
     let _ = writeln!(
         d,
-        "| Watch debounce | {} ms | A save is rarely one filesystem event, and a file mid-write \
-         reads as truncated. |",
-        app::WATCH_DEBOUNCE.as_millis()
+        "| Watch debounce | {} ms, {} s at most | A save is rarely one filesystem event, and a file \
+         mid-write reads as truncated. A file that is written to all the time never rests that long. |",
+        app::WATCH_DEBOUNCE.as_millis(),
+        app::WATCH_LIMIT.as_secs()
     );
     let _ = writeln!(
         d,

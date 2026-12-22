@@ -6,8 +6,9 @@ use std::time::Instant;
 
 use delgui_core::watch::FileWatcher;
 
-use super::document::Reload;
-use super::{Panel, WATCH_DEBOUNCE, WATCH_LIVENESS, saved_file_stamp};
+use super::document::{Reload, SourceId};
+use super::files::same_entry;
+use super::{Panel, WATCH_DEBOUNCE, WATCH_LIMIT, WATCH_LIVENESS, saved_file_stamp};
 
 pub(super) struct Reloads {
     /// The panels whose comparisons need refreshing. A file that could not be
@@ -16,15 +17,23 @@ pub(super) struct Reloads {
     pub(super) watch_error: Option<(String, Vec<PathBuf>)>,
 }
 
+/// The first and the last write to a file since it was read.
+pub(super) struct Written {
+    first: Instant,
+    last: Instant,
+}
+
 pub(super) struct Following {
     watcher: Option<FileWatcher>,
-    pub(super) pending: HashMap<PathBuf, Instant>,
+    /// What was followed at the last [`Self::sync`].
+    followed: Vec<SourceId>,
+    pub(super) pending: HashMap<PathBuf, Written>,
     pub(super) checked: Instant,
 }
 
 impl Following {
     pub(super) fn new() -> Self {
-        Self { watcher: None, pending: HashMap::new(), checked: Instant::now() }
+        Self { watcher: None, followed: Vec::new(), pending: HashMap::new(), checked: Instant::now() }
     }
 
     pub(super) fn sync(
@@ -32,7 +41,16 @@ impl Following {
         panels: &[Panel],
         ctx: &egui::Context,
     ) -> Result<Vec<(PathBuf, String)>, String> {
-        let wanted: Vec<_> = panels.iter().filter(|p| p.watch).filter_map(|p| p.path.as_ref()).collect();
+        let followed: Vec<_> = panels.iter().filter(|p| p.watch)
+            .filter_map(|panel| Some((panel.id().source(), panel.path.as_ref()?))).collect();
+        for (source, path) in &followed {
+            // It can have been saved between reading it and now, and no event will say so.
+            if !self.followed.contains(source) {
+                self.changed((*path).clone(), Instant::now());
+            }
+        }
+        let wanted: Vec<_> = followed.iter().map(|(_, path)| *path).collect();
+        self.followed = followed.iter().map(|(source, _)| *source).collect();
         self.pending.retain(|path, _| wanted.contains(&path));
         if wanted.is_empty() {
             self.watcher = None;
@@ -59,7 +77,9 @@ impl Following {
     }
 
     pub(super) fn changed(&mut self, path: PathBuf, at: Instant) {
-        self.pending.insert(path, at);
+        self.pending.entry(path)
+            .and_modify(|written| *written = Written { first: written.first.min(at), last: at })
+            .or_insert(Written { first: at, last: at });
     }
 
     pub(super) fn poll(&mut self) -> Option<(String, Vec<PathBuf>)> {
@@ -106,7 +126,7 @@ impl Following {
         for path in panels.iter().filter(|p| p.watch && !p.edited && p.disk_stale.is_none()).filter_map(|p| p.path.as_ref()) {
             let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
             if !parent.is_dir() {
-                self.pending.entry(path.clone()).or_insert(self.checked);
+                self.pending.entry(path.clone()).or_insert(Written { first: self.checked, last: self.checked });
             }
         }
         backend_error
@@ -123,7 +143,8 @@ impl Following {
         }
         for (i, panel) in panels.iter_mut().enumerate() {
             let Some(path) = panel.path.as_ref() else { continue };
-            if !panel.watch || !due.contains(path) {
+            // The watcher names a file once, however many ways its path was written here.
+            if !panel.watch || !due.iter().any(|due| same_entry(due, path)) {
                 continue;
             }
             if panel.edited {
@@ -140,8 +161,9 @@ impl Following {
     fn take_due(&mut self, ctx: &egui::Context) -> Vec<PathBuf> {
         let now = Instant::now();
         let mut due = Vec::new();
-        self.pending.retain(|path, at| {
-            let wait = WATCH_DEBOUNCE.saturating_sub(now.duration_since(*at));
+        self.pending.retain(|path, written| {
+            let wait = WATCH_DEBOUNCE.saturating_sub(now.duration_since(written.last))
+                .min(WATCH_LIMIT.saturating_sub(now.duration_since(written.first)));
             if wait.is_zero() {
                 due.push(path.clone());
                 false

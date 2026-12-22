@@ -415,6 +415,8 @@ fn watch_rerender_replaces_the_gui_snapshot_and_copyable_patch() {
     assert!(app.clipboard_diff().unwrap().contains("+original"));
     app.sync_watches(&ctx);
     assert!(app.panels[1].watch, "{:?}", app.current_messages());
+    // The one that comes with following it.
+    app.following.pending.clear();
 
     // Probe the same registration until the backend is listening.
     let deadline = Instant::now() + Duration::from_secs(5);

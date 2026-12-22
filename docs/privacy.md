@@ -29,7 +29,7 @@ history. Avoid putting private text in a saved ignore pattern. See the
 **Save or copy anything you want to keep.** There is no session recovery for panel text.
 delgui asks before closing if you would lose work you did here:
 
-- text you typed or edited in a panel
+- text you typed or edited in a panel, also after you moved it to another one
 - a result you changed and have neither saved nor copied since
 
 It does not ask about text you only pasted or opened. For a result, **Copy** counts until you

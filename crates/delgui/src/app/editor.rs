@@ -2,8 +2,9 @@
 
 use std::borrow::Cow;
 
-use egui::AtomExt as _;
+use egui::text::{CCursor, CCursorRange, CharIndex};
 use egui::text_edit::TextEditState;
+use egui::{AtomExt as _, TextBuffer};
 use egui::util::undoer::{self, Undoer};
 
 use super::document::TooLarge;
@@ -29,6 +30,93 @@ struct Wrap {
 #[derive(Clone, Copy)]
 pub(super) struct UndoSteps(usize);
 
+/// A text whose edits keep its line ends.
+///
+/// egui takes the `\r` of a Windows line end for a character of its own that has no width.
+/// A click at the end of a line puts the cursor behind it, so what was typed there broke the
+/// line end in two, and a new line was only a `\n`.
+struct Lines<'a>(Cow<'a, str>);
+
+impl Lines<'_> {
+    /// Whether this place is between the two characters of a line end.
+    fn splits_line_end(&self, at: CharIndex) -> bool {
+        let at = self.byte_index_from_char_index(at).0;
+        self.0[..at].ends_with('\r') && self.0[at..].starts_with('\n')
+    }
+
+    /// The cursor and the other end of the selection with neither of them in the middle of a
+    /// line end, or an arrow key would stay where it is and a selection would hold a `\r` that
+    /// nobody sees. `onwards` is where the cursor was, if a key took it on by one character.
+    fn whole_line_ends(&self, mut range: CCursorRange, onwards: Option<CCursor>) -> CCursorRange {
+        for place in [&mut range.primary, &mut range.secondary] {
+            if self.splits_line_end(place.index) {
+                *place = if onwards.is_some_and(|from| from + 1 == *place) { *place + 1 } else { *place - 1 };
+            }
+        }
+        range
+    }
+}
+
+impl TextBuffer for Lines<'_> {
+    fn is_mutable(&self) -> bool {
+        true
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn insert_text(&mut self, text: &str, at: CharIndex) -> usize {
+        if text.is_empty() {
+            return 0;
+        }
+        // In front of a line end instead of into it. The cursor goes by what is returned.
+        let moved = usize::from(self.splits_line_end(at));
+        let at = self.byte_index_from_char_index(at).0 - moved;
+        let (before, after) = self.0.split_at(at);
+        // As the line ends that it goes into, or the one before it if that is the last one.
+        let windows = match (after.find('\n'), before.rfind('\n')) {
+            (Some(end), _) => after[..end].ends_with('\r'),
+            (None, Some(end)) => before[..end].ends_with('\r'),
+            (None, None) => false,
+        };
+        let text = if windows { text.replace("\r\n", "\n").replace('\n', "\r\n").into() } else { Cow::Borrowed(text) };
+        self.0.to_mut().insert_str(at, &text);
+        text.chars().count() - moved
+    }
+
+    fn delete_char_range(&mut self, range: Range<CharIndex>) {
+        let [start, end] = [range.start, range.end].map(|at| self.byte_index_from_char_index(at).0);
+        self.0.to_mut().drain(start..end);
+    }
+
+    /// egui has every deletion go through here: of a selection, a character, a word or a line.
+    fn delete_selected_ccursor_range(&mut self, [min, max]: [CCursor; 2]) -> CCursor {
+        let (mut start, mut end) = (min.index, max.index);
+        if start < end {
+            if self.splits_line_end(start) {
+                start.0 -= 1;
+            }
+            if self.splits_line_end(end) {
+                // Behind other text the line end was not meant, however it looks to egui.
+                end.0 = if end.0 == start.0 + 1 { end.0 + 1 } else { end.0 - 1 };
+            }
+            self.delete_char_range(start..end);
+        }
+        CCursor { index: start, prefer_next_row: true }
+    }
+
+    fn delete_previous_char(&mut self, at: CCursor) -> CCursor {
+        // Behind the `\r` is the end of the line, as in front of it.
+        let end = if self.splits_line_end(at.index) { at - 1 } else { at };
+        if end.index.0 == 0 { end } else { self.delete_selected_ccursor_range([end - 1, end]) }
+    }
+
+    fn type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Lines<'static>>()
+    }
+}
+
 impl App {
     /// Panel `i`'s text in an editor that fills the space left in `ui`.
     ///
@@ -46,6 +134,7 @@ impl App {
         // Somebody who is typing here is not taken anywhere.
         let typing = ui.memory(|memory| memory.has_focus(id));
         let reveal = place.as_ref().is_some_and(|place| place.reveal && !typing);
+        let copied_before = ui.ctx().output(|output| output.commands.len());
         let marked = place.map(|place| {
             place.reveal = false;
             (place.lines.clone(), place.found.clone())
@@ -60,11 +149,11 @@ impl App {
             .show_viewport(ui, |ui, view| {
                 // Stage only actual edits. A paste can delete a selection before inserting
                 // its replacement, so rejecting just the insertion would lose text.
-                let mut text = Cow::Borrowed(self.panels[i].text.as_str());
+                let mut text = Lines(Cow::Borrowed(self.panels[i].text.as_str()));
                 // Lines held at another width than the view's get a space of
                 // their own, or the view would scroll sideways to their end.
                 let mut page = ui.max_rect();
-                page.set_width(wrap_width(ui, id, view.width(), text.len()));
+                page.set_width(wrap_width(ui, id, view.width(), text.0.len()));
                 let margin = Margin::symmetric(8, EDITOR_PAD as i8);
                 // As high as the view and no higher: there is no text yet to scroll
                 // through. Where that is one row, the hint is shortened to it.
@@ -85,7 +174,14 @@ impl App {
                     .hint_text(hint);
                 // Drawn before the text, but only the laid out text says where.
                 let below = ui.painter().add(egui::Shape::Noop);
-                let output = field.show(&mut ui.new_child(egui::UiBuilder::new().max_rect(page)));
+                let cursor = |ctx| egui::TextEdit::load_state(ctx, id).and_then(|state| state.cursor.char_range());
+                let before = cursor(ui.ctx());
+                let mut output = field.show(&mut ui.new_child(egui::UiBuilder::new().max_rect(page)));
+                if let Some(range) = output.cursor_range.filter(|range| Some(*range) != before) {
+                    let onwards = before.map(|range| range.primary).filter(|_| ui.input(goes_on_by_one));
+                    output.state.cursor.set_char_range(Some(text.whole_line_ends(range, onwards)));
+                    output.state.store(ui.ctx(), id);
+                }
                 let response = output.response.response;
                 if let Some((lines, found)) = &marked {
                     let start = mark_place(ui, &t, below, &output.galley, output.galley_pos, lines);
@@ -101,7 +197,7 @@ impl App {
                 }
                 let height = if fits(response.rect) { view.height() } else { response.rect.height() };
                 ui.advance_cursor_after_rect(egui::Rect::from_min_size(response.rect.min, Vec2::new(view.width(), height)));
-                let edited = match text {
+                let edited = match text.0 {
                     Cow::Owned(text) if response.changed() => Some(text),
                     _ => None,
                 };
@@ -127,6 +223,14 @@ impl App {
             self.focused = i;
             // Around the view and not around the text, whose end may be out of it.
             ui.painter().rect_stroke(area, radius::CONTROL, Stroke::new(2.0, t.accent), egui::StrokeKind::Outside);
+        }
+        // Before the edit: what was cut out belongs to the text it was cut out of.
+        let copied = ui.ctx().output(|output| output.commands.iter().skip(copied_before).find_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(TextStamp::of_copy(text)),
+            _ => None,
+        }));
+        if copied.is_some() && self.made_here(i) {
+            self.copied_here = copied;
         }
         let changed = edited.is_some_and(|text| match self.panels[i].accept_edit(text) {
             Ok(()) => true,
@@ -177,6 +281,15 @@ impl App {
             }
         });
     }
+}
+
+/// Whether a key takes the cursor one character on.
+fn goes_on_by_one(input: &egui::InputState) -> bool {
+    input.events.iter().any(|event| match event {
+        egui::Event::Key { key: Key::ArrowRight, pressed: true, modifiers, .. } => !modifiers.command && !modifiers.ctrl,
+        egui::Event::Key { key: Key::F, pressed: true, modifiers, .. } => modifiers.ctrl && !modifiers.command,
+        _ => false,
+    })
 }
 
 /// The height that lines of a text take, from the top of the first to the bottom

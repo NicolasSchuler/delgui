@@ -83,6 +83,74 @@ fn the_buttons_beside_a_filled_panel_fill_the_other_one() {
     }
 }
 
+/// egui-winit pastes `\n` for every `\r\n` on the clipboard, and the button and the capture
+/// shortcut read the clipboard themselves.
+#[test]
+fn a_text_pasted_twice_is_identical_whichever_way_it_came() {
+    type Way = (&'static str, fn(&mut Window));
+    let ways: [Way; 4] = [
+        ("⌘V", |window| {
+            let empty = window.state().panels.iter().position(Panel::is_empty).expect("an empty panel");
+            click(window, &format!("Panel {} editor", title(empty)));
+            press(window, Modifiers::COMMAND, Key::V);
+        }),
+        ("⌘⇧V", |window| press(window, Modifiers::COMMAND | Modifiers::SHIFT, Key::V)),
+        ("the button", |window| click(window, "Paste ")),
+        ("⌘⇧D in another program", |window| {
+            let ctx = window.ctx.clone();
+            window.state_mut().apply_global_captures(&ctx, vec![Ok(desktop::clipboard_text())]);
+            settle(window);
+        }),
+    ];
+    for first in [0, 1] {
+        for (second, bring) in ways {
+            let mut window = open(plain(), Launch::default());
+            desktop::answers::copy("one\r\ntwo\r\n");
+            ways[first].1(&mut window);
+            bring(&mut window);
+            assert_eq!([text(&window, 0), text(&window, 1)], ["one\ntwo\n"; 2], "{}, then {second}", ways[first].0);
+        }
+    }
+}
+
+/// Beside a file with Windows line ends the pasted text keeps its own, or every line would differ.
+#[test]
+fn a_text_pasted_beside_a_windows_file_keeps_its_line_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let windows = file(dir.path(), "windows.txt", "one\r\ntwo\r\n");
+    for shortcut in [true, false] {
+        for copied in ["one\r\ntwo\r\n", "one\ntwo\n"] {
+            let mut window = open(plain(), Launch { files: vec![windows.clone()], ..Launch::default() });
+            desktop::answers::copy(copied);
+            if shortcut {
+                press(&mut window, Modifiers::COMMAND | Modifiers::SHIFT, Key::V);
+            } else {
+                click(&mut window, "Paste ");
+            }
+            assert_eq!(text(&window, 1), copied, "shortcut: {shortcut}");
+        }
+    }
+}
+
+/// egui hears nothing of ⌘⇧V if there is no text, and only the key that goes up again says so.
+#[test]
+fn a_paste_without_a_text_says_why_nothing_happens() {
+    let mut window = open(plain(), Launch::default());
+    press(&mut window, Modifiers::COMMAND | Modifiers::SHIFT, Key::V);
+    assert!(says(&window, "The clipboard holds no text."));
+    desktop::answers::copy("one\n");
+    press(&mut window, Modifiers::COMMAND | Modifiers::SHIFT, Key::V);
+    assert_eq!(text(&window, 0), "one\n");
+    assert!(!says(&window, "The clipboard holds no text."), "it does now");
+
+    // A clipboard manager can take the key and leave only the end of it.
+    let keystroke = window::keystroke(Modifiers::COMMAND | Modifiers::SHIFT, Key::V);
+    keystroke.into_iter().filter(|event| !matches!(event, egui::Event::Paste(_))).for_each(|event| window.event(event));
+    settle(&mut window);
+    assert!(!says(&window, "The clipboard holds no text."), "there is one");
+    assert!(window.state().panels[1].is_empty());
+}
+
 /// The shortcut fills the first empty panel. That is not always the one on screen.
 #[test]
 fn a_shortcut_stands_on_the_button_only_if_it_does_the_same() {

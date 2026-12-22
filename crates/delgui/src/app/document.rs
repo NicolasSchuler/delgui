@@ -56,6 +56,12 @@ impl TextStamp {
         Self { bytes: text.len(), hash: hasher.finish() }
     }
 
+    /// The stamp that a copy of `text` has once it is pasted. egui-winit pastes every
+    /// `\r\n` as `\n`.
+    pub(super) fn of_copy(text: &str) -> Self {
+        Self::of(&text.replace("\r\n", "\n"))
+    }
+
     /// Hashes only a text of the right length, so this costs nothing while someone types.
     pub(super) fn matches(self, text: &str) -> bool {
         self.bytes == text.len() && self == Self::of(text)
@@ -121,7 +127,7 @@ impl Tag {
             }
             // The header has the reason at hand and says that instead.
             Self::ReloadFailed => {
-                "The file could not be read again. The last version that could be read is still shown; Reload from disk tries again."
+                "The file could not be read again. The text here stays as it was; Reload from disk tries again."
             }
             Self::NotText => "Git handed over a file that is not text, so there is nothing to show on this side.",
         }
@@ -273,6 +279,11 @@ impl Panel {
         self.pasted.push(TextStamp::of(&self.text));
     }
 
+    /// The whole text was moved here out of one that was made in this window.
+    pub(super) fn came_from_here(&mut self) {
+        self.pasted.clear();
+    }
+
     /// Whether this input holds text that was typed or edited in it. What was only
     /// pasted or opened can be had again where it came from.
     pub(super) fn made_here(&self) -> bool {
@@ -379,7 +390,8 @@ impl Panel {
     /// What to say about a file that could not be read again.
     pub(super) fn unreadable(&self) -> Option<String> {
         let reason = self.disk_stale.as_ref()?;
-        Some(format!("{reason} The last version that could be read is still shown."))
+        let shown = if self.edited { "Your edits are still here." } else { "The last version that could be read is still shown." };
+        Some(format!("{reason} {shown}"))
     }
 
     /// What the header says about this panel.

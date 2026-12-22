@@ -250,22 +250,61 @@ pub fn pressed(input: &egui::InputState) -> Vec<Action> {
     actions
 }
 
-/// Claim native fresh-panel pastes before a focused text field can insert them.
-pub fn take_panel_pastes(input: &mut egui::RawInput, mut modifiers: Modifiers, pastes: &mut Vec<String>) {
-    // egui-winit turns both ⌘V and ⌘⇧V into Paste(text), with no key press.
-    // The modifiers at that event can differ from those at either frame boundary.
-    input.events.retain_mut(|event| {
-        match event {
-            egui::Event::ModifiersChanged(next) => modifiers = *next,
-            egui::Event::WindowFocused(false) => modifiers = Modifiers::NONE,
-            egui::Event::Paste(text) if modifiers.matches_exact(CMD_SHIFT) => {
-                pastes.push(std::mem::take(text));
-                return false;
+/// The pastes that ⌘⇧V puts into panels of their own.
+///
+/// egui-winit turns ⌘V and ⌘⇧V into `Paste(text)`, with no key press. If the clipboard
+/// holds no text there is no event at all, and only the key that goes up again tells
+/// that it was pressed.
+#[derive(Default)]
+pub struct PanelPastes {
+    /// `None` for a press that brought nothing.
+    waiting: Vec<Option<String>>,
+    /// V went down as a key, or brought a text.
+    v_is_down: bool,
+    /// ⌘ and ⇧ were held since V last went up.
+    chord_was_held: bool,
+}
+
+impl PanelPastes {
+    /// Claim the pastes before a focused text field can insert them. `modifiers` are the
+    /// ones held before this input.
+    pub fn claim(&mut self, input: &mut egui::RawInput, mut modifiers: Modifiers) {
+        self.chord_was_held |= modifiers.matches_exact(CMD_SHIFT);
+        input.events.retain_mut(|event| {
+            match event {
+                // The modifiers at a paste can differ from those at either frame boundary.
+                egui::Event::ModifiersChanged(next) => {
+                    modifiers = *next;
+                    self.chord_was_held |= modifiers.matches_exact(CMD_SHIFT);
+                }
+                egui::Event::WindowFocused(false) => {
+                    modifiers = Modifiers::NONE;
+                    (self.v_is_down, self.chord_was_held) = (false, false);
+                }
+                egui::Event::Paste(text) => {
+                    self.v_is_down = true;
+                    if modifiers.matches_exact(CMD_SHIFT) {
+                        self.waiting.push(Some(std::mem::take(text)));
+                        return false;
+                    }
+                }
+                egui::Event::Key { key: Key::V, pressed: true, .. } => self.v_is_down = true,
+                egui::Event::Key { key: Key::V, pressed: false, .. } => {
+                    if self.chord_was_held && !self.v_is_down {
+                        self.waiting.push(None);
+                    }
+                    (self.v_is_down, self.chord_was_held) = (false, modifiers.matches_exact(CMD_SHIFT));
+                }
+                _ => {}
             }
-            _ => {}
-        }
-        true
-    });
+            true
+        });
+    }
+
+    /// What was claimed since the last call: the texts, and `None` for a press without one.
+    pub fn take(&mut self) -> Vec<Option<String>> {
+        std::mem::take(&mut self.waiting)
+    }
 }
 
 /// Keep an app shortcut from also reaching the focused widget. In particular,
@@ -328,6 +367,45 @@ pub fn help_rows() -> Vec<HelpRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is claimed from these frames, each with its events.
+    fn claimed(frames: &[Vec<egui::Event>]) -> Vec<Option<String>> {
+        let (mut pastes, mut held) = (PanelPastes::default(), Modifiers::NONE);
+        for events in frames {
+            let mut input = egui::RawInput { events: events.clone(), ..Default::default() };
+            pastes.claim(&mut input, held);
+            for event in events {
+                match event {
+                    egui::Event::ModifiersChanged(next) => held = *next,
+                    egui::Event::WindowFocused(false) => held = Modifiers::NONE,
+                    _ => {}
+                }
+            }
+        }
+        pastes.take()
+    }
+
+    #[test]
+    fn a_panel_paste_without_a_text_is_noticed_when_the_key_goes_up() {
+        use egui::Event::{ModifiersChanged, Paste, WindowFocused};
+        let v = |pressed| egui::Event::Key { key: Key::V, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        let (held, only_command, none) = (ModifiersChanged(CMD_SHIFT), ModifiersChanged(Modifiers::COMMAND), ModifiersChanged(Modifiers::NONE));
+        let text = || Paste("text".into());
+        let one = |frame: Vec<egui::Event>| frame.into_iter().map(|event| vec![event]).collect::<Vec<_>>();
+        for (case, events, expected) in [
+            ("a text", vec![held.clone(), text(), v(false), none.clone()], vec![Some("text".into())]),
+            ("no text", vec![held.clone(), v(false), none.clone()], vec![None]),
+            ("the modifiers let go first", vec![held.clone(), none.clone(), v(false)], vec![None]),
+            ("twice without letting go of the modifiers", vec![held.clone(), v(false), v(false)], vec![None, None]),
+            ("⌘V without a text", vec![only_command.clone(), v(false), none.clone()], vec![]),
+            ("a v typed after the modifiers", vec![held.clone(), none.clone(), v(true), v(false)], vec![]),
+            ("a text, and the key let go of last", vec![held.clone(), text(), none.clone(), v(false)], vec![Some("text".into())]),
+            ("pressed in another window", vec![held.clone(), WindowFocused(false), WindowFocused(true), v(false)], vec![]),
+        ] {
+            assert_eq!(claimed(&one(events.clone())), expected, "{case}, one event in each frame");
+            assert_eq!(claimed(&[events]), expected, "{case}, in one frame");
+        }
+    }
 
     fn dispatch(key: Key, modifiers: Modifiers) -> Vec<Action> {
         dispatch_on(&egui::Context::default(), key, modifiers)

@@ -2,7 +2,7 @@
 use egui::text::CCursor;
 use egui_kittest::kittest::Queryable as _;
 
-use super::window::{Window, file, open, open_sized, plain, settle, text};
+use super::window::{Window, click_first_line, file, keystroke, open, open_sized, plain, press, settle, text};
 use super::*;
 
 /// How the last frame drew `text`: the lines it is wrapped into, and where they are.
@@ -321,6 +321,105 @@ fn a_text_with_as_many_rows_as_its_card_shows_does_not_scroll() {
 
 /// Panel A with this text and the focus, in a window where a second passes
 /// between two frames, so that egui makes each edit a step of its own.
+/// egui takes the `\r` of a Windows line end for a character of its own that has no width.
+/// A click at the end of a line puts the cursor behind it.
+#[test]
+fn editing_a_text_with_windows_line_ends_keeps_them() {
+    const NONE: egui::Modifiers = egui::Modifiers::NONE;
+    const TEXT: &str = "one\r\ntwo\r\nthree";
+    type Edit = (&'static str, fn(&mut Window), &'static str);
+    let edits: &[Edit] = &[
+        ("a letter", |window| window.event(egui::Event::Text("x".into())), "onex\r\ntwo\r\nthree"),
+        ("a new line", |window| press(window, NONE, Key::Enter), "one\r\n\r\ntwo\r\nthree"),
+        ("pasted lines", |window| window.event(egui::Event::Paste("\nnew\nlines".into())), "one\r\nnew\r\nlines\r\ntwo\r\nthree"),
+        ("a letter after a second click", |window| {
+            click_first_line(window, "Panel A editor");
+            window.event(egui::Event::Text("x".into()));
+        }, "onex\r\ntwo\r\nthree"),
+        ("a letter after End", |window| {
+            press(window, NONE, Key::End);
+            window.event(egui::Event::Text("x".into()));
+        }, "onex\r\ntwo\r\nthree"),
+        ("a letter one place on", |window| {
+            press(window, NONE, Key::ArrowRight);
+            window.event(egui::Event::Text("x".into()));
+        }, "one\r\nxtwo\r\nthree"),
+        ("a letter one place on and back", |window| {
+            press(window, NONE, Key::ArrowRight);
+            press(window, NONE, Key::ArrowLeft);
+            window.event(egui::Event::Text("x".into()));
+        }, "onex\r\ntwo\r\nthree"),
+        ("the last letter, selected", |window| {
+            press(window, egui::Modifiers::SHIFT, Key::ArrowLeft);
+            press(window, NONE, Key::Backspace);
+        }, "on\r\ntwo\r\nthree"),
+        ("the line end, selected", |window| {
+            press(window, egui::Modifiers::SHIFT, Key::ArrowRight);
+            press(window, NONE, Key::Backspace);
+        }, "onetwo\r\nthree"),
+        ("Delete", |window| press(window, NONE, Key::Delete), "onetwo\r\nthree"),
+        ("Backspace on the next line", |window| {
+            press(window, NONE, Key::ArrowDown);
+            press(window, NONE, Key::Home);
+            press(window, NONE, Key::Backspace);
+        }, "onetwo\r\nthree"),
+        ("Backspace", |window| press(window, NONE, Key::Backspace), "on\r\ntwo\r\nthree"),
+        ("the word before", |window| press(window, egui::Modifiers::ALT, Key::Backspace), "\r\ntwo\r\nthree"),
+        ("the whole line, selected from its end", |window| {
+            press(window, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::ArrowLeft);
+            press(window, NONE, Key::Backspace);
+        }, "\r\ntwo\r\nthree"),
+        ("the whole line, selected from its start", |window| {
+            press(window, NONE, Key::Home);
+            press(window, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::ArrowRight);
+            window.event(egui::Event::Text("x".into()));
+        }, "x\r\ntwo\r\nthree"),
+        ("a new line at the end", |window| {
+            press(window, egui::Modifiers::COMMAND, Key::ArrowDown);
+            press(window, NONE, Key::Enter);
+        }, "one\r\ntwo\r\nthree\r\n"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let path = file(dir.path(), "windows.txt", TEXT);
+    for (what, edit, expected) in edits {
+        let mut window = open(plain(), Launch { files: vec![path.clone()], ..Launch::default() });
+        click_first_line(&mut window, "Panel A editor");
+        edit(&mut window);
+        settle(&mut window);
+        assert_eq!(text(&window, 0), *expected, "{what}");
+        press(&mut window, egui::Modifiers::COMMAND, Key::Z);
+        assert_eq!(text(&window, 0), TEXT, "{what}, undone");
+    }
+    // While the program is busy, one frame can bring several keys.
+    let mut window = open(plain(), Launch { files: vec![path], ..Launch::default() });
+    click_first_line(&mut window, "Panel A editor");
+    let end = keystroke(NONE, Key::End).into_iter();
+    frame_at(&mut window, 1240.0, end.chain([egui::Event::Text("x".into())]).chain(keystroke(NONE, Key::Enter)).collect());
+    assert_eq!(text(&window, 0), "onex\r\n\r\ntwo\r\nthree");
+}
+
+#[test]
+fn a_new_line_ends_like_the_lines_around_it() {
+    let dir = tempfile::tempdir().unwrap();
+    for (lines, line, expected) in [
+        ("one\ntwo\r\nthree", 0, "one\n\ntwo\r\nthree"),
+        ("one\ntwo\r\nthree", 1, "one\ntwo\r\n\r\nthree"),
+        ("one\ntwo\r\nthree", 2, "one\ntwo\r\nthree\r\n"),
+        ("one\r\ntwo\nthree", 2, "one\r\ntwo\nthree\n"),
+        ("one", 0, "one\n"),
+    ] {
+        let path = file(dir.path(), "mixed.txt", lines);
+        let mut window = open(plain(), Launch { files: vec![path], ..Launch::default() });
+        click_first_line(&mut window, "Panel A editor");
+        for _ in 0..line {
+            press(&mut window, egui::Modifiers::NONE, Key::ArrowDown);
+        }
+        press(&mut window, egui::Modifiers::NONE, Key::End);
+        press(&mut window, egui::Modifiers::NONE, Key::Enter);
+        assert_eq!(text(&window, 0), expected, "after line {line} of {lines:?}");
+    }
+}
+
 fn editing(text: String) -> (App, egui::Context) {
     let mut app = test_app();
     app.panels[0].replace(text);

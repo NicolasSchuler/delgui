@@ -20,6 +20,9 @@ Press <kbd>⌘⇧V</kbd> on macOS or <kbd>Ctrl+Shift+V</kbd> on Linux while delg
 delgui fills the first empty panel or adds one if needed. Selected text stays intact. If
 all six panels are full, clear or remove one first.
 
+If the text beside it has Unix line endings, Windows line endings are left out of the pasted
+text, so they don’t show up as a change in every line.
+
 ## Capturing from other apps
 
 To compare several revisions without switching windows each time, copy the first version,

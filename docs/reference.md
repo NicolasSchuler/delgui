@@ -205,7 +205,7 @@ The header tells you which version delgui is comparing.
 | FOLLOWING | Changes saved to this file on disk are reloaded automatically. |
 | FOLLOW PAUSED | Following is paused while this panel has edits, so a disk change cannot overwrite them. |
 | CHANGED ON DISK | The file was written to after you edited this panel. Your text is what gets compared; Discard my edits loads the newer file. |
-| RELOAD FAILED | The file could not be read again. The last version that could be read is still shown; Reload from disk tries again. |
+| RELOAD FAILED | The file could not be read again. The text here stays as it was; Reload from disk tries again. |
 | NOT TEXT | Git handed over a file that is not text, so there is nothing to show on this side. |
 
 When unsure, delgui leaves pasted text as `prose` without syntax highlighting.
@@ -471,7 +471,7 @@ delgui has no environment variable of its own: the `DELGUI_` variables in its so
 | --- | --- | --- |
 | Typing debounce | 300 ms, or 150 ms below 50 KB combined | Long enough for a pause between words; a small comparison renders in tens of milliseconds, so it waits less. |
 | Resize debounce | 120 ms | Every width change re-runs delta, so a resize has to settle first. Opening a window is not one: files given to delgui are compared at once. |
-| Watch debounce | 180 ms | A save is rarely one filesystem event, and a file mid-write reads as truncated. |
+| Watch debounce | 180 ms, 1 s at most | A save is rarely one filesystem event, and a file mid-write reads as truncated. A file that is written to all the time never rests that long. |
 | Followed-folder check | 2 s | Removing or renaming a folder above a followed file's own is not reported by the filesystem watcher, so while a file is followed its folder is checked for still existing. |
 | Superseded render | abandoned after 250 ms | A render whose panels change while it runs is killed when a render of the current panels is due, provided it has run this long, and that render starts in its place. The floor stops a held key restarting delta at key-repeat rate. |
 

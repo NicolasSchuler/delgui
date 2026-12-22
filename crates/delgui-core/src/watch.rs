@@ -136,9 +136,16 @@ fn key_for(path: &Path) -> Option<TargetKey> {
 /// well, so replacing the link itself still requests a reload.
 fn event_keys_for(path: &Path, source_key: &TargetKey) -> Vec<TargetKey> {
     let mut keys = vec![source_key.clone()];
-    if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
-        && let Some((target, intermediate_links)) = symlink_chain(path)
+    let is_link = std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink());
+    if !is_link
+        && let Some(stored_key) = path.canonicalize().ok().and_then(|stored| key_for(&stored))
+        && stored_key != *source_key
     {
+        // On a disk that ignores case, or how an accent is written, the name in the
+        // folder can be another one than the file was opened by. Events have that name.
+        keys.push(stored_key);
+    }
+    if is_link && let Some((target, intermediate_links)) = symlink_chain(path) {
         for watched_path in intermediate_links.iter().chain(std::iter::once(&target)) {
             if watched_path.parent().is_some_and(Path::is_dir)
                 && let Some(target_key) = key_for(watched_path)
@@ -1225,6 +1232,33 @@ mod tests {
         let mut changed = pending.lock().unwrap().changed.clone();
         changed.sort();
         assert_eq!(changed, [first, second]);
+    }
+
+    /// `delgui --watch notes.md` opens `Notes.md` on a disk that ignores case, and events
+    /// name it as the folder does.
+    #[test]
+    fn a_file_opened_by_another_spelling_of_its_name_is_still_found() {
+        let dir = std::env::temp_dir().join(format!("dpw-spelling-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (stored, typed) in [("Notes.md", "notes.md"), ("Caf\u{e9}.md", "Cafe\u{301}.md")] {
+            let [stored, typed] = [stored, typed].map(|name| dir.join(name));
+            std::fs::write(&stored, "text").unwrap();
+            if !typed.exists() {
+                // This disk tells them apart, so they are two files.
+                continue;
+            }
+            let key = key_for(&typed).unwrap();
+            let targets = event_keys_for(&typed, &key).into_iter().map(|event_key| (event_key, vec![key.clone()])).collect();
+            let (targets, pending) = (Mutex::new(targets), Mutex::new(Pending::default()));
+            let (tx, _rx) = sync_channel(1);
+            let saved = Event::new(EventKind::Create(notify::event::CreateKind::File));
+            for named in [&stored, &typed] {
+                queue_event(saved.clone().add_path(named.clone()), &targets, &pending, &tx, &|| {});
+                let changed = std::mem::take(&mut pending.lock().unwrap().changed);
+                assert_eq!(changed, std::slice::from_ref(&key), "{}", named.display());
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -50,6 +50,16 @@ fn select_all(window: &mut Window) {
     press(window, Modifiers::COMMAND, Key::A);
 }
 
+fn copy_all(window: &mut Window) {
+    select_all(window);
+    press(window, Modifiers::COMMAND, Key::C);
+}
+
+fn cut_all(window: &mut Window) {
+    select_all(window);
+    press(window, Modifiers::COMMAND, Key::X);
+}
+
 fn paste(window: &mut Window, pasted: &str) {
     window.event(egui::Event::Paste(pasted.into()));
     settle(window);
@@ -131,6 +141,13 @@ fn a_text_that_was_only_pasted_or_opened_closes_without_a_question() {
             undo(window);
             assert_eq!(text(window, 0), PASTED);
         }, &[]),
+        ("a paste, cut and pasted into the other panel", |window, _| {
+            paste_into(window, "Panel A editor", PASTED);
+            cut_all(window);
+            click(window, "Panel B editor");
+            press(window, Modifiers::COMMAND, Key::V);
+            assert_eq!([text(window, 0), text(window, 1)], ["", PASTED]);
+        }, &[]),
         ("something typed and deleted again", |window, _| {
             type_into(window, "Panel A editor", "typed");
             select_all(window);
@@ -188,6 +205,47 @@ fn a_text_that_was_typed_or_edited_here_is_asked_about_by_name() {
             open_here(window, dir, "a.txt", PASTED);
             type_later(window, "Panel A editor", "x");
         }, &['A']),
+        // The clipboard holds something else after the next copy.
+        ("typed, cut and pasted into the other panel", |window, _| {
+            type_into(window, "Panel A editor", "typed");
+            cut_all(window);
+            click(window, "Panel B editor");
+            press(window, Modifiers::COMMAND, Key::V);
+            assert_eq!([text(window, 0), text(window, 1)], ["", "typed"]);
+        }, &['B']),
+        ("typed, cut and pasted with ⌘⇧V", |window, _| {
+            type_into(window, "Panel A editor", "typed");
+            cut_all(window);
+            press(window, SHIFT_COMMAND, Key::V);
+            assert_eq!(text(window, 0), "typed");
+        }, &['A']),
+        ("typed, copied and pasted by the button, then cleared", |window, _| {
+            type_into(window, "Panel A editor", "typed");
+            copy_all(window);
+            click(window, "Paste ");
+            assert_eq!(text(window, 1), "typed");
+            click(window, "Panel A options");
+            click(window, "Clear panel");
+            click(window, "Clear panel");
+        }, &['B']),
+        ("typed, and replaced by its own copy", |window, _| {
+            type_into(window, "Panel A editor", "typed");
+            copy_all(window);
+            press(window, Modifiers::COMMAND, Key::V);
+            assert_eq!(text(window, 0), "typed");
+        }, &['A']),
+        ("a file with Windows line ends, edited and moved", |window, dir| {
+            open_here(window, dir, "a.txt", "one\r\ntwo\r\n");
+            click(window, "Panel A editor");
+            press(window, Modifiers::COMMAND, Key::ArrowDown);
+            window.event(egui::Event::Text("x".into()));
+            settle(window);
+            assert_eq!(text(window, 0), "one\r\ntwo\r\nx");
+            copy_all(window);
+            click(window, "Panel B editor");
+            press(window, Modifiers::COMMAND, Key::V);
+            assert_eq!(text(window, 1), "one\ntwo\nx");
+        }, &['A', 'B']),
         // The panel still says that it is an edited file.
         ("a file, pasted over", |window, dir| {
             open_here(window, dir, "a.txt", PASTED);
@@ -291,6 +349,21 @@ fn a_result_is_asked_about_until_it_was_saved_or_copied() {
             save_as(window, &dir.join("result.txt"));
             std::fs::write(dir.join("result.txt"), "something else\n").unwrap();
         }, &['C']),
+        ("saved as it was started", |window, dir| save_as(window, &dir.join("result.txt")), &[]),
+        // The file has the version with the difference in it.
+        ("taken, saved and undone", |window, dir| {
+            click(window, TAKE);
+            save_as(window, &dir.join("result.txt"));
+            click(window, "Undo");
+            assert_eq!(text(window, 2), BASE);
+            assert!(says(window, "unsaved changes"));
+        }, &['C']),
+        ("copied, and the copy put into a panel of its own", |window, _| {
+            click(window, TAKE);
+            let taken = copied(window, "Copy");
+            press(window, SHIFT_COMMAND, Key::V);
+            assert_eq!(text(window, 3), taken);
+        }, &['D']),
         ("the input edited, not the result", |window, _| type_into(window, "Panel B editor", "typed"), &['B']),
     ], combining);
 }
