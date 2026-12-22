@@ -10,19 +10,12 @@ to build and save a resolution. You can use either tool on its own.
 
 ## Set up
 
-Run `delgui --version` and `delgui --help` in the same terminal you use for Git.
-The help text includes the recipe for your installed build.
+Check that `delgui --version` works in the terminal you use for Git. Then run these commands
+once in a POSIX shell such as Bash or Zsh. `delgui --help` prints the same ones.
+**`--global` changes the defaults for all your repositories.** For just one repository, run
+the commands inside it without `--global`.
 
-> **Using delgui 0.2.0?** Copy the [0.2.0 setup](https://github.com/NicolasSchuler/delgui/blob/v0.2.0/docs/reference.md#as-gits-diff-and-merge-tool)
-> or the one in your local help. That release uses `delgui "$LOCAL" "$REMOTE"`.
-> It rejects the extra `--` in the 0.3.x recipe below. On macOS, read the
-> [merge warning](#resolve-conflicts-with-git-mergetool) before enabling mergetool.
-
-### delgui 0.3.x
-
-The following commands match `delgui --help` in 0.3.0 and later. Run them once in a
-POSIX shell such as Bash or Zsh. **`--global` changes the defaults for all your
-repositories.** For just one repository, run the commands inside it without `--global`.
+> **Coming from 0.2.0?** [Install the new version first](install.md#upgrading-from-020).
 
 ```sh
 git config --global diff.tool delgui
@@ -67,12 +60,6 @@ with the real file name. Here’s what to expect for special cases.
 
 ## Resolve conflicts with git mergetool
 
-> **delgui 0.2.0 on macOS** can report success for an unsaved merge if you quit from
-> the Dock, use AppleScript to quit or log out. Git could then stage an unresolved file.
-> Bring the window forward, save your resolution and use the window’s close button.
-> Check `git diff --cached` before continuing. Upgrading to [0.3.0](install.md)
-> fixes this exit-status problem.
-
 When Git stops a merge, rebase or cherry-pick with conflicts, run `git mergetool`.
 Each conflicted file gets its own window.
 
@@ -95,6 +82,9 @@ Each conflicted file gets its own window.
    `trustExitCode` enabled, Git stages the resolved file. Review the staged result with
    `git diff --cached` before continuing your merge or rebase.
 
+By default Git leaves the conflicted version beside the file as `name.orig`. You can delete
+it. To stop Git from keeping one, run `git config --global mergetool.keepBackup false`.
+
 The number of differences from B or C can be nonzero after a successful merge. What
 matters is that Git’s target holds the result you saved. Typing more after saving
 means you need to save again.
@@ -107,7 +97,7 @@ means you need to save again.
 - To keep the text you assembled, choose **Keep working**, then **⋯ → Export copy…**
   in the result. Pick a separate file. Exporting there leaves the conflict unresolved.
 - To preserve the file as it exists on disk, choose **Save disk copy…** when offered.
-  On 0.2.0 or if delgui cannot read it, copy that file separately before quitting.
+  If delgui cannot read it, copy that file separately before quitting.
 - To finish the resolution, use **Save to Git target and quit** when offered.
 
 With `trustExitCode` enabled, Git treats exit status **0** as a resolution and stages

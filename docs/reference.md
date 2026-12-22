@@ -215,8 +215,8 @@ Which edge of the window the result panel takes. It is forced to Bottom in a win
 | placement | what it does |
 | --- | --- |
 | Bottom, the default | A band under the diff. Costs the diff no width, which is the scarce dimension in a side-by-side view. |
-| Left | A full-height column on the left, under the same half of the diff the result's own text appears in. |
-| Right | A full-height column on the right. About eleven columns of diff at a 1600 px window, for the whole result at once. |
+| Left | A column to the left of the diff, under the same half of it the result's own text appears in. It costs the diff the same width as Right. |
+| Right | A column to the right of the diff. It starts 440 px wide, about 59 of the 205 diff columns in a 1600 px window, and shows more of the result at once. |
 
 Each placement remembers its own size, since a height dragged at the bottom is not a width at the side.
 
@@ -241,11 +241,11 @@ delgui --mergetool BASE LOCAL REMOTE MERGED
 
 Options may appear between files until `--`. An unknown option such as `--wach`, including a `--flag=value` spelling, prints usage to stderr and exits with status 2. `--mergetool` takes exactly four paths and cannot follow other files or `--paste`.
 
-In an ordinary comparison, files fill panels from the first empty one, adding panels as needed up to the limit of 6; files beyond it are not loaded and the window names them. A file larger than 4 MB is refused, and so is a folder.
+In an ordinary comparison, files fill panels from the first empty one, adding panels as needed up to the limit of 6; files beyond it are not loaded and the window names them. Each FILE must be a regular file of up to 4 MB. A folder or a `<(command)` is refused.
 
 ## Use with Git
 
-**Check `delgui --help` before copying these commands.** The 0.2.0 release rejects `--`. See [Git setup for your version](git.md#set-up). The `--global` settings apply to all your repositories.
+[Git setup](git.md#set-up) explains these commands. The `--global` settings apply to all your repositories.
 
 ```sh
 git config --global diff.tool delgui
@@ -278,7 +278,7 @@ Preferences include **Ignore lines matching**. [Check what goes to disk or the c
 | macOS | `~/Library/Application Support/delgui/app.ron` |
 | Linux | `~/.local/share/delgui/app.ron`, or `$XDG_DATA_HOME/delgui/app.ron` when that is set |
 
-It is a plain-text RON file, written when you quit and every 30 seconds while delgui runs. Window size and position are kept beside it in `window.ron`.
+It is a plain-text RON file, written when you quit and every 30 seconds while delgui runs. Window size and position are kept beside it in `window.ron`. An empty `app.lock` beside them stops two windows from saving at the same time.
 
 **To reset every preference**, quit delgui, then move `app.ron` aside. Move `window.ron` too to forget the window's size and position. The next start uses the defaults.
 
@@ -341,7 +341,7 @@ If either is missing or unsupported, delgui prints why to stderr and exits 1. St
 | limit | value | why |
 | --- | --- | --- |
 | Panels | 6 | delta compares two things at a time; more panels means more comparisons against one baseline, and past a handful the columns are too narrow to read. |
-| Panel size | 4 MB | Beyond this delta is the bottleneck: about 0.8 s at 2 MB, producing roughly seven times its input in terminal colour codes. This limit also applies to edits, pastes, clipboard captures and taking differences. |
+| Panel size | 4 MB | Beyond this delta is the bottleneck: two 2 MB panels took about 1 s when 5% of the lines differed and about 4 s when two thirds did. This limit also applies to edits, pastes, clipboard captures and taking differences. |
 | Git target verification | 16 MB | Allows all three inputs and conflict markers. A plain save requires a regular file within this limit or a target still missing since launch. |
 | Queued captures | 6 | Presses beyond the queue limit are skipped with a notice. |
 | Automatic comparison | up to 1 MB of combined input | Above this, loading and editing wait for **Compare**, so typing is not held up by renders. |

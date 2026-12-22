@@ -20,9 +20,6 @@ Press <kbd>⌘⇧V</kbd> on macOS or <kbd>Ctrl+Shift+V</kbd> on Linux while delg
 delgui fills the first empty panel or adds one if needed. Selected text stays intact. If
 all six panels are full, clear or remove one first.
 
-*(Using 0.2.0? Click in an empty panel and paste normally — the fresh-panel shortcut in
-0.2.0 can replace text selected in the editor.)*
-
 ## Capturing from other apps
 
 To compare several revisions without switching windows each time, copy the first version,
@@ -38,8 +35,7 @@ delgui --paste --hotkey
 3. Repeat with another revision. Use the **B** and **C** tabs to compare each with **A**.
 
 The shortcut works only while that instance of delgui is running. On macOS it needs no
-Accessibility permission. Open **?** to check whether capture is active (on 0.2.0, check
-your terminal for errors if capture fails).
+Accessibility permission. Open **?** to check whether capture is active.
 
 **On Wayland**, or if another app already uses that shortcut, bring delgui forward and
 [paste into an empty panel](#paste-without-replacing-a-selection).

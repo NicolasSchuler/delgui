@@ -172,10 +172,10 @@ fn describe_placement(placement: ResultPlacement) -> &'static str {
             "A band under the diff. Costs the diff no width, which is the scarce dimension in a side-by-side view."
         }
         ResultPlacement::Left => {
-            "A full-height column on the left, under the same half of the diff the result's own text appears in."
+            "A column to the left of the diff, under the same half of it the result's own text appears in. It costs the diff the same width as Right."
         }
         ResultPlacement::Right => {
-            "A full-height column on the right. About eleven columns of diff at a 1600 px window, for the whole result at once."
+            "A column to the right of the diff. It starts 440 px wide, about 59 of the 205 diff columns in a 1600 px window, and shows more of the result at once."
         }
     }
 }
@@ -739,7 +739,8 @@ pub fn reference() -> String {
          `--mergetool` takes exactly four paths and cannot follow other files or `--paste`.\n\n\
          In an ordinary comparison, files fill panels from the first empty one, adding \
          panels as needed up to the limit of {}; files beyond it are not loaded and the window \
-         names them. A file larger than {} is refused, and so is a folder.\n\n",
+         names them. Each FILE must be a regular file of up to {}. A folder or a `<(command)` is \
+         refused.\n\n",
         app::MAX_PANELS,
         bytes(app::MAX_PANEL_BYTES)
     );
@@ -748,9 +749,8 @@ pub fn reference() -> String {
     let _ = write!(
         d,
         "## Use with Git\n\n\
-         **Check `delgui --help` before copying these commands.** The 0.2.0 release \
-         rejects `--`. See [Git setup for your version](git.md#set-up). \
-         The `--global` settings apply to all your repositories.\n\n\
+         [Git setup](git.md#set-up) explains these commands. The `--global` settings apply \
+         to all your repositories.\n\n\
          ```sh\n{}```\n\n\
          `--mergetool` takes four literal paths in order. `BASE`, `LOCAL` and `REMOTE` fill \
          A, B and C respectively. `MERGED` is the save destination. The result starts with \
@@ -785,7 +785,8 @@ pub fn reference() -> String {
     );
     d.push_str(
         "It is a plain-text RON file, written when you quit and every 30 seconds while delgui \
-         runs. Window size and position are kept beside it in `window.ron`.\n\n\
+         runs. Window size and position are kept beside it in `window.ron`. An empty `app.lock` \
+         beside them stops two windows from saving at the same time.\n\n\
          **To reset every preference**, quit delgui, then move `app.ron` aside. Move `window.ron` \
          too to forget the window's size and position. The next start uses the defaults.\n\n",
     );
@@ -895,9 +896,9 @@ pub fn reference() -> String {
     );
     let _ = writeln!(
         d,
-        "| Panel size | {} | Beyond this delta is the bottleneck: about 0.8 s at 2 MB, producing \
-         roughly seven times its input in terminal colour codes. This limit also applies to edits, \
-         pastes, clipboard captures and taking differences. |",
+        "| Panel size | {} | Beyond this delta is the bottleneck: two 2 MB panels took about 1 s \
+         when 5% of the lines differed and about 4 s when two thirds did. This limit also applies \
+         to edits, pastes, clipboard captures and taking differences. |",
         bytes(app::MAX_PANEL_BYTES)
     );
     let _ = writeln!(
@@ -1090,7 +1091,14 @@ pub fn reference() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::{App, Launch};
+    use delgui_core::delta::Delta;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
     use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    type Window = Harness<'static, App>;
 
     fn root() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -1098,6 +1106,87 @@ mod tests {
 
     fn golden() -> PathBuf {
         root().join(PATH)
+    }
+
+    fn read(path: &str) -> String {
+        std::fs::read_to_string(root().join(path)).unwrap_or_else(|e| panic!("{path} is unreadable: {e}"))
+    }
+
+    /// The Rust files below `folder`, named as the module map names them:
+    /// relative to it and without the suffix.
+    fn modules(folder: &str) -> Vec<String> {
+        fn collect(dir: &Path, base: &Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    collect(&path, base, found);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    let module = path.strip_prefix(base).unwrap().with_extension("");
+                    found.push(module.to_str().unwrap().to_owned());
+                }
+            }
+        }
+        let base = root().join(folder);
+        let mut found = Vec::new();
+        collect(&base, &base, &mut found);
+        found
+    }
+
+    /// The app over the real delta, as a first launch opens it apart from the
+    /// size. Read by what it paints and used by its controls, because that is
+    /// all a page can describe.
+    fn open(size: egui::Vec2, settings: Settings, launch: Launch) -> Window {
+        let delta = Delta::discover().expect("this test requires `delta` on PATH");
+        let settings = Settings { inherit_gitconfig: false, ..settings };
+        Harness::builder().with_size(size).with_os(egui::os::OperatingSystem::Mac).build_eframe(|cc| {
+            cc.egui_ctx.set_fonts(crate::fonts::test_definitions());
+            crate::theme::install(&cc.egui_ctx, settings.ui_pt, settings.mono_pt);
+            App::new(delta, settings, launch)
+        })
+    }
+
+    /// The text a reader can see in the last frame, piece by piece.
+    fn painted(window: &Window) -> Vec<String> {
+        fn collect(shape: &egui::Shape, clip: egui::Rect, found: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, clip, found)),
+                egui::Shape::Text(text) if clip.expand(0.5).contains_rect(text.visual_bounding_rect()) => {
+                    found.push(text.galley.text().to_owned());
+                }
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for clipped in &window.output().shapes {
+            collect(&clipped.shape, clipped.clip_rect, &mut found);
+        }
+        found
+    }
+
+    /// Steps until `sought` is among the painted text. delta answers from its
+    /// own thread, so this waits for what a reader would wait for.
+    fn wait_for(window: &mut Window, sought: impl Fn(&str) -> bool) -> String {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            window.step();
+            let texts = painted(window);
+            if let Some(found) = texts.iter().find(|text| sought(text)) {
+                return found.clone();
+            }
+            assert!(Instant::now() < deadline, "it never appeared; the window shows {texts:#?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Clicks the first control whose spoken name starts with `name`.
+    fn click(window: &mut Window, name: &str) {
+        window
+            .query_all_by(|node| node.label().is_some_and(|label| label.starts_with(name)))
+            .next()
+            .unwrap_or_else(|| panic!("nothing is called {name:?}; the window shows {:#?}", painted(window)))
+            .click();
+        // A menu measures itself in one frame and takes its place in the next.
+        window.run_ok();
     }
 
     /// The generated file is committed, so a change to a default, a chord, a
@@ -1313,5 +1402,280 @@ mod tests {
             bad.join("\n  ")
         );
         assert!(checked > 0, "no <kbd> found in README.md or docs/, so nothing was checked");
+    }
+
+    /// The modules a part of the map in `ARCHITECTURE.md` lists, one per row.
+    fn rows(map: &str) -> Vec<&str> {
+        map.lines().filter_map(|row| row.strip_prefix("    ")?.split_whitespace().next()).collect()
+    }
+
+    /// Changes are planned on the module map, so a module it leaves out or one
+    /// that is gone sends the plan the wrong way.
+    #[test]
+    fn the_architecture_page_lists_every_module() {
+        let page = read("ARCHITECTURE.md");
+        let map = page.split("```").nth(1).expect("the module map is the first code block");
+        let (core, gui) = map.split_once("\ncrates/delgui ").expect("the map has both crates");
+        for (map, folder) in [(core, "crates/delgui-core/src"), (gui, "crates/delgui/src")] {
+            let (named, modules) = (rows(map), modules(folder));
+            let left_out: Vec<&String> = modules
+                .iter()
+                .filter(|module| *module != "lib" && !module.starts_with("app/tests"))
+                .filter(|module| !named.contains(&module.as_str()) && !map.contains(&format!("{module}.rs")))
+                .collect();
+            assert!(left_out.is_empty(), "the module map leaves out {left_out:?} of {folder}");
+            let gone: Vec<&&str> = named.iter().filter(|name| !modules.iter().any(|m| m == *name)).collect();
+            assert!(gone.is_empty(), "the module map names {gone:?}, which {folder} does not have");
+        }
+    }
+
+    /// Both lists of a rule come from its sentence on the page, so the page and
+    /// the code can only change together.
+    #[test]
+    fn the_modules_keep_to_the_dependency_rules() {
+        let page = read("ARCHITECTURE.md");
+        let quoted = |text: &str| text.split('`').skip(1).step_by(2).map(str::to_owned).collect::<Vec<_>>();
+        let rules = [
+            ("Pure modules in `delgui-core` (", "crates/delgui-core/src"),
+            ("Leaf UI modules (", "crates/delgui/src"),
+        ];
+        for (rule, folder) in rules {
+            let sentence = page.split_once(rule).expect("the rule").1.split(". ").next().unwrap_or_default();
+            let (modules, others) = sentence.split_once(") never ").expect("what the rule forbids");
+            let others = quoted(others);
+            assert!(!others.is_empty(), "nothing is forbidden after {rule:?}");
+            for module in quoted(modules) {
+                let source = read(&format!("{folder}/{module}.rs"));
+                let code = source.lines().filter(|line| !line.trim_start().starts_with("//"));
+                let import = code.into_iter().find(|line| others.iter().any(|o| line.contains(&format!("crate::{o}"))));
+                assert_eq!(import, None, "ARCHITECTURE.md rules this out in {module}");
+            }
+        }
+
+        let state = page.split_once("  Application state").expect("a block for the state").1;
+        let state = state.split_once("  Application views").expect("a block for the views").0;
+        for module in rows(state) {
+            let draws = read(&format!("crates/delgui/src/{module}.rs")).contains("egui::Ui");
+            assert_eq!(draws, ["app", "app/document"].contains(&module), "does {module} draw?");
+        }
+    }
+
+    /// The page promises the oldest delta and Git that work, and only a run with
+    /// exactly those can show it. The delta on a developer's machine is newer.
+    #[test]
+    fn the_oldest_promised_versions_are_the_ones_ci_tests() {
+        let (workflow, page) = (read(".github/workflows/ci.yml"), read("docs/install.md"));
+        for (program, variable) in [("delta", "DELTA_VERSION"), ("Git", "GIT_VERSION")] {
+            let promise = page.split_once(&format!("**{program} ")).expect("a minimum version").1;
+            let oldest = promise.split_once(" or newer**").expect("a minimum version").0;
+            let tested = format!("{variable}: \"{oldest}.");
+            assert!(workflow.contains(&tested), "docs/install.md promises {program} {oldest}, but ci.yml has no {tested:?}");
+        }
+    }
+
+    /// A measurement nobody is told to run goes stale, and the design research
+    /// quotes its numbers.
+    #[test]
+    fn every_timing_probe_is_in_the_bench_recipe_and_the_guide() {
+        let (justfile, guide) = (read("justfile"), read("CONTRIBUTING.md"));
+        let recipe = justfile.split_once("\nbench-probes:\n").expect("the recipe").1;
+        let commands: Vec<&str> = recipe.lines().map_while(|line| line.strip_prefix("    ")).collect();
+        let mut probes = Vec::new();
+        for module in modules("crates/delgui/src") {
+            let source = read(&format!("crates/delgui/src/{module}.rs"));
+            let functions = source.split("\nfn ").skip(1).filter_map(|rest| Some(rest.split_once('(')?.0));
+            probes.extend(functions.filter(|name| name.ends_with("_frame_cost")).map(str::to_owned));
+        }
+        assert!(!probes.is_empty(), "no probe found, so nothing was checked");
+        for probe in probes {
+            let command = commands.iter().find(|command| command.contains(&format!(" {probe} -- --ignored")));
+            let command = command.unwrap_or_else(|| panic!("`just bench-probes` leaves out {probe}"));
+            assert!(guide.contains(command), "CONTRIBUTING.md does not have {command:?}");
+        }
+    }
+
+    #[test]
+    fn the_pages_name_recipes_that_exist() {
+        let justfile = read("justfile");
+        let recipes: Vec<&str> = justfile
+            .lines()
+            .filter(|line| line.starts_with(|first: char| first.is_ascii_lowercase()) && line.contains(':'))
+            .filter_map(|line| line.split([' ', ':']).next())
+            .collect();
+        for path in ["AGENTS.md", "CONTRIBUTING.md", "RELEASING.md", "docs/install.md", "docs/troubleshooting.md"] {
+            let page = read(path);
+            let blocks = page.split("```").skip(1).step_by(2).flat_map(str::lines);
+            let commands = blocks.filter_map(|line| line.strip_prefix("just ")).chain(page.split("`just ").skip(1));
+            for name in commands.filter_map(|command| command.split([' ', '`']).next()) {
+                assert!(recipes.contains(&name), "{path} names `just {name}`, which the justfile does not have");
+            }
+        }
+    }
+
+    /// `dist-workspace.toml` decides which systems a release runs on, where the
+    /// installer puts it and what Homebrew brings along, so the page that says
+    /// all three is held to it.
+    #[test]
+    fn the_install_page_describes_what_a_release_ships() {
+        let (config, page) = (read("dist-workspace.toml"), read("docs/install.md"));
+        let between = |start: &str, end: &str| {
+            let rest = config.split_once(start).unwrap_or_else(|| panic!("no {start:?} in dist-workspace.toml")).1;
+            rest.split(end).next().unwrap_or_default()
+        };
+        let says = |text: &str| assert!(page.contains(text), "docs/install.md does not say {text:?}");
+        let targets = between("\ntargets = [", "]");
+        for target in targets.split('"').skip(1).step_by(2) {
+            says(&format!("/releases/latest/download/delgui-{target}.tar.xz"));
+        }
+        says(&format!("built on Ubuntu {} ", between("x86_64-unknown-linux-gnu = \"ubuntu-", "\"")));
+        assert!(!targets.contains("aarch64-unknown-linux"), "the page still sends Linux arm64 to the source build");
+        says("Linux arm64, [build from source]");
+
+        assert_eq!(between("\ninstall-path = \"", "\""), "CARGO_HOME");
+        says("| The shell installer or Cargo | `~/.cargo/bin` |");
+        let brings = between("\n[dist.dependencies.homebrew]", "\n[");
+        assert!(brings.contains("\ngit-delta = ") && brings.contains("\ngit = "), "Homebrew brings only {brings}");
+        let place = |heading: &str| page.find(heading).unwrap_or_else(|| panic!("no section {heading:?}"));
+        assert!(place("\n## Install with Homebrew") < place("\n## Download a prebuilt binary"), "one command comes first");
+    }
+
+    /// Whoever opens the settings folder finds more than the preferences in it.
+    #[test]
+    fn the_pages_name_every_file_a_save_leaves() {
+        let folder = tempfile::tempdir().unwrap();
+        let settings = Settings::default();
+        settings.save_to(&folder.path().join("app.ron"), &settings).unwrap();
+        let left: Vec<_> = std::fs::read_dir(folder.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert!(left.iter().any(|name| name == "app.ron"), "{left:?}");
+        for name in left {
+            let name = format!("`{}`", name.display());
+            for (page, text) in [(PATH, reference()), ("docs/privacy.md", read("docs/privacy.md"))] {
+                assert!(text.contains(&name), "{page} does not explain {name}");
+            }
+        }
+    }
+
+    /// Git leaves a file behind after a resolved merge, not delgui, so what the
+    /// page says about it is checked with the installed Git.
+    #[test]
+    fn the_git_page_explains_the_backup_a_resolved_merge_leaves() {
+        const OFF: &str = "git config --global mergetool.keepBackup false";
+        let page = read("docs/git.md");
+        assert!(page.contains("`name.orig`") && page.contains(&format!("`{OFF}`")), "docs/git.md does not explain it");
+        for turned_off in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            let run = |command: &str| {
+                let shell = std::process::Command::new("sh")
+                    .args(["-ec", command])
+                    .current_dir(folder.path())
+                    .env("HOME", folder.path())
+                    .envs([("GIT_CONFIG_NOSYSTEM", "1"), ("LC_ALL", "C")])
+                    .env_remove("XDG_CONFIG_HOME")
+                    .output()
+                    .unwrap();
+                assert!(shell.status.success(), "{command}: {shell:?}");
+            };
+            run("git init -q
+                git config --global mergetool.ours.trustExitCode true
+                git config --global mergetool.ours.cmd 'cp \"$LOCAL\" \"$MERGED\"'
+                for stage in 1 2 3; do
+                    printf '100644 %s %s\\tname\\n' $(echo $stage | git hash-object -w --stdin) $stage
+                done | git update-index --index-info
+                echo '<<<<<<<' > name");
+            if turned_off {
+                run(OFF);
+            }
+            run("git mergetool --tool=ours --no-prompt");
+            assert_eq!(std::fs::read_to_string(folder.path().join("name")).unwrap(), "2\n");
+            assert_eq!(folder.path().join("name.orig").exists(), !turned_off);
+        }
+    }
+
+    /// A page describes the version it comes with. What an older release did
+    /// differently stands in the upgrade section alone, since everyone else has
+    /// to read past it: another page may only link there.
+    #[test]
+    fn only_the_upgrade_section_describes_an_older_release() {
+        let changelog = read("CHANGELOG.md");
+        let older: Vec<&str> = changelog
+            .lines()
+            .filter_map(|line| line.strip_prefix("## [")?.split_once(']'))
+            .map(|(version, _)| version)
+            .filter(|version| !["Unreleased", env!("CARGO_PKG_VERSION")].contains(version))
+            .collect();
+        assert!(older.contains(&"0.2.0"), "no older release found in the changelog: {older:?}");
+        let summary = read("docs/SUMMARY.md");
+        let chapters = summary.split("](").skip(1).filter_map(|link| link.split_once(')'));
+        let mut pages: Vec<String> = chapters.map(|(page, _)| format!("docs/{page}")).collect();
+        pages.extend(["README.md", "llms.txt", "llm.txt"].map(String::from));
+        let mut stray = Vec::new();
+        for page in pages {
+            let mut heading = String::new();
+            // Not the file for the generated page: another test may be writing it.
+            let text = if page == PATH { reference() } else { read(&page) };
+            for line in text.lines() {
+                if line.starts_with('#') {
+                    heading = line.to_owned();
+                }
+                let allowed = (page == "docs/install.md" && heading.starts_with("## Upgrading from "))
+                    || line.contains("](install.md#upgrading-from-");
+                if !allowed && older.iter().any(|version| line.contains(version)) {
+                    stray.push(format!("{page}: {line}"));
+                }
+            }
+        }
+        assert!(stray.is_empty(), "these describe an older release outside docs/install.md:\n{}", stray.join("\n"));
+    }
+
+    /// What a side placement costs is a count the window shows, so the reference
+    /// quotes that count rather than an estimate.
+    #[test]
+    fn the_reference_states_the_columns_a_side_placement_costs() {
+        let columns = |placement| {
+            let launch = Launch { preload: Some("one\ntwo\n".into()), combine: true, ..Launch::default() };
+            let settings = Settings { result_placement: placement, ..Settings::default() };
+            let mut window = open(egui::vec2(1600.0, 900.0), settings, launch);
+            let shown = wait_for(&mut window, |text| text.ends_with(" COLS"));
+            shown.trim_end_matches(" COLS").parse::<usize>().expect("a column count")
+        };
+        let [bottom, left, right] = ResultPlacement::ALL.map(columns);
+        assert_eq!(left, right, "the two sides cost the same");
+        let cost = format!("about {} of the {bottom} diff columns in a 1600 px window", bottom - right);
+        assert!(reference().contains(&cost), "the reference does not say {cost:?}");
+    }
+
+    /// A newcomer follows the first page step by step, so the walk is taken here
+    /// as it is written: a label, a count or a button that the page names and
+    /// the window does not show fails, and so does a count it leaves out.
+    #[test]
+    fn the_first_comparison_page_describes_what_the_window_shows() {
+        let page = read("docs/guide.md");
+        let on_the_page = |label: &'static str| {
+            assert!(page.contains(&format!("**{label}**")), "docs/guide.md does not name {label:?}");
+            label
+        };
+        let mut window = open(egui::vec2(1240.0, 860.0), Settings::default(), Launch::default());
+        for (panel, text) in ["Panel A editor", "Panel B editor"].iter().zip(tutorial_inputs()) {
+            click(&mut window, panel);
+            window.event(egui::Event::Paste(text.into()));
+            window.step();
+        }
+        click(&mut window, on_the_page("Compare"));
+        for count in ["1 of 1", "2 changes in 1 block"].map(on_the_page) {
+            wait_for(&mut window, |text| text == count);
+        }
+
+        click(&mut window, on_the_page("Combine…"));
+        click(&mut window, on_the_page("A · Pasted text"));
+        wait_for(&mut window, |text| text == "2 differences from B");
+        let take = on_the_page("Use B's version");
+        assert_eq!(painted(&window).iter().filter(|text| *text == take).count(), 2, "a button for each change");
+        click(&mut window, take);
+        wait_for(&mut window, |text| text == "1 difference from B");
+        let result = window.get_by(|node| node.label().is_some_and(|label| label.starts_with("Result editor")));
+        let result = result.value().expect("the result editor holds text");
+        for line in ["timeout_seconds=45", "retries=2"] {
+            assert!(page.contains(&format!("`{line}`")) && result.lines().any(|l| l == line), "{line} in {result:?}");
+        }
     }
 }

@@ -86,14 +86,16 @@ guards it.
 | `$HOME/.gitconfig` `[delta]` | yes, even outside a repo |
 | repo-local `.git/config` `[delta]` | yes, when cwd is inside that repo |
 | `DELTA_FEATURES` | yes |
+| `BAT_THEME` | yes, when no argument or config names a syntax theme |
 | `GIT_CONFIG_GLOBAL` | **no** |
-| `--no-gitconfig` | clean opt-out |
+| `--no-gitconfig` | shuts out gitconfig, but not the two variables |
 
 Two consequences. delta's output depends on the **working directory**, so
 `Options::working_dir` is an explicit choice rather than an accident. And since
-`GIT_CONFIG_GLOBAL` is ignored, the only way to sandbox delta for reproducible
-tests is `--no-gitconfig` (or overriding `HOME`) — which is why every test in
-`fidelity.rs` sets `inherit_gitconfig: false`.
+`GIT_CONFIG_GLOBAL` is ignored, the only way to keep gitconfig out of a
+reproducible test is `--no-gitconfig` (or overriding `HOME`) — which is why every
+test in `fidelity.rs` sets `inherit_gitconfig: false`. The two variables have to be
+removed separately: delta 0.25.0 read both of them with that flag.
 
 ## 5. Size limits are lower than they look
 
@@ -105,7 +107,8 @@ tests is `--no-gitconfig` (or overriding `HOME`) — which is why every test in
 | 2.3 MB | 0.02 s | **0.84 s** | 8.5 MB | 30 k |
 | 19 MB | 0.16 s | **6.6 s** | 69 MB | 240 k |
 
-delta is the bottleneck, not git, and it amplifies its input roughly sevenfold.
+delta is the bottleneck, not git, and its output is almost four times the input.
+A pair that differs in more of its lines takes several times as long (§20).
 Since **every width change re-runs delta**, debouncing resize is a correctness
 requirement at a few MB, not polish. `MAX_PANEL_BYTES` is set to 4 MB.
 
@@ -513,13 +516,13 @@ abandoned process group can outlive its replacement's spawn by one poll, about 1
 ## 21. Shaping follows the viewport, not the diff
 
 Measured on 2026-10-10 on an Apple M4 against **delta 0.20.1**, release build, egui 0.36.1, with
-`large_diff_frame_cost` — an `#[ignore]`d test in `app.rs` that renders through `render_job` and
-times `diff_area` on a 1,600 × 1,000 window. The input is the example pair repeated, every line
-tagged with its copy: four independent changes per thirteen lines, side by side at 160 columns.
-At the default context that is one hunk covering the file; building a result diffs at zero
-context, so it is a difference per change. Resident memory is from `ps`, one size per process —
-the allocator keeps what an earlier size freed. The frame time excludes tessellation and
-presenting, which the app pays on top.
+`large_diff_frame_cost` — an `#[ignore]`d test in `app/tests/comparison.rs` that renders through
+`render_job` and times `diff_area` on a 1,600 × 1,000 window. The input is the example pair
+repeated, every line tagged with its copy: four independent changes per thirteen lines, side by
+side at 160 columns. At the default context that is one hunk covering the file; building a result
+diffs at zero context, so it is a difference per change. Resident memory is from `ps`, one size
+per process — the allocator keeps what an earlier size freed. The frame time excludes tessellation
+and presenting, which the app pays on top.
 
 | pair, per side | rows | first frame before | after | resident before | after | later frames before | after |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -595,6 +598,16 @@ measured here.
 
 ## Open items
 
+- **File reads run on the UI thread.** So do reloads, saves and, at startup, the theme and gitconfig
+  lists. Reloading a panel took 9 ms at 50 KB and 12 ms at 4 MB in the test profile, from a warm
+  local disk. Before moving that to a worker, measure a release build with several followed files
+  and slower storage. A read that finishes later has to check the document, its revision and the
+  file it is bound to before it replaces any text.
+- **Typing in one very long line is slow.** egui lays a paragraph out as a whole, so one more
+  character took 37 ms in a 500 KB line and 73 ms in a 1 MB one, against 3 and 6 ms in lines of
+  100 bytes. A [prototype that split the line](coverage-and-performance-plan.md#long-line-prototype)
+  was fast but moved the cursor and the line breaks. Another attempt has to keep the positions of
+  the whole paragraph.
 - **CJK/wide-glyph fidelity.** Measured in §14: no stock macOS CJK font is double-width, so no
   automatic fallback fixes this. `fonts::probe` now reports the ratio and the settings panel warns;
   the actual fix is a dual-width font such as Maple Mono NF CN or an Iosevka CJK build.

@@ -115,8 +115,6 @@ While building a result, only changed lines are available.
 
 **Copy diff** puts a unified diff on your clipboard, even in side-by-side view.
 The first two lines identify the panels. The baseline comes first.
-(In 0.2.0, **Copy diff** copies the displayed layout instead; switch off **Side by side**
-for a single column.)
 
 ```diff
 --- A (baseline) · config_before.rs

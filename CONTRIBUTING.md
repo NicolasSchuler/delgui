@@ -26,7 +26,7 @@ introduction. [RELEASING.md](RELEASING.md) is the runbook for cutting a release.
 | `AGENTS.md` and `CLAUDE.md` | agent workflow rules and repo non-negotiables |
 | `docs/research.md` | the measurements the design rests on |
 | `docs/qa/` | the GUI scenario suite, run by hand against the native window |
-| `justfile` and `scripts/` | verification/docs/coverage recipes, offscreen screenshots, and worktree helpers |
+| `justfile` and `scripts/` | verification/docs/coverage recipes, offscreen screenshots, the macOS app bundle, and worktree helpers |
 | `dist-workspace.toml` | what a tagged release builds and publishes |
 
 `delgui-core` is deliberately frontend-agnostic, so a terminal (ratatui) frontend stays a real
@@ -45,6 +45,7 @@ just check                                                        # full pre-mer
 just check-fast                                                   # faster inner-loop gate (clippy + nextest)
 just deps                                                         # unused deps, cargo-deny, outdated roots
 just clippy-pedantic                                              # opt-in pedantic Clippy audit
+just app                                                          # target/delgui.app, on macOS
 cargo build --release
 cargo run -- examples/config_before.rs examples/config_after.rs   # try it by hand
 cargo nextest run --workspace                                     # process-per-test runner (or `cargo test`)
@@ -62,7 +63,10 @@ output is *meant* to fail a test rather than mis-render silently. The watch test
 filesystem events, synchronized with readiness probes and `.config/nextest.toml`'s `fsevents`
 group on macOS.
 
-For a quick check during development, choose the relevant cases. The last three
+The `just` recipes run without `BAT_THEME`, which delta would otherwise use for its syntax theme,
+so the results don't depend on your shell.
+
+For a quick check during development, choose the relevant cases. The last four
 commands (also bundled as `just bench-probes`) are opt-in measurements. Run them on
 an idle machine after the release build finishes.
 
@@ -73,17 +77,18 @@ cargo test --locked -p delgui-core --test fidelity -- parser_understands_every_e
 cargo test --release --locked -p delgui --bin delgui many_hunks_frame_cost -- --ignored --nocapture
 cargo test --release --locked -p delgui --bin delgui editor_frame_cost -- --ignored --nocapture
 cargo test --release --locked -p delgui --bin delgui panel_update_frame_cost -- --ignored --nocapture
+cargo test --release --locked -p delgui --bin delgui large_diff_frame_cost -- --ignored --nocapture
 ```
 
 With `cargo-llvm-cov`, `llvm-tools-preview` and nextest installed, run `just cov`
 (`cargo llvm-cov nextest --locked --workspace --all-targets --html`) for line
 coverage. Run doctests separately. The raw report includes test helpers.
-See the [coverage and performance plan](docs/coverage-and-performance-plan.md)
-for the production counts, workloads and remaining native checks.
 
 CI builds and tests on macOS and Linux against a real delta, with `-D warnings`, and also runs
 weekly, so that a delta release which changes its output shows up as a failing test rather than
-as a mis-render. [`examples/`](examples/README.md) holds small inputs for trying the app by hand.
+as a mis-render. One more job runs the `delgui-core` tests with the oldest delta and Git that
+[the install guide](docs/install.md#requirements) promises. [`examples/`](examples/README.md)
+holds small inputs for trying the app by hand.
 
 ## House rules
 
@@ -123,9 +128,11 @@ constraints themselves, and the test that pins each one, are explained in
 [docs/design-constraints.md](docs/design-constraints.md#constraints-that-look-arbitrary-but-are-not).
 Module boundaries, declared axes of change, and core invariants live in [ARCHITECTURE.md](ARCHITECTURE.md).
 
-The [architecture plan](docs/architecture-plan.md) records the review and implementation.
-For behavioural checks, see the [GUI scenarios](docs/qa/README.md) and the
-[coverage and performance plan](docs/coverage-and-performance-plan.md).
+Open work is listed in two places: the [open items](docs/research.md#open-items) of the design
+research, and the [checks for the next desktop pass](docs/qa/README.md#open-items-from-the-last-review)
+beside the GUI scenarios. The [architecture plan](docs/architecture-plan.md) and the
+[coverage and performance plan](docs/coverage-and-performance-plan.md) are finished. They record
+what was done and measured for 0.3.0.
 
 ## Updating the manual
 
@@ -153,7 +160,8 @@ from the Actions tab on `main`.
   tutorial’s selective merge. It does not require mdBook.
 - Check the manual on a narrow phone and a desktop in light and dark themes. Try the
   two code blocks in [the tutorial](docs/guide.md). They also supply the inputs to
-  the screenshot and the `tutorial_takes_only_the_timeout` test.
+  the screenshot and two tests, `tutorial_takes_only_the_timeout` and
+  `the_first_comparison_page_describes_what_the_window_shows`.
 
 ## Updating screenshots
 

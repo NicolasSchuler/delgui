@@ -38,18 +38,23 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   edge; ignoring it gives ragged backgrounds, the most visible way to get delta wrong.
 - **Width is a column count, not pixels.** delta lays out against `--width`, so the UI converts
   available width via glyph width and re-runs delta on change — debounced (`RESIZE_DEBOUNCE`),
-  because delta takes ~0.8 s at 2 MB and amplifies input ~7x.
-- **`--no-gitconfig` is the only sandbox.** delta ignores `GIT_CONFIG_GLOBAL`, so every test sets
-  `inherit_gitconfig: false`. delta's output also depends on the working directory, which is why
+  because two 2 MB panels take delta about 1 s when 5% of the lines differ and about 4 s when two
+  thirds do (`research.md` §20).
+- **`--no-gitconfig` shuts out gitconfig, but not the environment.** delta ignores
+  `GIT_CONFIG_GLOBAL`, so every test sets `inherit_gitconfig: false`. Environment variables still
+  get through: `DELTA_FEATURES` adds presets even after `--features=`, and `BAT_THEME` picks the
+  syntax theme when no argument names one. A variable that delta must not see is removed in
+  `Options::apply_env`. delta's output also depends on the working directory, which is why
   `Options::working_dir` is explicit.
 - **Watch the parent directory.** Editors may replace a file or its parent by rename.
   `FileWatcher` checks directory identity, rebinds replaced directories and handles rescan
   events. `Following` coalesces notifications per path. `watch_rerender` covers both the
   direct path API and the GUI reload, buffer snapshot and cache pipeline.
 - **Rendering is single-flight, debounced, and abandons stale work.** `App::schedule` starts a
-  render only when none is running, and `poll` drops a result or failure whose `RenderKey` no
-  longer matches *before* laying it out — laying out a 1 MB result costs ~0.2 s on the UI thread,
-  and during continuous typing every stale result used to pay that freeze before being discarded.
+  render only when none is running, and `poll` drops what comes back under a stale `RenderKey`, so a
+  late answer neither replaces a newer diff nor reports an error for text that has changed since.
+  One stale result is shown: that of a large pair waiting for **Compare**, because no newer one is
+  on its way.
   A render whose key has gone stale is cancelled (`Cancel` in `process.rs` kills the process group
   the way a timeout does) so the replacement starts at once, but only once it has run for
   `ABANDON_AFTER`: holding ⌘⏎ or ⌘Z changes the key on every key repeat, and killing and
@@ -221,12 +226,13 @@ macOS text field, and the panels *are* text fields.
 
 `Combine…` in the pair strip makes a result panel, which becomes the baseline and gets a whole edge
 of the window — not a column in the panel row, where the buffer being authored would get a sixth of
-a 260 px strip. `ResultPlacement` chooses which edge: bottom costs the diff no width, a side costs
-about 11 columns of 157 at a 1600 px window and shows the whole result at once. Each placement has
-its own panel id, since egui remembers a panel's size against its id and a height dragged at the
-bottom is not a width at the side. Each difference gets a control row in place of delta's hunk header;
-taking one splices the candidate's lines into the result and schedules a render, and the controls
-are live exactly while `is_fresh()` — there is no second notion of "is what I see current".
+a 260 px strip. `ResultPlacement` chooses which edge: bottom costs the diff no width, a side starts
+440 px wide, about 59 of the 205 columns in a 1600 px window, and shows more of the result at once.
+Each placement has its own panel id, since egui remembers a panel's size against its id and a height
+dragged at the bottom is not a width at the side. Each difference gets a control row in place of
+delta's hunk header; taking one splices the candidate's lines into the result and schedules a
+render, and the controls are live exactly while `is_fresh()` — there is no second notion of "is
+what I see current".
 
 Saving a result refuses a path another panel is bound
 to, reports a failed write the way `Panel::bind` reports a failed read, and does not bind the path

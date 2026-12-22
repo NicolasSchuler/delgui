@@ -13,7 +13,7 @@ crates/delgui-core  (zero GUI, serde, or CLI dependencies)
     language     prose-biased syntax heuristic
   Subprocess & OS adapters:
     process      (private) bounded child runner, /dev/fd pipes, Cancel, timeouts
-    delta        Git/delta discovery, Options, fingerprint, diff/render [-> process]
+    delta        Git/delta discovery, Options, fingerprint, diff/render [-> process, merge]
     config       local Git/delta config and ordered presets [-> delta, process]
     watch        parent-directory FileWatcher with rename rebinding (notify)
   Core facade:
@@ -24,8 +24,8 @@ crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
     main         CLI dispatch, delta/git startup check, settings/fonts/theme/hotkey/menu wiring
     cli          OS-string argument parser (literal paths, --, --mergetool)
   Application state & coordination:
-    app          frame loop, UI composition, dialogs, focus, close guards (6 kLOC; delegates state)
-    app/document         Panel buffers, DocumentId, revisions, snapshots [-> delgui-core, files]
+    app          frame loop, UI composition, scheduling, focus, close guards (delegates state and views)
+    app/document         Panel buffers, DocumentId, revisions, snapshots, the input editor [-> delgui-core, files]
     app/result           ResultState, seed, bounded take undo/redo [-> delgui-core::merge]
     app/merge_session    Git MERGED destination, expected bytes, exit resolution [-> files]
     app/files            bounded reads, inode/entry checks, atomic writes
@@ -34,13 +34,19 @@ crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
     app/navigation       per-pair hunk, Find, and scroll positions
     app/preferences      committed settings, drafts, discovery, effective Options [-> settings, core]
     app/reader_tree      frames that go without an accessibility tree
+  Application views (impl App; draw one area of the window and turn clicks into App calls):
+    app/panel_view       input panels, their headers and menus, the comparison strip
+    app/diff_view        diff, navigation row, Find bar, take controls, empty states [-> render]
+    app/result_view      the band the result is edited in
+    app/settings_view    settings drawer [-> settings, fonts]
+    app/dialogs          help and the questions before discarding, quitting or saving [-> keys]
   Presentation & platform leaves:
-    theme        colour/spacing/type Tokens -> egui Visuals (no app deps)
+    theme        colour/spacing/type Tokens -> egui Visuals (no app deps) [-> fonts]
     ui           reusable styled controls [-> theme]
-    render       arithmetic row layout, viewport-only shaping, AccessKit [-> delgui-core::ansi, theme]
+    render       arithmetic row layout, viewport-only shaping, AccessKit [-> delgui-core::ansi, theme, ui]
     keys         single keymap table and platform chord formatting
     fonts        system font discovery, read-fonts validation, monospace probing
-    settings     RON persistence + #[serde(remote)] mirrors [-> delgui-core::delta, fonts]
+    settings     RON persistence + #[serde(remote)] mirrors [-> delgui-core::delta, fonts, app constants]
     hotkey       global capture shortcut + hotkey/linux.rs X11 adapter [-> app constants, keys]
     menu         (macOS) NSApplication subclass routing Quit to window close guard
     desktop      system file dialogs and clipboard text; tests queue the answers
@@ -51,7 +57,7 @@ crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
     app/tests/painter  CPU painter for the tests that look at pixels
 ```
 
-**Dependency rules:** `delgui` → `delgui-core` (never reversed). Pure modules in `delgui-core` (`ansi`, `merge`, `markers`, `language`) never import `process`, `delta`, `config`, or `watch`. Leaf UI modules (`theme`, `ui`, `render`, `keys`, `fonts`, `cli`) never depend on `app` state. `app/*` state owners stay decoupled from egui widget drawing (`app.rs`/`ui.rs`/`render.rs`).
+**Dependency rules:** `delgui` → `delgui-core` (never reversed). Pure modules in `delgui-core` (`ansi`, `merge`, `markers`, `language`) never import `process`, `delta`, `config`, or `watch`. Leaf UI modules (`theme`, `ui`, `render`, `keys`, `fonts`, `cli`) never depend on `app` state. Drawing happens in `app.rs`, in the application views, and in `ui` and `render`; the other `app/*` modules own state and draw nothing. The one exception is `Panel::edit` in `app/document`, which builds the input editor.
 
 ## Declared Axes of Change
 
@@ -74,7 +80,7 @@ Extend along these seams without modifying unrelated core logic:
 
 - **Single patch truth:** Core runs `git diff --no-index` once, pipes that exact patch to `delta`, and derives equality, Copy diff, and verified merge hunks from it. Merge mode pins zero context, exact matching, and Myers without indent heuristic on a copy of preferences.
 - **Immutable snapshots & cheap keys:** GUI sends `Panel::snapshot()` via `/dev/fd/N` pipes; `RenderKey` tracks `(DocumentId, revision)` + `Options::fingerprint()`. Only an exact fresh match authorizes Take or Copy; cancelled/late worker results never overwrite newer state.
-- **Sync UI vs. background workers:** The UI thread stays synchronous and non-blocking (`render` shapes only viewport-adjacent 192-row chunks); subprocesses, language catalog scans, and file watchers run off-thread with `Cancel` and bounded limits.
+- **Sync UI vs. background workers:** Each comparison runs Git and delta on a worker with `Cancel` and bounded limits. The language list, a retry of the theme and gitconfig lists, and the font scan have workers without `Cancel`, and file events arrive on the watcher's thread. The rest runs on the UI thread and can hold it up: the delta and Git checks before the window opens, the theme and gitconfig lists in `App::new`, and every file read, reload and save. `render` keeps drawing cheap by shaping only the 192-row chunks near the viewport.
 - **Validation & safety boundaries:** Enforce `MAX_PANEL_BYTES` / `MAX_TARGET_BYTES` at ingress, validate user fonts with `read-fonts` before `epaint`, write files atomically, protect Git `MERGED` targets in `MergeSession`, and run close/Quit guards in `App::logic` (handling hidden windows and macOS `terminate:`).
 
 Measured justifications and test-pinned edge cases live in [docs/design-constraints.md](docs/design-constraints.md) and [docs/research.md](docs/research.md).

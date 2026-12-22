@@ -6,4 +6,4 @@ Run `delgui`, paste two versions, then choose **Compare**. Choose **Combine…**
 
 ## Guidance
 
-- [Full product guide for language models, including version differences and links to the manual](llms.txt)
+- [Full product guide for language models, with links to the manual](llms.txt)

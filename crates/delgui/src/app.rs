@@ -58,9 +58,10 @@ use crate::settings::{Context, ResultPlacement, Settings};
 use crate::theme::{Tokens, radius};
 use crate::ui;
 
-/// Beyond this, delta itself becomes the bottleneck: ~0.8 s at 2 MB and ~6.6 s
-/// at 19 MB, producing roughly seven times the input in ANSI. We refuse rather
-/// than hang, since a diff you wait ten seconds for is a diff you did by eye.
+/// Beyond this, delta itself becomes the bottleneck: two 2 MB panels took it
+/// about 1 s with 5% of their lines changed and about 4 s with two thirds, and
+/// two 4 MB ones up to 8 s (research.md §20). We refuse rather than hang, since
+/// a diff you wait ten seconds for is a diff you did by eye.
 ///
 /// Decimal megabytes, because that is the unit the message reports in.
 pub(crate) const MAX_PANEL_BYTES: usize = 4_000_000;

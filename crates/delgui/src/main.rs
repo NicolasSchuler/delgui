@@ -101,7 +101,7 @@ Documentation: {docs}
         paste = keys::paste_panel_label(),
         help = keys::help_label(),
         git = GIT_SETUP.lines().map(|line| format!("  {line}\n")).collect::<String>(),
-        docs = concat!(env!("CARGO_PKG_REPOSITORY"), "/blob/main/docs/README.md"),
+        docs = concat!(env!("CARGO_PKG_REPOSITORY"), "/blob/v", env!("CARGO_PKG_VERSION"), "/docs/README.md"),
     )
 }
 
@@ -242,5 +242,15 @@ mod tests {
         for flag in super::cli::flags() {
             assert!(words.contains(&flag), "--help does not mention {flag}:\n{usage}");
         }
+    }
+
+    /// The pages on `main` can describe an option or a button this copy does
+    /// not have, so the link names the tag the release was built from.
+    #[test]
+    fn the_help_links_to_the_pages_of_this_version() {
+        let page = "docs/README.md";
+        let link = format!("/blob/v{}/{page}", env!("CARGO_PKG_VERSION"));
+        assert!(super::usage().contains(&link), "--help does not link to {link}");
+        assert!(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(page).is_file());
     }
 }

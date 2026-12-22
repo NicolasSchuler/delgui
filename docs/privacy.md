@@ -18,7 +18,7 @@ When you start it through Git, **Git itself** may supply temporary files and kee
 | Save a result | The result goes to the destination you choose. In a Git merge, **Save** writes to Git’s target. |
 | Export a copy | The result goes to the chosen file. A separate export leaves Git’s conflict unresolved. |
 | Save a disk copy during a Git merge | **Save disk copy…** preserves the working file as it exists on disk, including external edits. |
-| Change preferences | `app.ron` holds settings, including the **Ignore lines matching** pattern. `window.ron` stores window geometry. |
+| Change preferences | `app.ron` holds settings, including the **Ignore lines matching** pattern. `window.ron` stores window geometry. `app.lock` is empty and stops two windows from saving at the same time. |
 
 Preferences exclude panel text, input file paths, the Find query, the result and undo
 history. Avoid putting private text in a saved ignore pattern. See the
@@ -27,12 +27,10 @@ history. Avoid putting private text in a saved ignore pattern. See the
 ## Before closing the window
 
 **Save or copy anything you want to keep.** There is no session recovery for panel text.
-delgui asks before discarding unsaved work. (In 0.2.0, closing a minimised or covered
-window can skip that prompt; bring the window forward and use its close button.)
+delgui asks before discarding unsaved work.
 
 During a [Git merge](git.md#resolve-conflicts-with-git-mergetool), quitting unresolved can
-cause Git to restore a backup over the working file. With 0.2.0 on macOS, avoid quitting
-from the Dock or logging out during a merge.
+cause Git to restore a backup over the working file.
 
 ## Clipboard and diagnostics
 

@@ -2,29 +2,15 @@
 
 # Troubleshooting
 
-- **Can’t start?** Check the [download](#the-installer-returns-404), [delta](#delta-was-not-found-on-path)
+- **Can’t start?** Check [your PATH](install.md#check-that-it-works), [delta](#delta-was-not-found-on-path)
   or [Git](#git-was-not-found-on-path).
 - **No diff?** Check [the first comparison](#i-pasted-into-both-panels-and-nothing-happened),
   [large inputs](#a-large-pair-does-not-compare-by-itself) or [a paused file](watching.md#why-did-following-stop).
 - **Unexpected colours?** Check the [language](#pasted-text-is-not-highlighted),
   [font](#characters-show-as-boxes-or-the-columns-do-not-line-up) or [delta configuration](#my-delta-settings-do-not-apply).
-- **Git trouble?** Check [the command for your version](#git-difftool-reports-an-unknown-option)
+- **Git trouble?** Check [the setup](git.md#set-up)
   or [a merge that won’t save](git.md#if-something-goes-wrong).
 - [Capture shortcut](#the-capture-shortcut-does-nothing) · [Common questions](#frequently-asked-questions) · [Report a problem](#still-stuck)
-
-## The installer returns 404
-
-`delgui-installer.sh` and the Homebrew tap were introduced in **0.3.0**; the older 0.2.0
-release has archives only. Install via [Homebrew or the shell installer](install.md#install-with-homebrew-or-the-installer-script),
-or [download the archive for your platform](install.md#download-a-prebuilt-binary).
-If `delgui` then says “command not found”, [check your PATH](install.md#check-that-it-works).
-
-## Git difftool reports an unknown option
-
-If the message says `unknown option --`, run `delgui --version` and `delgui --help`
-in the terminal you use for Git. Version 0.2.0 rejects the separator in the newer
-[Git setup](git.md#set-up). Use the recipe printed by your installed copy.
-If you have more than one, `command -v delgui` shows which one runs.
 
 ## `delta` was not found on PATH
 
@@ -125,12 +111,9 @@ delgui stops at 4 MB so the GUI stays responsive." Compare smaller pieces instea
 forward and pastes the clipboard into a fresh panel while another app has focus. It is off unless
 you start `delgui --hotkey`, and it works only while delgui is running: it cannot start delgui.
 
-- **0.3.0** shows capture status under **?**. If you see **Global capture
-  unavailable**, another app or delgui window may hold the shortcut, or you may be using
-  Wayland. With delgui focused, <kbd>⌘⇧V</kbd> or <kbd>Ctrl+Shift+V</kbd> pastes into a fresh panel.
-- **0.2.0** reports registration errors in the launching terminal. Capture can also stall
-  while the app is idle in the background. Bring delgui forward, click in an empty panel
-  and paste normally to avoid replacing a selection.
+Open **?** to see whether capture is active. **Global capture unavailable** means that another
+app or delgui window may hold the shortcut, or that you may be using Wayland. With delgui
+focused, <kbd>⌘⇧V</kbd> or <kbd>Ctrl+Shift+V</kbd> pastes into a fresh panel.
 
 [Compare clipboard text with a file](clipboard.md).
 
@@ -186,14 +169,17 @@ clipboard may keep text you copy, and Git may create temporary files or backups.
 Preferences include ignore patterns and exclude panel text.
 [See what delgui stores](privacy.md).
 
-### Why is there no Windows version or macOS .app?
+### Why is there no Windows version?
 
 Handing text to delta without temporary files, and stopping a render that runs too long, both rely
 on Unix features Windows lacks, so delgui does not build there
-([Requirements](install.md#requirements)). An app started from Finder or the Dock does not get your
-terminal's `PATH`, so it would not find a Homebrew delta; delgui is a command you start from a
-terminal instead, and [the install guide](install.md#start-delgui-from-a-terminal-on-macos) has a
-wrapper for launchers.
+([Requirements](install.md#requirements)).
+
+### Can I start delgui from Finder or the Dock?
+
+Yes, with an app you build on your own Mac: `just app` in a checkout of the source makes it
+([Install guide](install.md#start-delgui-from-a-terminal-on-macos)). There is no app to download,
+because macOS blocks one that isn't signed with an Apple Developer account.
 
 ### Why does delgui highlight single characters, not words?
 
