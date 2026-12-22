@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Each stable release opens a pull request on the Homebrew tap. It used to push
+  a generated formula over the maintained one. `brew` installs the new version
+  after the pull request is merged.
+
 ## [0.3.1] - 2026-12-19
 
 ### Added

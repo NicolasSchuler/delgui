@@ -1,0 +1,63 @@
+# Opens a pull request on NicolasSchuler/homebrew-tap for each stable release.
+# release.yml calls this through `publish-jobs` in dist-workspace.toml, after
+# the GitHub Release has been created.
+name: Homebrew tap
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  pull-request:
+    name: Open pull request
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ fromJson(inputs.plan).releases[0].app_version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: NicolasSchuler/homebrew-tap
+          path: tap
+          persist-credentials: false
+      - name: Render formula
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 --retry-all-errors -o "${RUNNER_TEMP}/sha256.sum" \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/sha256.sum"
+          python3 scripts/render_homebrew_formula.py --version "${VERSION}" \
+            --checksums "${RUNNER_TEMP}/sha256.sum" --output tap/Formula/delgui.rb
+          ruby -c tap/Formula/delgui.rb
+      - name: Open pull request
+        working-directory: tap
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          git add Formula/delgui.rb
+          if git diff --cached --quiet; then
+            echo "Formula/delgui.rb is already up to date."
+            exit 0
+          fi
+          branch="delgui-v${VERSION}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          gh auth setup-git
+          git switch -c "${branch}"
+          git commit -m "delgui ${VERSION}"
+          git push --force origin "${branch}"
+          repo=NicolasSchuler/homebrew-tap
+          if [ "$(gh pr list --repo "${repo}" --head "${branch}" --state open --json number --jq length)" = 0 ]; then
+            gh pr create --repo "${repo}" --base main --head "${branch}" --title "delgui ${VERSION}" \
+              --body "Automated Homebrew formula update for delgui ${VERSION}."
+          fi
