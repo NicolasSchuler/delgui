@@ -1,3 +1,4 @@
+use super::window::{click, file, open, plain, texts};
 use super::*;
 
 #[test]
@@ -743,4 +744,18 @@ fn a_result_with_takes_is_not_called_unchanged() {
     assert!(app.result.needs_confirmation(&app.panels[2]));
     app.result.take(&app.panels[2], &app.panels[1], &hunk(0..1, 0..1)).unwrap();
     assert!(!app.result.needs_confirmation(&app.panels[2]));
+}
+
+#[test]
+fn a_save_says_where_the_result_went_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = ["a.txt", "b.txt"].map(|name| file(dir.path(), name, name)).to_vec();
+    let mut window = open(plain(), Launch { files, combine: true, ..Launch::default() });
+    let saved = dir.path().join("final.txt");
+    desktop::answers::next_path(&saved);
+    click(&mut window, "Save…");
+    let folder = dir.path().file_name().unwrap().to_str().unwrap();
+    let said: Vec<_> = texts(&window).into_iter().map(|text| text.says).filter(|text| text.contains(folder) || text == "Saved").collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said.iter().any(|text| text == "Saved") && said.iter().any(|text| *text == saved.display().to_string()), "{said:?}");
 }

@@ -1,3 +1,4 @@
+use super::window::{click, file, open, place_of, plain, rectangles};
 use super::*;
 
 #[test]
@@ -723,14 +724,14 @@ fn the_language_field_of_a_file_panel_takes_more_than_one_character() {
     };
 
     click_on(&mut app, "Panel B language: rs");
-    click_on(&mut app, "Panel B language override");
+    click_on(&mut app, "Language of panel B");
     assert_eq!(ctx.memory(|memory| memory.focused()), Some(app.panels[1].language_id()));
 
     // The click that focused the field must not have closed the menu
     // around it, which is what a menu does with a click by default.
     let open = pass(&mut app, Vec::new());
     assert!(
-        labelled_bounds(&open, "Panel B language override").is_some(),
+        labelled_bounds(&open, "Language of panel B").is_some(),
         "clicking into the field closed its menu",
     );
     pass(&mut app, vec![egui::Event::Text("k".into())]);
@@ -751,7 +752,7 @@ fn the_language_field_of_a_file_panel_takes_more_than_one_character() {
     pass(&mut app, vec![release]);
     let closed = pass(&mut app, Vec::new());
     assert_eq!(app.panels[1].language, None);
-    assert!(labelled_bounds(&closed, "Panel B language override").is_none());
+    assert!(labelled_bounds(&closed, "Language of panel B").is_none());
 }
 
 /// `xtt` for `txt` took the colours away exactly as `txt` would have, and
@@ -784,7 +785,7 @@ fn a_language_delta_does_not_know_is_marked_and_still_accepted() {
         assert_eq!(app.unknown_language_note(1), None, "{known} is a language");
     }
     app.panels[1].language = Some(" Rust ".into());
-    assert!(app.unknown_language_note(1).unwrap().contains("Use a file extension"));
+    assert!(app.unknown_language_note(1).unwrap().contains("Type a file extension"));
 
     // A delta that cannot list its languages is not grounds to mark any.
     app.known_languages = Languages::Failed;
@@ -966,4 +967,27 @@ fn a_file_of_exactly_the_limit_opens() {
     let path = dir.path().join("full.txt");
     std::fs::write(&path, "x".repeat(MAX_PANEL_BYTES)).unwrap();
     assert!(files::read_panel_text(&path).is_ok_and(|text| text.len() == MAX_PANEL_BYTES));
+}
+
+#[test]
+fn the_language_menu_is_narrow_and_speaks_plainly() {
+    use egui_kittest::kittest::{NodeT as _, Queryable as _};
+    let dir = tempfile::tempdir().unwrap();
+    let files = ["a.py", "b.py"].map(|name| file(dir.path(), name, name)).to_vec();
+    for ui_pt in [13.0, 20.0] {
+        let mut window = open(Settings { ui_pt, ..plain() }, Launch { files: files.clone(), ..Launch::default() });
+        click(&mut window, "Panel B language");
+        let field = place_of(&window, "Language of panel B");
+        // The menu is the smallest thing drawn around its field.
+        let menu = rectangles(&window).into_iter().map(|(_, shape)| shape.rect)
+            .filter(|rect| rect.contains_rect(field.expand(2.0))).min_by(|a, b| a.area().total_cmp(&b.area())).unwrap();
+        assert!(menu.width() <= 20.0 * ui_pt, "{ui_pt} pt: the menu is {menu:?}");
+        for node in window.get_all_by(|_| true) {
+            let node = node.accesskit_node();
+            for text in [node.label(), node.value(), node.description()].into_iter().flatten() {
+                let word = ["hint", "override", "syntax", "snapshot", "buffer", "sniff"].into_iter().find(|word| text.contains(word));
+                assert_eq!(word, None, "{text:?}");
+            }
+        }
+    }
 }

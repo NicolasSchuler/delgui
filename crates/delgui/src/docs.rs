@@ -177,7 +177,7 @@ fn describe_placement(placement: ResultPlacement) -> &'static str {
             "A column to the left of the diff, under the same half of it the result's own text appears in. It costs the diff the same width as Right."
         }
         ResultPlacement::Right => {
-            "A column to the right of the diff. It starts 440 px wide, about 59 of the 205 diff columns in a 1600 px window, and shows more of the result at once."
+            "A column to the right of the diff. It starts about a third as wide as the window, at most 440 px, which is about 59 of the 204 diff columns in a 1600 px window. It shows more of the result at once."
         }
     }
 }
@@ -1838,8 +1838,8 @@ mod tests {
             let launch = Launch { preload: Some("one\ntwo\n".into()), combine: true, ..Launch::default() };
             let settings = Settings { result_placement: placement, ..Settings::default() };
             let mut window = open(egui::vec2(1600.0, 900.0), settings, launch);
-            let shown = wait_for(&mut window, |text| text.ends_with(" COLS"));
-            shown.trim_end_matches(" COLS").parse::<usize>().expect("a column count")
+            let shown = wait_for(&mut window, |text| text.ends_with(" columns"));
+            shown.trim_end_matches(" columns").parse::<usize>().expect("a column count")
         };
         let [bottom, left, right] = ResultPlacement::ALL.map(columns);
         assert_eq!(left, right, "the two sides cost the same");

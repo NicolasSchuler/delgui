@@ -281,8 +281,9 @@ pub fn spacing(s: &mut Style) {
     sp.text_edit_width = 200.0;
     sp.tooltip_width = 340.0;
     sp.indent_ends_with_horizontal_line = false;
-    // A solid scrollbar takes width away from the diff, which changes the
-    // column count the moment content overflows and re-runs delta for it.
+    // A scrollbar takes width away from the diff, a floating one too. The diff keeps
+    // that much free at all times (`App::diff_area`), or the column count would change
+    // the moment content overflows and re-run delta for it. So the bar is a thin one.
     sp.scroll = egui::style::ScrollStyle {
         bar_width: 8.0,
         // A long diff shrinks the handle to egui's 12 points, too short to see

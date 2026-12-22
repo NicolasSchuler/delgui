@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// What sets the tabs apart from the words before them, besides the usual gap.
+const BEFORE_TABS: f32 = 6.0;
+
+/// The width of a language chip that says all of `label`.
+fn language_width(ui: &egui::Ui, label: &str) -> f32 {
+    (ui::text_width(ui, ui::small(label)) + 2.0 * ui.spacing().button_padding.x).ceil()
+}
+
 impl App {
     /// One card per panel: what it holds, where it came from, and everything you
     /// can do to it behind a single menu that does not move.
@@ -61,8 +69,15 @@ impl App {
                     .inner_margin(Margin::ZERO);
                 let card = frame.show(ui, |ui| {
                     ui.set_min_height(ui.available_height());
+                    // Less than one line is no editor, only a slit that takes the
+                    // keyboard and shows nothing. The header has the card to itself then.
+                    let below_header = ui.available_height() - CARD_HEADER_MARGIN.sum().y - ui.spacing().interact_size.y;
+                    let has_editor = below_header >= one_line_editor(ui);
+                    if !has_editor {
+                        ui.add_space((below_header / 2.0).max(0.0));
+                    }
                     let header = Frame::new()
-                        .inner_margin(Margin::symmetric(10, 7))
+                        .inner_margin(CARD_HEADER_MARGIN)
                         .show(ui, |ui| {
                             // One row, never wrapped, with fixed metadata and
                             // actions laid out before the flexible name.
@@ -77,7 +92,7 @@ impl App {
                             // hardest, because `baseline` is the tag that makes
                             // its header the widest. Reserve the right-hand
                             // widgets first, then give the name exactly the
-                            // remaining width so it is the only flexible item.
+                            // remaining width.
                             ui.horizontal(|ui| {
                                 let chip = ui::baseline_chip(ui, &title(i).to_string(), is_ref);
                                 if chip
@@ -98,7 +113,7 @@ impl App {
                                 let not_text = panel.not_text.is_some();
                                 let following = panel.watch;
                                 let detail = panel.detail();
-                                let tooltip = panel.header_tooltip(&panel_label);
+                                let mut place = panel.header_tooltip(&panel_label);
                                 // The name and the metadata get boxes as tall as the
                                 // buttons beside them, or their text sits higher.
                                 let row = ui.spacing().interact_size.y;
@@ -107,11 +122,7 @@ impl App {
                                     if let Some(request) = self.panel_menu(ui, i, &t) {
                                         menu_request = Some((i, request));
                                     }
-                                    self.language_chip(ui, i, &t);
                                     let mut metadata = Vec::new();
-                                    if is_ref {
-                                        metadata.push((ui::micro(ui, "baseline").color(t.accent), ""));
-                                    }
                                     if edited {
                                         metadata.push((ui::micro(ui, "edited").color(t.warning),
                                             "The text here no longer matches the file. What you see is what gets compared."));
@@ -134,34 +145,51 @@ impl App {
                                         metadata.push((ui::micro(ui, "not text").color(t.warning),
                                             "Git handed over a file that is not text, so there is nothing to show on this side."));
                                     }
-                                    if let Some(detail) = detail {
-                                        metadata.push((ui::small(detail).color(t.text_muted), ""));
+                                    let mut metadata: Vec<_> = metadata.into_iter()
+                                        .map(|(text, hint)| (ui::laid_out(ui, text), hint)).collect();
+                                    let gap = ui.spacing().item_spacing.x;
+                                    let widths = |row: &[(Arc<egui::Galley>, &str)]| {
+                                        row.iter().map(|(text, _)| text.size().x + gap).sum::<f32>()
+                                    };
+                                    // Where a card is short of room the number of lines goes
+                                    // first, then the middle of the name, then the tag of the
+                                    // baseline, whose letter and outline say the same. The
+                                    // language loses its middle last. It can be a whole file
+                                    // name too.
+                                    let room = ui.available_width();
+                                    let name_width = ui::text_width(ui, &panel_label);
+                                    let least_name = name_width.min(ui::least_name_width(ui));
+                                    let chip_width = self.language_label(i).map_or(0.0, |label| language_width(ui, &label) + gap);
+                                    if is_ref {
+                                        let tag = ui::laid_out(ui, ui::micro(ui, "baseline").color(t.accent));
+                                        if widths(&metadata) + tag.size().x + gap + chip_width + least_name <= room {
+                                            metadata.insert(0, (tag, ""));
+                                        }
                                     }
+                                    if let Some(detail) = detail {
+                                        let count = ui::laid_out(ui, ui::small(&detail).color(t.text_muted));
+                                        if widths(&metadata) + count.size().x + gap + chip_width + name_width <= room {
+                                            metadata.push((count, ""));
+                                        } else {
+                                            place = format!("{place}\n{detail}");
+                                        }
+                                    }
+                                    let metadata_width = widths(&metadata);
+                                    self.language_chip(ui, i, &t, room - metadata_width - gap - least_name);
                                     if !metadata.is_empty() {
-                                        let metadata: Vec<_> = metadata.into_iter().map(|(text, hint)| {
-                                            (egui::WidgetText::from(text).into_galley(
-                                                ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, TextStyle::Body,
-                                            ), hint)
-                                        }).collect();
-                                        let natural_width = metadata.iter().map(|(text, _)| text.size().x).sum::<f32>()
-                                            + ui.spacing().item_spacing.x * (metadata.len() - 1) as f32;
                                         // A crowded status row may scroll, but the file name
                                         // must retain enough width to identify the panel.
-                                        let available = ui.available_width();
-                                        let name_reserve = available.min(96.0);
-                                        let width = natural_width.min((available - name_reserve).max(1.0));
-                                        // A box of its own size: the scrollbar hangs out of
-                                        // it, where it would push the name down.
-                                        let lane = ui.allocate_space(Vec2::new(width, row)).1;
-                                        let mut lane = ui.new_child(egui::UiBuilder::new()
-                                            .max_rect(lane).layout(Layout::left_to_right(Align::Center)));
+                                        let width = (metadata_width - gap)
+                                            .min((ui.available_width() - gap - least_name).max(1.0));
                                         // Keep the panel letter and menu fixed even when
                                         // failure/edited/follow states need more width.
                                         egui::ScrollArea::horizontal()
                                             .id_salt(("panel-metadata", i))
-                                            .max_width(width)
-                                            .auto_shrink([true, true])
-                                            .show(&mut lane, |ui| {
+                                            // egui's 64 pt default minimum would reach
+                                            // over the language beside a narrower lane.
+                                            .min_scrolled_width(0.0)
+                                            .auto_shrink([false, true])
+                                            .show(&mut ui::lane(ui, Vec2::new(width, row)), |ui| {
                                                 ui.horizontal(|ui| {
                                                     for (text, hint) in metadata {
                                                         let response = ui.add(egui::Label::new(text).extend());
@@ -174,7 +202,7 @@ impl App {
                                     }
 
                                     // The nested left-to-right box keeps the
-                                    // truncated text at the card's left edge;
+                                    // shortened text at the card's left edge;
                                     // its width is whatever the metadata left.
                                     let name_width = ui.available_width().max(0.0);
                                     ui.allocate_ui_with_layout(
@@ -183,20 +211,21 @@ impl App {
                                         |ui| {
                                             ui.set_min_size(Vec2::new(name_width, row));
                                             ui.set_max_width(name_width);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&panel_label)
-                                                        .color(t.text_primary),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(tooltip);
+                                            ui::name(ui, &panel_label, &place, name_width, |name| {
+                                                RichText::new(name).color(t.text_primary)
+                                            });
                                         },
                                     );
                                 });
                             });
                         })
                         .response;
+                    if !has_editor {
+                        if self.focus_panel == Some(i) {
+                            self.focus_panel = None;
+                        }
+                        return;
+                    }
                     ui.painter().hline(
                         header.rect.x_range(),
                         header.rect.bottom(),
@@ -207,7 +236,7 @@ impl App {
                     // A chip, and the screen reader gets `editor_name`.
                     let hint = "Paste here, or drop a file";
                     let (response, changed) = Frame::new()
-                        .inner_margin(Margin::symmetric(4, 4))
+                        .inner_margin(CARD_EDITOR_MARGIN)
                         .show(ui, |ui| self.editor(ui, i, editor_name, hint))
                         .inner;
                     editor_gained_focus |= response.gained_focus();
@@ -307,25 +336,33 @@ impl App {
         request
     }
 
+    /// What the language chip of panel `i` says, unless the panel has none:
+    /// "prose" is not a useful thing to say about nothing.
+    fn language_label(&self, i: usize) -> Option<String> {
+        let panel = &self.panels[i];
+        (!panel.text.is_empty() || panel.path.is_some())
+            .then(|| panel.language_hint(self.known_languages.known()).unwrap_or_else(|| "prose".to_owned()))
+    }
+
     /// The syntax delta will use for this panel, shown rather than hidden in a
     /// tooltip -- "why is my paste not coloured?" is the question it answers.
-    pub(super) fn language_chip(&mut self, ui: &mut egui::Ui, i: usize, t: &Tokens) {
+    ///
+    /// A label that does not fit into `room` is shortened, but keeps a few letters.
+    pub(super) fn language_chip(&mut self, ui: &mut egui::Ui, i: usize, t: &Tokens, room: f32) {
+        let Some(label) = self.language_label(i) else { return };
         let panel = &self.panels[i];
-        if panel.text.is_empty() && panel.path.is_none() {
-            return; // "prose" is not a useful thing to say about nothing
-        }
         let explicit = panel
             .language
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
         let known = self.known_languages.known();
         let from_file = !explicit && panel.language_of_file(known).is_some();
-        let (label, colour) = match panel.language_hint(known) {
-            Some(l) => (l, t.text_secondary),
-            None => ("prose".to_string(), t.text_muted),
-        };
+        let recognised = panel.language_hint(known).is_some();
+        let colour = if recognised { t.text_secondary } else { t.text_muted };
         let accessible_name = format!("Panel {} language: {label}", title(i));
-        let button = egui::Button::new(ui::small(label).color(colour))
+        let few_letters = 2.5 * ui.style().text_styles[&TextStyle::Small].size;
+        let shown = ui::shortened(ui, &label, (room - 2.0 * ui.spacing().button_padding.x).max(few_letters), ui::small);
+        let button = egui::Button::new(ui::small(shown).color(colour))
             .corner_radius(radius::CHIP)
             .min_size(Vec2::new(0.0, 22.0));
         let button = egui::containers::menu::MenuButton::from_button(button)
@@ -340,14 +377,13 @@ impl App {
         let response = ui::menu(
             ui, button, &accessible_name,
             |ui| {
-                ui.label(ui::micro(ui, "syntax").color(t.text_muted));
+                // A sentence would make the menu as wide as itself.
+                ui.set_max_width(17.0 * ui.style().text_styles[&TextStyle::Body].size);
+                ui.label(ui::micro(ui, "language").color(t.text_muted));
                 if from_file {
                     ui.label(
-                        RichText::new(
-                            "The file name supplies this language hint. Rendering uses a \
-                             buffer snapshot, so typing a language below overrides it.",
-                        )
-                        .color(t.text_muted),
+                        RichText::new("Taken from the file's name. Type another language to change it.")
+                            .color(t.text_muted),
                     );
                 }
                 let mut text = self.panels[i].language.clone().unwrap_or_default();
@@ -372,7 +408,7 @@ impl App {
                     )
                 }).inner;
                 ui.ctx().accesskit_node_builder(language.id, |node| {
-                    node.set_label(format!("Panel {} language override", title(i)));
+                    node.set_label(format!("Language of panel {}", title(i)));
                 });
                 if language.changed() {
                     self.panels[i].language = (!text.trim().is_empty()).then_some(text);
@@ -391,8 +427,8 @@ impl App {
                 if self.panels[i].language.is_some() {
                     self.look_up_languages(ui.ctx());
                     if matches!(self.known_languages, Languages::Failed) {
-                        ui.label("Could not check delta language extensions.");
-                        if ui.button("Retry language lookup").clicked() {
+                        ui.label("Could not ask delta which languages it knows.");
+                        if ui.button("Try again").clicked() {
                             self.known_languages = Languages::Idle;
                             self.look_up_languages(ui.ctx());
                         }
@@ -404,11 +440,13 @@ impl App {
             },
         );
         response.on_hover_text(if explicit {
-            "Language override — click to change or clear"
+            format!("{label}, as you chose. Click to change it.")
         } else if from_file {
-            "Derived from the file's name — click to override"
+            format!("{label}, from the file's name. Click to change it.")
+        } else if !recognised {
+            "No language recognised in the text. Click to choose one.".to_owned()
         } else {
-            "Sniffed from the content — click to set it yourself"
+            format!("{label}, going by the text. Click to change it.")
         });
     }
 
@@ -428,7 +466,7 @@ impl App {
             return None;
         }
         Some(format!(
-            "delta does not know “{typed}” as a syntax extension. Use a file extension such as rs, py or json."
+            "delta does not know “{typed}”. Type a file extension such as rs, py or json."
         ))
     }
 
@@ -445,6 +483,10 @@ impl App {
         let merging = self.merging();
         let panel_labels = (0..self.panels.len())
             .map(|i| self.panel_label(i))
+            .collect::<Vec<_>>();
+        // Where each panel's text came from, for the tooltip of its name.
+        let places = (0..self.panels.len())
+            .map(|i| self.panels[i].header_tooltip(&panel_labels[i]))
             .collect::<Vec<_>>();
         let seeds = self
             .result_seed_indices()
@@ -492,11 +534,7 @@ impl App {
         // menu can always start empty and can seed from a non-active panel.
         let pair_has_text =
             !self.panels[reference].text.is_empty() || !self.panels[shown].text.is_empty();
-        let strip_height = ui
-            .spacing()
-            .interact_size
-            .y
-            .max(ui.text_style_height(&TextStyle::Body) + 12.0);
+        let strip_height = ui::strip_height(ui);
 
         egui::containers::Sides::new()
             .shrink_left()
@@ -504,84 +542,81 @@ impl App {
             .show(
                 ui,
                 |ui| {
-                    let selector_width = ui.available_width();
+                    let row_width = ui.available_width();
                     let selector = egui::ScrollArea::horizontal()
                         .id_salt("pair-selector")
                         .auto_shrink([false, true])
-                        .show(ui, |ui| {
+                        .show(&mut ui::lane(ui, Vec2::new(row_width, strip_height)), |ui| {
                             let mut tab_ids = Vec::new();
                             let mut focused_tab = None;
                             ui.horizontal(|ui| {
-                                if merging {
-                                    ui.label(ui::micro(ui, "building").color(t.accent));
-                                    let full = panel_labels[reference].clone();
-                                    let name_width = (egui::WidgetText::from(ui::strong(&full))
-                                        .into_galley(
-                                            ui,
-                                            Some(egui::TextWrapMode::Extend),
-                                            f32::INFINITY,
-                                            TextStyle::Body,
-                                        )
-                                        .size()
-                                        .x
-                                        + 2.0)
-                                        .min(selector_width.min(220.0));
-                                    ui.add_sized(
-                                        [name_width, strip_height],
-                                        egui::Label::new(
-                                            ui::strong(&full).color(t.text_primary),
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(&full);
-                                    ui.label(ui::micro(ui, "from").color(t.text_muted));
+                                let pair_only = !has_candidate_tabs;
+                                let gap = ui.spacing().item_spacing.x;
+                                let padding = 2.0 * ui.spacing().button_padding.x;
+                                let candidates = (0..panel_labels.len())
+                                    .filter(|&i| i != reference && (has_candidate_tabs || i == shown))
+                                    .map(|i| (i, format!("{} · {}", title(i), panel_labels[i])))
+                                    .collect::<Vec<_>>();
+                                let baseline = if pair_only {
+                                    format!("{} · {}", title(reference), panel_labels[reference])
                                 } else {
-                                    let lead = if panel_labels.len() <= 2 {
-                                        "comparing"
+                                    panel_labels[reference].clone()
+                                };
+                                let baseline_look = |name: String| if merging {
+                                    ui::strong(name).color(t.text_primary)
+                                } else {
+                                    RichText::new(name).color(t.text_secondary)
+                                };
+                                let shown_look = |name: String| ui::strong(name).color(t.text_primary);
+                                let (lead, joint) = if merging {
+                                    (ui::micro(ui, "building").color(t.accent), Some(ui::micro(ui, "from")))
+                                } else if pair_only {
+                                    (ui::micro(ui, "comparing").color(t.text_muted), Some(RichText::new("→")))
+                                } else {
+                                    (ui::micro(ui, "against").color(t.text_muted), None)
+                                };
+                                // Every name is as wide as it is while the row has the room.
+                                // When it has not, the long ones share what the short ones
+                                // and the words between them leave.
+                                let words = [Some(&lead), joint.as_ref()].into_iter().flatten()
+                                    .map(|word| ui::text_width(ui, word.clone()) + gap).sum::<f32>();
+                                let gaps = gap * candidates.len() as f32 + if has_candidate_tabs { BEFORE_TABS } else { 0.0 };
+                                // egui puts widgets on a grid, and a hair too much is a scrollbar.
+                                const SPARE: f32 = 1.0;
+                                let room = row_width - words - gaps - SPARE;
+                                let share = |names: &[String]| {
+                                    let mut natural = vec![ui::text_width(ui, baseline_look(baseline.clone()))];
+                                    natural.extend(names.iter().map(|name| if pair_only {
+                                        ui::text_width(ui, shown_look(name.clone()))
                                     } else {
-                                        "against"
-                                    };
-                                    ui.label(ui::micro(ui, lead).color(t.text_muted));
-                                    let reference_label = if panel_labels.len() <= 2 {
-                                        format!(
-                                            "{} · {}",
-                                            title(reference), panel_labels[reference]
-                                        )
-                                    } else {
-                                        panel_labels[reference].clone()
-                                    };
-                                    let name_width = if panel_labels.len() <= 2 {
-                                        ((selector_width - 80.0) / 2.0).clamp(80.0, 240.0)
-                                    } else {
-                                        selector_width.min(220.0)
-                                    };
-                                    ui.add_sized(
-                                        [name_width, strip_height],
-                                        egui::Label::new(
-                                            RichText::new(&reference_label)
-                                                .color(t.text_secondary),
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(&reference_label);
-                                    if panel_labels.len() <= 2 {
-                                        ui.label(RichText::new("→").color(t.text_muted));
-                                        let shown_label = format!(
-                                            "{} · {}",
-                                            title(shown), panel_labels[shown]
-                                        );
-                                        ui.add_sized(
-                                            [name_width, strip_height],
-                                            egui::Label::new(
-                                                ui::strong(&shown_label).color(t.text_primary),
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(&shown_label);
+                                        ui::text_width(ui, name) + padding
+                                    }));
+                                    fair_share(&natural, room)
+                                };
+                                let least = ui::least_name_width(ui);
+                                let mut names = candidates.iter().map(|(_, name)| name.clone()).collect::<Vec<_>>();
+                                // The letters are on the cards above, so where even short names
+                                // do not fit, only the tab that is on keeps its own, and then none.
+                                for named in [Some(shown), None] {
+                                    if pair_only || share(&names) >= least {
+                                        break;
+                                    }
+                                    for ((i, _), name) in candidates.iter().zip(&mut names).filter(|((i, _), _)| Some(*i) != named) {
+                                        *name = title(*i).to_string();
                                     }
                                 }
+                                let share = share(&names).max(least);
+
+                                ui.label(lead);
+                                ui::name(ui, &baseline, &places[reference], share, baseline_look);
+                                if let Some(joint) = joint {
+                                    ui.label(joint.color(t.text_muted));
+                                }
+                                if pair_only && let Some((i, name)) = candidates.first() {
+                                    ui::name(ui, name, &places[*i], share, shown_look);
+                                }
                                 if has_candidate_tabs {
-                                    ui.add_space(6.0);
+                                    ui.add_space(BEFORE_TABS);
                                     ui.scope(|ui| {
                                         let tab_list_id = ui.unique_id();
                                         ui.ctx().accesskit_node_builder(tab_list_id, |node| {
@@ -589,42 +624,28 @@ impl App {
                                             node.set_label("Comparison candidates");
                                         });
                                         ui.horizontal(|ui| {
-                                            for (i, panel_label) in panel_labels.iter().enumerate() {
-                                                if i == reference {
-                                                    continue;
-                                                }
-                                                let label =
-                                                    format!("{} · {panel_label}", title(i));
-                                                let font = TextStyle::Body.resolve(ui.style());
-                                                let text_width = ui.fonts_mut(|fonts| {
-                                                    fonts
-                                                        .layout_no_wrap(
-                                                            label.clone(),
-                                                            font,
-                                                            t.text_primary,
-                                                        )
-                                                        .size()
-                                                        .x
-                                                });
-                                                let width = (text_width
-                                                    + 2.0 * ui.spacing().button_padding.x)
-                                                    .clamp(48.0, 240.0);
+                                            for ((i, label), name) in candidates.into_iter().zip(names) {
+                                                let text = ui::shortened(ui, &name, share - padding, RichText::new);
+                                                let width = ui::text_width(ui, &text) + padding;
                                                 let tab =
-                                                    egui::Button::selectable(shown == i, &label)
+                                                    egui::Button::selectable(shown == i, text)
                                                         .frame_when_inactive(true)
-                                                        .truncate()
+                                                        .wrap_mode(egui::TextWrapMode::Extend)
                                                         .corner_radius(radius::CONTROL)
                                                         .min_size(Vec2::new(0.0, strip_height));
                                                 let response = ui::quiet(ui, shown == i, |ui| {
                                                     ui.add_sized([width, strip_height], tab)
                                                 });
                                                 ui::focus_ring(ui, &response, radius::CONTROL);
-                                                let response = response.on_hover_text(&label);
+                                                let response = response.on_hover_text(&places[i]);
                                                 ui.ctx().accesskit_node_builder(
                                                     response.id,
                                                     |node| {
                                                         node.set_role(egui::accesskit::Role::Tab);
                                                         node.set_label(label.as_str());
+                                                        if places[i] != label {
+                                                            node.set_description(places[i].as_str());
+                                                        }
                                                         node.clear_toggled();
                                                         node.set_selected(shown == i);
                                                     },

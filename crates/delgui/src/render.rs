@@ -411,13 +411,10 @@ const EDGE_BANDS: u32 = 8;
 
 /// Mark a horizontal scroll edge the diff runs past.
 ///
-/// The scrollbars here float, and deliberately: a solid one takes width away
-/// from the diff, which changes the column count delta laid out against the
-/// moment content overflows and re-runs it for the new number. But floating
-/// means invisible until the pointer goes looking, and what that leaves on
-/// screen is a line of code sliced through the middle of a glyph at the card's
-/// inner edge -- which reads as corruption, not as more text. A fade says
-/// "continues" without costing a column.
+/// The scrollbar says that there is more, but it says so at the bottom of the
+/// diff. What is seen beside the text is a line of code sliced through the
+/// middle of a glyph at the card's inner edge -- which reads as corruption, not
+/// as more text. A fade says "continues" without costing a column.
 pub fn scroll_edges(ui: &Ui, t: &Tokens, rect: Rect, offset: f32, content: f32) {
     let ground = t.surface_sunken;
     let painter = ui.painter().with_clip_rect(rect);

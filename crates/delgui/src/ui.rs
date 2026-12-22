@@ -52,6 +52,85 @@ pub fn small(text: impl Into<String>) -> RichText {
     RichText::new(text).text_style(TextStyle::Small)
 }
 
+/// A text on one line, however long that is, to be measured before it is drawn.
+pub fn laid_out(ui: &Ui, text: impl Into<egui::WidgetText>) -> std::sync::Arc<egui::Galley> {
+    text.into().into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, TextStyle::Body)
+}
+
+/// How wide a text is on one line.
+pub fn text_width(ui: &Ui, text: impl Into<egui::WidgetText>) -> f32 {
+    laid_out(ui, text).size().x
+}
+
+/// The room a button with this label takes.
+pub fn button_width(ui: &Ui, label: &str) -> f32 {
+    (text_width(ui, label) + 2.0 * ui.spacing().button_padding.x).max(26.0)
+}
+
+/// `text` in at most `width` points, in the look that `dress` gives it.
+///
+/// A longer one loses its middle: the start of a file's name says what it belongs
+/// to, and the end which one it is and of what kind. If a folder follows the name,
+/// as in "name — folder", it is the folder that is cut first, but not its end,
+/// which tells two folders apart.
+pub fn shortened(ui: &Ui, text: &str, width: f32, dress: impl Fn(String) -> RichText) -> String {
+    const END_OF_FOLDER: usize = 8;
+    let fits = |text: &str| text_width(ui, dress(text.to_owned())) <= width;
+    if fits(text) {
+        return text.to_owned();
+    }
+    let letters: Vec<char> = text.chars().collect();
+    let name = text.split_once(" — ").map_or(0, |(name, _)| name.chars().count() + 3);
+    let cut = |kept: usize| {
+        let start = kept.div_ceil(2).max(name.min(kept.saturating_sub(END_OF_FOLDER)));
+        let (start, end) = (&letters[..start], &letters[letters.len() - (kept - start)..]);
+        start.iter().chain(&['…']).chain(end).collect::<String>()
+    };
+    // One letter more makes it wider, so the longest that fits can be searched for by halves.
+    let (mut fitting, mut too_long) = (0, letters.len());
+    while fitting + 1 < too_long {
+        let kept = usize::midpoint(fitting, too_long);
+        if fits(&cut(kept)) { fitting = kept } else { too_long = kept }
+    }
+    cut(fitting)
+}
+
+/// The name of a file or a panel in at most `width` points, and `place`, the whole
+/// path, as its tooltip. A screen reader gets both, and never the shortened name.
+pub fn name(ui: &mut Ui, text: &str, place: &str, width: f32, dress: impl Fn(String) -> RichText) -> egui::Response {
+    let shown = shortened(ui, text, width, &dress);
+    let label = egui::Label::new(dress(shown.clone())).extend();
+    // Half a name is no use to copy.
+    let response = ui.add(if shown == text { label } else { label.selectable(false) });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), text));
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        if place != text {
+            node.set_description(place);
+        }
+    });
+    response.on_hover_text(place)
+}
+
+/// The least width at which what is left of a long name still tells two files apart,
+/// about a dozen letters.
+pub fn least_name_width(ui: &Ui) -> f32 {
+    7.5 * ui.style().text_styles[&TextStyle::Body].size
+}
+
+/// How high a row of words and buttons across the window is.
+pub fn strip_height(ui: &Ui) -> f32 {
+    ui.spacing().interact_size.y.max(ui.text_style_height(&TextStyle::Body) + 12.0)
+}
+
+/// The place for a row that scrolls sideways when it is too long.
+///
+/// Its scrollbar hangs out below, in the gap that every row has there. A row that
+/// grew by the bar would push everything under it, and in a small window out of it.
+pub fn lane(ui: &mut Ui, size: Vec2) -> Ui {
+    let place = ui.allocate_space(size).1;
+    ui.new_child(egui::UiBuilder::new().max_rect(place).layout(egui::Layout::top_down(Align::Min)))
+}
+
 /// A raised surface with a border: panels, the diff, the settings sections.
 pub fn card(t: &Tokens, fill: Color32, outlined: bool) -> Frame {
     Frame::new()
@@ -158,6 +237,15 @@ pub fn split_handle(ui: &Ui, panel: impl Into<egui::Id>) {
 /// The one action the app is for. Filled, so nothing else on screen competes.
 /// `shortcut` may be empty.
 pub fn primary(ui: &mut Ui, t: &Tokens, label: &str, shortcut: &str, enabled: bool) -> bool {
+    primary_among(ui, t, label, &[], shortcut, enabled)
+}
+
+/// The same for a button that at other times says one of `others`. It is as wide as the
+/// widest of them, so that nothing beside it moves when the label changes.
+pub fn primary_among(ui: &mut Ui, t: &Tokens, label: &str, others: &[&str], shortcut: &str, enabled: bool) -> bool {
+    let widest = others.iter().map(|other| button_width(ui, other)).fold(0.0, f32::max);
+    // A button puts something that grows between its two texts, and a gap on either side of it.
+    let hint = if shortcut.is_empty() { 0.0 } else { text_width(ui, shortcut) + 2.0 * ui.spacing().icon_spacing };
     // A fill given to a button holds in all its states, so this one is picked
     // from the state the button is about to be drawn in.
     let pointed_at = ui.read_response(ui.next_auto_id())
@@ -166,7 +254,7 @@ pub fn primary(ui: &mut Ui, t: &Tokens, label: &str, shortcut: &str, enabled: bo
         .fill(if enabled && pointed_at { t.accent_solid_hover } else { t.accent_solid })
         .stroke(Stroke::NONE)
         .corner_radius(radius::CONTROL)
-        .min_size(Vec2::new(0.0, 28.0));
+        .min_size(Vec2::new(if others.is_empty() { 0.0 } else { (widest + hint).ceil() }, 28.0));
     if !shortcut.is_empty() {
         button = button.shortcut_text(RichText::new(shortcut).color(t.on_accent));
     }
@@ -649,13 +737,6 @@ fn cut_to(ui: &Ui, text: &str, color: Color32, width: f32, rows: usize) -> std::
     ui.fonts_mut(|fonts| fonts.layout_job(job))
 }
 
-/// The room a button with this label takes.
-fn button_width(ui: &Ui, label: &str) -> f32 {
-    let text = egui::WidgetText::from(label)
-        .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, TextStyle::Button);
-    (text.size().x + 2.0 * ui.spacing().button_padding.x).ceil().max(26.0)
-}
-
 /// Centred guidance for a region with nothing in it yet. A one-line hint in the
 /// top-left corner reads as a status message; this reads as an invitation.
 pub fn empty_state(ui: &mut Ui, t: &Tokens, title: &str, body: &str, rows: &[(&str, &str)]) {
@@ -730,9 +811,9 @@ fn empty_state_scroll(
     } else {
         guidance_top_space(viewport_height)
     };
-    let content_width = ui.available_width();
     egui::ScrollArea::vertical()
         .id_salt("empty-state-scroll")
+        .min_scrolled_height(0.0)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let accessibility = ui.unique_id();
@@ -742,8 +823,10 @@ fn empty_state_scroll(
             });
             // A scroll area's content width follows its children. Hold it open
             // to the viewport so the existing centred hierarchy stays centred
-            // rather than collapsing to the width of its longest label.
-            ui.set_min_width(content_width);
+            // rather than collapsing to the width of its longest label. Measured
+            // in here, because outside the scrollbar's room is still in it, and
+            // the card would grow by that.
+            ui.set_min_width(ui.available_width());
             let contents = ui.vertical_centered(|ui| {
                 ui.add_space(top_space);
                 let title = ui.label(heading(t, title)).rect;
@@ -834,9 +917,9 @@ fn identical_scroll(
     body: &str,
 ) -> egui::scroll_area::ScrollAreaOutput<(egui::Rect, egui::Rect)> {
     let top_space = guidance_top_space(ui.available_height());
-    let content_width = ui.available_width();
     egui::ScrollArea::vertical()
         .id_salt("identical-scroll")
+        .min_scrolled_height(0.0)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let accessibility = ui.unique_id();
@@ -846,7 +929,7 @@ fn identical_scroll(
             });
             // Keep the centred text within the viewport even when the body
             // contains long filenames or ignore-rule descriptions.
-            ui.set_min_width(content_width);
+            ui.set_min_width(ui.available_width());
             let contents = ui.vertical_centered(|ui| {
                 ui.add_space(top_space);
                 let title = ui
@@ -1120,6 +1203,33 @@ mod tests {
         ctx.set_fonts(crate::fonts::test_definitions());
         crate::theme::install(&ctx, ui_pt, 12.5);
         ctx
+    }
+
+    #[test]
+    fn a_name_too_long_for_its_place_keeps_its_end_and_loses_its_folder_first() {
+        for ui_pt in [10.0, 13.0, 20.0] {
+            let mut output = test_ctx(ui_pt).run_ui(Default::default(), |ui| {
+                let short = |text: &str, width: f32| shortened(ui, text, width, RichText::new);
+                let name = "application-production-größer-1-failover.config.generated.yaml";
+                assert_eq!(short(name, text_width(ui, name)), name);
+                assert_eq!(short(name, 0.0), "…");
+                let mut letters = 0;
+                for width in (6..30).map(|em| em as f32 * ui_pt) {
+                    let cut = short(name, width);
+                    assert!(text_width(ui, cut.as_str()) <= width, "{cut:?} is wider than {width}");
+                    if cut != name {
+                        assert!(cut.starts_with("app") && cut.contains('…') && cut.ends_with("yaml"), "{cut:?} at {width}");
+                    }
+                    assert!(cut.chars().count() >= letters, "{cut:?} says less than a narrower one");
+                    letters = cut.chars().count();
+                }
+                // Two files of one name are told apart by where they are.
+                let name = "CMakeLists.txt — ";
+                let folder = short(&format!("{name}/home/me/projects/something/build/old"), text_width(ui, name) + 6.0 * ui_pt);
+                assert!(folder.starts_with(name.trim_end()) && folder.contains('…') && folder.ends_with("ld/old"), "{folder:?}");
+            });
+            output.textures_delta.clear();
+        }
     }
 
     /// The first text drawn that says exactly `label`.

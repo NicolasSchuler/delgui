@@ -79,6 +79,28 @@ pub(super) fn says(window: &Window, part: &str) -> bool {
     })
 }
 
+/// Everything on screen that has a place: its role, its name or its text, and where it is.
+pub(super) fn places(window: &Window) -> Vec<(egui::accesskit::Role, String, egui::Rect)> {
+    window.get_all_by(|_| true)
+        .filter(|node| node.accesskit_node().bounding_box().is_some())
+        .map(|node| {
+            let rect = node.rect();
+            let node = node.accesskit_node();
+            (node.role(), node.label().or(node.value()).unwrap_or_default(), rect)
+        })
+        .collect()
+}
+
+pub(super) fn place_of(window: &Window, name: &str) -> egui::Rect {
+    places(window).into_iter().find(|(_, label, _)| label.starts_with(name))
+        .unwrap_or_else(|| panic!("nothing is called {name:?}")).2
+}
+
+/// The handle that resizes the panels, the result or the docked Settings.
+pub(super) fn handle(window: &Window, panel: &str) -> egui::Rect {
+    window.ctx.read_response(egui::Id::new(panel).with("__resize")).unwrap_or_else(|| panic!("no handle on {panel}")).rect
+}
+
 /// Click the first enabled control whose name starts with `prefix`, scrolling
 /// to it first, and let the window come to rest.
 pub(super) fn click(window: &mut Window, prefix: &str) {
@@ -100,9 +122,21 @@ pub(super) fn press(window: &mut Window, modifiers: egui::Modifiers, key: Key) {
     settle(window);
 }
 
+/// A place in the first line of the control whose name starts with `prefix`. An editor
+/// is as tall as all of its text, and a low panel shows only the start of that.
+fn first_line(window: &Window, prefix: &str) -> egui::Pos2 {
+    let rect = place_of(window, prefix);
+    egui::pos2(rect.center().x, rect.top() + rect.height().min(32.0) / 2.0)
+}
+
 /// Click into the editor whose name starts with `editor` and type.
 pub(super) fn type_into(window: &mut Window, editor: &str, typed: &str) {
-    window.get_all_by(|node| node.label().is_some_and(|name| name.starts_with(editor))).next().unwrap().click();
+    let pos = first_line(window, editor);
+    window.hover_at(pos);
+    for pressed in [true, false] {
+        let (button, modifiers) = (egui::PointerButton::Primary, egui::Modifiers::NONE);
+        window.event(egui::Event::PointerButton { pos, button, pressed, modifiers });
+    }
     window.step();
     window.event(egui::Event::Text(typed.into()));
     window.step();
@@ -147,8 +181,7 @@ impl egui::DroppedFile for Dropped {
 
 /// Drop files with the pointer over the control whose name starts with `target`.
 pub(super) fn drop_on(window: &mut Window, target: &str, files: &[PathBuf]) {
-    let at = window.get_all_by(|node| node.label().is_some_and(|name| name.starts_with(target)))
-        .next().unwrap().rect().center();
+    let at = first_line(window, target);
     drop_at(window, Some(at), files);
     settle(window);
 }
@@ -191,13 +224,15 @@ pub(super) fn rectangles(window: &Window) -> Vec<(egui::Rect, egui::epaint::Rect
 pub(super) struct Text {
     pub(super) says: String,
     pub(super) row: egui::Rect,
+    /// The part of the row that is not cut off.
+    pub(super) seen: egui::Rect,
     pub(super) baseline: f32,
     pub(super) points: f32,
     pub(super) colour: egui::Color32,
 }
 
 pub(super) fn texts(window: &Window) -> Vec<Text> {
-    fn collect(shape: &egui::Shape, all: &mut Vec<Text>) {
+    fn collect(clip: egui::Rect, shape: &egui::Shape, all: &mut Vec<Text>) {
         match shape {
             egui::Shape::Text(text) => {
                 let Some(row) = text.galley.rows.first() else { return };
@@ -206,21 +241,23 @@ pub(super) fn texts(window: &Window) -> Vec<Text> {
                 let format = &text.galley.job.sections[0].format;
                 // A text that names no colour of its own is painted in the control's.
                 let own = if format.color == egui::Color32::PLACEHOLDER { text.fallback_color } else { format.color };
+                let row_rect = row.rect().translate(text.pos.to_vec2());
                 all.push(Text {
                     says: text.galley.text().into(),
-                    row: row.rect().translate(text.pos.to_vec2()),
+                    row: row_rect,
+                    seen: row_rect.intersect(clip),
                     baseline: text.pos.y + row.pos.y + letter.pos.y,
                     points: format.font_id.size,
                     colour: text.override_text_color.unwrap_or(own),
                 });
             }
-            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, all)),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(clip, shape, all)),
             _ => {}
         }
     }
     let mut all = Vec::new();
     for clipped in &window.output().shapes {
-        collect(&clipped.shape, &mut all);
+        collect(clipped.clip_rect, &clipped.shape, &mut all);
     }
     all
 }

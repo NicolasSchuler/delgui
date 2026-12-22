@@ -310,6 +310,30 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
 - **`Label` re-wraps a `LayoutJob` to the available width** regardless of `job.wrap.max_width`, so
   a diff laid out to exactly `--width` columns spills its last glyph onto its own line as soon as
   a scrollbar appears. `TextWrapMode::Extend` is not optional.
+- **delta lays out to the columns that are in view.** Scrollbars float here, but egui still takes
+  6 pt from the content while there is one. `diff_area` takes that off the width at all times, with
+  the card's margins and its border. Otherwise the last column is cut off as soon as the diff
+  scrolls, or the column count changes and delta runs again.
+- **The parts of the window share its height by measure.** `Least` adds up what each needs in the
+  fonts in use, from the same margins the views draw with. `source_panel_sizes` and
+  `result_panel_sizes` start there and hand out every point a window gains, so a larger window never
+  shows less of the diff. While a result is built the source panels give way, in a short window
+  down to their headers. At 720×480 that leaves a take button with a row of its difference and a
+  line of the result, in every font size.
+- **What stands above the diff takes its room from whatever has some left.** `diff_area` measures
+  the messages and the row for Find when it draws them, and draws again if that has changed, because
+  the height is shared out before. First the diff gives rows it can spare, then the result all but
+  its buttons and one line, then the source panels all but their headers, and last the row with
+  **Previous difference** and **Next difference** goes. The smallest window has too little even then
+  for a message and Find together, or for either in the largest fonts.
+- **egui remembers the size a panel was drawn at, not the one somebody chose.** A small window or a
+  short text would overwrite a split for good. `show_split` makes egui forget it in every frame and
+  keeps the share of the window that a handle was dragged to instead. There is one for comparing,
+  one for building and one for each placement of the result.
+- **A row that scrolls sideways must not grow.** Its scrollbar hangs into the gap below it
+  (`ui::lane`). Taking 6 pt from the window, it would move the diff whenever a name gets too long.
+- **A name that does not fit loses its middle.** Its end says which file it is and of what kind.
+  `ui::name` gives screen readers the whole name, and the path as the description and the tooltip.
 - **The language detector is biased towards `None`.** Prose is a normal thing to paste and delta
   renders it fine unhighlighted; prose sprayed with syntax colour is worse than plain. Ties resolve
   to "don't know". Keywords alone are no evidence, since "new", "public", "class" and "extends" are
@@ -331,9 +355,10 @@ that nothing steals a standard text-editing chord — ⌘⌫ used to clear a pan
 
 `Combine…` in the pair strip makes a result panel, which becomes the baseline and gets a whole edge
 of the window — not a column in the panel row, where the buffer being authored would get a sixth of
-a 260 px strip. `ResultPlacement` chooses which edge: bottom costs the diff no width, a side starts
-440 px wide, about 59 of the 205 columns in a 1600 px window, and shows more of the result at once.
-Each placement has its own panel id, since egui remembers a panel's size against its id and a height
+a low strip. `ResultPlacement` chooses which edge: bottom costs the diff no width, a side starts
+about a third as wide as the window, at most 440 px, and shows more of the result at once. In a
+1600 px window that is about 59 of the 204 columns.
+Each placement has its own panel id, since a split is remembered by the panel's id and a height
 dragged at the bottom is not a width at the side. Each difference gets a control row in place of
 delta's hunk header; taking one splices the candidate's lines into the result and schedules a
 render, and the controls are live exactly while `is_fresh()` — there is no second notion of "is

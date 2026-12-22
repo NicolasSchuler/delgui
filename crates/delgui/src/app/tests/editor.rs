@@ -29,6 +29,18 @@ fn click_at(pos: egui::Pos2) -> Vec<egui::Event> {
 
 const EDITORS: [&str; 3] = ["Panel A editor", "Panel B editor", "Result editor"];
 
+/// The editors on screen, with the panels they belong to. In a low window the
+/// cards of the sources are only their headers while a result is built.
+fn editors(window: &Window) -> impl Iterator<Item = (usize, &'static str)> + use<> {
+    let low = window.ctx.content_rect().height() < 700.0;
+    let shown = match window.state().result_panel() {
+        None => 0..2,
+        Some(_) if low => 2..3,
+        Some(_) => 0..3,
+    };
+    EDITORS.into_iter().enumerate().filter(move |(panel, _)| shown.contains(panel))
+}
+
 /// The part of the window that belongs to this editor: down to the end of its
 /// card, or to the 12 points that the result leaves free at the end of the window.
 fn view(window: &Window, editor: &str) -> egui::Rect {
@@ -187,7 +199,7 @@ fn a_focused_editor_is_outlined_on_every_side_however_long_its_text_is() {
     for (lines, scrolled) in [(0, false), (200, false), (200, true)] {
         let files = vec![file(dir.path(), "a.txt", &"a line\n".repeat(lines)), file(dir.path(), "b.txt", "b\n")];
         let launch = Launch { files, combine: true, ..Launch::default() };
-        let mut window = open_sized(Vec2::new(720.0, 640.0), plain(), launch);
+        let mut window = open_sized(Vec2::new(720.0, 860.0), plain(), launch);
         for editor in ["Panel A editor", "Result editor"] {
             let around = view(&window, editor).expand(8.0);
             let first_row = around.left_top() + Vec2::new(200.0, 24.0);
@@ -222,12 +234,15 @@ fn a_click_anywhere_under_a_short_text_goes_to_its_editor() {
         ((720.0, 480.0), plain()),
         ((720.0, 480.0), largest),
     ] {
-        for (start, placement) in ["", "one", ""].into_iter().zip(ResultPlacement::ALL) {
+        // The last one is without a result.
+        let placements = ResultPlacement::ALL.map(Some).into_iter().chain([None]);
+        for (start, placement) in ["", "one", "", "one"].into_iter().zip(placements) {
             let files = vec![file(dir.path(), "a.txt", start), file(dir.path(), "b.txt", start)];
-            let settings = Settings { result_placement: placement, ..settings.clone() };
-            let launch = Launch { files, combine: true, ..Launch::default() };
+            let result_placement = placement.unwrap_or(settings.result_placement);
+            let settings = Settings { result_placement, ..settings.clone() };
+            let launch = Launch { files, combine: placement.is_some(), ..Launch::default() };
             let mut window = open_sized(Vec2::from(size), settings, launch);
-            for (panel, editor) in EDITORS.into_iter().enumerate() {
+            for (panel, editor) in editors(&window) {
                 let (view, mut expected) = (view(&window, editor), start.to_owned());
                 for up in [2.0, 14.0, 26.0] {
                     unfocus(&mut window);
@@ -249,11 +264,12 @@ fn a_click_anywhere_under_a_short_text_goes_to_its_editor() {
 #[test]
 fn an_empty_editor_shows_its_whole_hint_and_no_scroll_bar() {
     let largest = Settings { ui_pt: 20.0, mono_pt: 24.0, ..plain() };
-    for (width, height, settings) in [
-        (1_240.0, 860.0, plain()), (1_920.0, 1_200.0, plain()), (1_003.0, 777.0, plain()), (720.0, 480.0, plain()),
-        (720.0, 480.0, largest),
+    for (width, height, settings, combine) in [
+        (1_240.0, 860.0, plain(), true), (1_920.0, 1_200.0, plain(), true), (1_003.0, 777.0, plain(), true),
+        (720.0, 480.0, plain(), true), (720.0, 480.0, largest.clone(), true),
+        (720.0, 480.0, plain(), false), (720.0, 480.0, largest, false),
     ] {
-        let launch = Launch { combine: true, ..Launch::default() };
+        let launch = Launch { combine, ..Launch::default() };
         let mut window = open_sized(Vec2::new(width, height), settings, launch);
         for scale in [1.0, 1.25, 1.5] {
             window.ctx.set_pixels_per_point(scale);
@@ -261,7 +277,7 @@ fn an_empty_editor_shows_its_whole_hint_and_no_scroll_bar() {
             window.step();
             window.set_size(Vec2::new(width, height));
             settle(&mut window);
-            for editor in EDITORS {
+            for (_, editor) in editors(&window) {
                 let at = format!("{editor}, {width}x{height} at {scale}x");
                 assert_eq!(bars(&window, editor), [], "{at}");
                 let view = view(&window, editor);

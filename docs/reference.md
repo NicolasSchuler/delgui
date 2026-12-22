@@ -218,7 +218,7 @@ Which edge of the window the result panel takes. It is forced to Bottom in a win
 | --- | --- |
 | Bottom, the default | A band under the diff. Costs the diff no width, which is the scarce dimension in a side-by-side view. |
 | Left | A column to the left of the diff, under the same half of it the result's own text appears in. It costs the diff the same width as Right. |
-| Right | A column to the right of the diff. It starts 440 px wide, about 59 of the 205 diff columns in a 1600 px window, and shows more of the result at once. |
+| Right | A column to the right of the diff. It starts about a third as wide as the window, at most 440 px, which is about 59 of the 204 diff columns in a 1600 px window. It shows more of the result at once. |
 
 Each placement remembers its own size, since a height dragged at the bottom is not a width at the side.
 

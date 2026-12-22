@@ -31,7 +31,7 @@ Click the chip and type an extension such as `json` to override it, including fo
 with a different extension. **Detect automatically** restores the guess. The candidate’s
 language takes precedence. If it has none, delgui uses the baseline’s language.
 
-If delta cannot list the languages it knows, use **Retry language lookup**.
+If delta cannot list the languages it knows, choose **Try again** in that menu.
 If the extension is unknown, check the installed delta’s `--list-languages`.
 
 ## Use your delta presets

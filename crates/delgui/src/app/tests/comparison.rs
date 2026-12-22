@@ -204,9 +204,9 @@ fn an_empty_merge_preview_offers_copy_only_for_a_current_patch() {
     assert!(app.clipboard_diff().is_none());
 }
 
-/// Match the cached comparison width, including the two 12-point gutters.
+/// Match the cached comparison width: the card's gutters and border, and the scrollbar.
 fn diff_screen(app: &App) -> egui::Rect {
-    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(app.columns as f32 * 8.0 + 24.0, 860.0))
+    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(app.columns as f32 * 8.0 + 32.0, 860.0))
 }
 
 fn empty_preview_text(app: &mut App) -> String {

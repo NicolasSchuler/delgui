@@ -31,12 +31,12 @@ impl App {
         let destination = self
             .mergetool
             .as_ref()
-            .map(|tool| format!("Git target: {}", tool.merged.display()))
+            .map(|tool| ("Git target:", tool.merged.display().to_string()))
             .or_else(|| {
                 self.panels[i]
                     .saved_to
                     .as_ref()
-                    .map(|path| format!("Saved to: {}", path.display()))
+                    .map(|path| ("Saved to:", path.display().to_string()))
             });
         let flash = match self.flash.clone() {
             Some((text, at)) if at.elapsed() < FLASH => {
@@ -59,33 +59,49 @@ impl App {
     }
 
     /// What the result is called, how far it is from disk, and how big it is.
+    ///
+    /// The number of lines goes where there is no room for all of it, and then the name
+    /// and the path lose their middle.
     pub(super) fn result_identity(ui: &mut egui::Ui, t: &Tokens, view: &ResultIdentityView) {
-        ui.label(ui::micro(ui, "result").color(t.accent));
+        let room = ui.available_width();
+        let gap = ui.spacing().item_spacing.x;
+        let tag = ui::micro(ui, "result").color(t.accent);
+        let state = ui::small(&view.state).color(if view.state_is_success { t.success } else { t.warning });
+        let name_look = |name: String| ui::strong(name).color(t.text_primary);
+        let quiet = |text: String| ui::small(text).color(t.text_muted);
+        let mut fixed = ui::text_width(ui, tag.clone()) + gap + ui::text_width(ui, state.clone());
+        fixed += view.flash.iter().map(|text| gap + ui::text_width(ui, text)).sum::<f32>();
+        let mut natural = Vec::new();
+        if let Some(name) = &view.name {
+            fixed += gap;
+            natural.push(ui::text_width(ui, name_look(name.clone())));
+        }
+        if let Some((what, path)) = &view.destination {
+            fixed += 2.0 * gap + ui::text_width(ui, quiet((*what).to_owned()));
+            natural.push(ui::text_width(ui, quiet(path.clone())));
+        }
+        let detail = view.detail.as_ref().filter(|detail| {
+            let detail = gap + ui::text_width(ui, quiet((*detail).clone()));
+            fixed + detail + natural.iter().sum::<f32>() <= room
+        });
+        let share = fair_share(&natural, room - fixed).max(ui::least_name_width(ui));
+
+        ui.label(tag);
         // The name only once it *is* one. Until the result is saved,
         // `Panel::name` has nothing to go on and answers "Result", so the band
         // read "RESULT Result not saved yet" -- the same fact three times, with
         // the tag and the status each saying it better than the middle one did.
         if let Some(name) = &view.name {
-            ui.label(ui::strong(name).color(t.text_primary));
+            let place = view.destination.as_ref().map_or(name, |(_, path)| path);
+            ui::name(ui, name, place, share, name_look);
         }
-        ui.label(ui::small(&view.state).color(if view.state_is_success {
-            t.success
-        } else {
-            t.warning
-        }));
-        if let Some(full) = &view.destination {
-            let response = ui
-                .add_sized(
-                    [ui.available_width().clamp(96.0, 320.0), 20.0],
-                    egui::Label::new(ui::small(full).color(t.text_muted)).truncate(),
-                )
-                .on_hover_text(full);
-            ui.ctx().accesskit_node_builder(response.id, |node| {
-                node.set_description(full.as_str());
-            });
+        ui.label(state);
+        if let Some((what, path)) = &view.destination {
+            ui.label(quiet((*what).to_owned()));
+            ui::name(ui, path, path, share, quiet);
         }
-        if let Some(detail) = &view.detail {
-            ui.label(ui::small(detail).color(t.text_muted));
+        if let Some(detail) = detail {
+            ui.label(quiet(detail.clone()));
         }
         if let Some(text) = &view.flash {
             ui::status(ui, text, t.success);
@@ -185,46 +201,49 @@ impl App {
         let Some(i) = self.result_panel() else {
             return;
         };
+        // egui makes a panel as high as what is in it. The editor shows whole lines only, and
+        // what is left over would be a strip of bare window under the band.
+        ui.set_min_height(ui.available_height());
         let identity = self.result_identity_view(i);
         let mut act = BandActions::default();
-        let header_height = ui
-            .spacing()
-            .interact_size
-            .y
-            .max(ui.text_style_height(&TextStyle::Body) + 12.0);
         // Controls keep their hit bounds; the potentially long destination and
         // status own the flexible lane and scroll without adding another row to
         // the compact result editor.
-        egui::containers::Sides::new()
-            .shrink_left()
-            .height(header_height)
-            .show(
-                ui,
-                |ui| {
-                    let identity_scroll = egui::ScrollArea::horizontal()
-                        .id_salt("result-identity")
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            let scroll_id = ui.unique_id();
-                            Self::mark_scroll_view(
-                                ctx,
-                                scroll_id,
-                                "Result status and destination",
-                                None,
-                            );
-                            ui.horizontal(|ui| Self::result_identity(ui, &t, &identity));
-                            scroll_id
-                        });
+        let status = |ui: &mut egui::Ui| {
+            let row = Vec2::new(ui.available_width(), ui::strip_height(ui));
+            let identity_scroll = egui::ScrollArea::horizontal()
+                .id_salt("result-identity")
+                .auto_shrink([false, true])
+                .show(&mut ui::lane(ui, row), |ui| {
+                    let scroll_id = ui.unique_id();
                     Self::mark_scroll_view(
                         ctx,
-                        identity_scroll.inner,
+                        scroll_id,
                         "Result status and destination",
-                        Some(identity_scroll.inner_rect),
+                        None,
                     );
-                },
-                |ui| self.result_controls(ui, &t, i, &mut act),
+                    ui.horizontal(|ui| Self::result_identity(ui, &t, &identity));
+                    scroll_id
+                });
+            Self::mark_scroll_view(
+                ctx,
+                identity_scroll.inner,
+                "Result status and destination",
+                Some(identity_scroll.inner_rect),
             );
-        ui.add_space(6.0);
+        };
+        // At a side the band is narrow, and beside the buttons there is no room for a word.
+        // It is tall there as well, so they get a row of their own.
+        if ui.available_height() > ui.available_width() {
+            status(ui);
+            ui.horizontal_wrapped(|ui| self.result_controls(ui, &t, i, &mut act));
+        } else {
+            egui::containers::Sides::new()
+                .shrink_left()
+                .height(ui::strip_height(ui))
+                .show(ui, status, |ui| self.result_controls(ui, &t, i, &mut act));
+        }
+        ui.add_space(BEFORE_RESULT);
         let editor_name = format!("Result editor, {}", self.panel_label(i));
         let hint = "Result editor — take differences from the diff, or type here";
         let (_, changed) = self.editor(ui, i, editor_name, hint);

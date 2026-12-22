@@ -6,7 +6,7 @@ use egui::{Color32, Pos2, Rect, pos2, vec2};
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
 
 use super::painter::draw_only;
-use super::window::{Window, click, file, open, open_sized, plain, rectangles, settle, texts};
+use super::window::{Window, click, file, handle, open, open_sized, place_of, places, plain, rectangles, settle, texts};
 use super::*;
 use crate::settings::UI_PT;
 use crate::theme::contrast;
@@ -68,22 +68,6 @@ fn edge(rect: Rect, side: Vec2) -> Pos2 {
 }
 
 /// Everything on screen that has a place: what it is, its name or text, and where.
-fn places(window: &Window) -> Vec<(Role, String, Rect)> {
-    window.get_all_by(|_| true)
-        .filter(|node| node.accesskit_node().bounding_box().is_some())
-        .map(|node| {
-            let rect = node.rect();
-            let node = node.accesskit_node();
-            (node.role(), node.label().or(node.value()).unwrap_or_default(), rect)
-        })
-        .collect()
-}
-
-fn place_of(window: &Window, name: &str) -> Rect {
-    places(window).into_iter().find(|(_, label, _)| label.starts_with(name))
-        .unwrap_or_else(|| panic!("nothing is called {name:?}")).2
-}
-
 /// A box without its tick is nothing but an outline, and it is drawn on another
 /// ground in each of these places.
 #[test]
@@ -216,18 +200,13 @@ fn a_scrollbar_handle_can_be_seen_and_its_track_cannot() {
     }
 }
 
-/// The handles that resize the panels, the result and the docked Settings.
-fn handle(window: &Window, panel: &str) -> Rect {
-    window.ctx.read_response(egui::Id::new(panel).with("__resize")).unwrap_or_else(|| panic!("no handle on {panel}")).rect
-}
-
 #[test]
 fn a_split_handle_can_be_seen_before_it_is_pointed_at() {
     let (_dir, files) = pair();
     for (theme, _) in THEMES {
         for (size, placement, settings_open, handles) in [
-            (SMALL, ResultPlacement::Bottom, false, &["panels-compact", "result-bottom-compact"][..]),
-            (WIDE, ResultPlacement::Right, true, &["panels", "result-right", "settings"]),
+            (SMALL, ResultPlacement::Bottom, false, &["panels-building", "result-bottom"][..]),
+            (WIDE, ResultPlacement::Right, true, &["panels-building", "result-right", "settings"]),
         ] {
             let settings = Settings { theme, result_placement: placement, ..plain() };
             let mut window = open_sharp(size, settings, Launch { files: files.clone(), combine: true, ..Launch::default() });
@@ -259,7 +238,7 @@ fn a_split_handle_turns_blue_while_it_is_pointed_at_dragged_or_has_the_keyboard(
     let (_dir, files) = pair();
     let t = Tokens::dark();
     for (placement, panels) in [
-        (ResultPlacement::Bottom, &["panels", "result-bottom", "settings"][..]),
+        (ResultPlacement::Bottom, &["panels-building", "result-bottom", "settings"][..]),
         (ResultPlacement::Left, &["result-left"]),
         (ResultPlacement::Right, &["result-right"]),
     ] {
@@ -344,9 +323,9 @@ fn the_texts_of_a_row_share_a_line() {
             let texts = texts(&window);
             // One text of each row, and how many the row has at least.
             let rows: &[(&str, usize)] = if combine {
-                &[("Compare", 5), ("A", 7), ("Stop building", 5), ("Copy diff", 5), ("Copy", 4)]
+                &[("Compare", 5), ("A", 6), ("Stop building", 5), ("Copy diff", 4), ("Copy", 4)]
             } else {
-                &[("Compare", 5), ("A", 8), ("Swap", 5), ("Copy diff", 5)]
+                &[("Compare", 5), ("A", 6), ("Swap", 5), ("Copy diff", 4)]
             };
             for (one, least) in rows {
                 let middle = texts.iter().find(|text| text.says == *one).unwrap_or_else(|| panic!("no {one:?}")).row.center().y;

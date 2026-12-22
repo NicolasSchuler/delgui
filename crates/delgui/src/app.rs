@@ -157,17 +157,24 @@ pub(crate) const MAX_PANELS: usize = 6;
 /// Takes to remember. These are snapshots of a buffer that may be megabytes, so
 /// they are bounded twice; the Undo control goes quiet at the end of the history
 /// rather than silently doing nothing.
-/// How long a "Copied" or "Saved to …" confirmation stays up.
+/// How long a "Copied" or "Saved" confirmation stays up.
 const FLASH: Duration = Duration::from_secs(4);
 
-/// In a short Combine window, the source and result panels are both useful but
-/// neither may consume the entire operation the screen exists for: inspecting
-/// and taking a difference. These are outer panel sizes, including margins.
-const MIN_DIFF_OUTER_HEIGHT: f32 = 128.0;
-// Frame margins, one maximum-scale control row, its gap, and one complete
-// monospace row. Below this the result's Save/Copy actions are reduced to a
-// clipped sliver at the supported 720×480 / 20 pt combination.
-const MIN_RESULT_OUTER_HEIGHT: f32 = 128.0;
+/// The margins of the panels below the toolbar. The handle of the source panels runs
+/// down the middle of the gap under the cards, so either panel has one half of that gap.
+const HALF_GAP: i8 = 6;
+const SOURCES_MARGIN: Margin = Margin { left: 16, right: 16, top: 12, bottom: HALF_GAP };
+const STRIP_MARGIN: Margin = Margin { left: 16, right: 16, top: HALF_GAP, bottom: 10 };
+const RESULT_MARGIN: Margin = Margin::symmetric(16, 12);
+const DIFF_MARGIN: Margin = Margin { left: 16, right: 16, top: 0, bottom: 16 };
+/// The cards inside them: a source panel's with its header and its editor, and the diff's.
+const CARD_BORDER: f32 = 1.0;
+const CARD_HEADER_MARGIN: Margin = Margin::symmetric(10, 7);
+const CARD_EDITOR_MARGIN: Margin = Margin::same(4);
+const DIFF_PAD: Margin = Margin::symmetric(12, 10);
+/// What lies between a row of buttons and the text it belongs to, besides the usual gap.
+const BEFORE_DIFF: f32 = 4.0;
+const BEFORE_RESULT: f32 = 6.0;
 
 /// What the toolbar says when it has had to switch gitconfig inheritance off.
 /// A constant because switching it back on takes exactly this notice down.
@@ -376,7 +383,8 @@ struct ResultIdentityView {
     name: Option<String>,
     state: String,
     state_is_success: bool,
-    destination: Option<String>,
+    /// What the path is, and the path.
+    destination: Option<(&'static str, String)>,
     detail: Option<String>,
     flash: Option<String>,
 }
@@ -522,8 +530,14 @@ pub struct App {
     /// disappears. Restore on the following pass, after the old modal layer has
     /// been retired, rather than requesting an id egui cannot yet register.
     pending_modal_focus_restore: Option<(egui::Id, u64)>,
+    /// The source panels show their editors although a result is being built in a window
+    /// too short for that, because one of them is new or was cleared.
+    open_sources: bool,
+    /// How high the messages above the diff and the row for Find were when they were last
+    /// drawn. The window's height is shared out before they are.
+    above_diff: f32,
     /// A short confirmation next to the result's own controls -- "Copied",
-    /// "Saved to …". Not a banner: these answer a button that was just pressed,
+    /// "Saved". Not a banner: these answer a button that was just pressed,
     /// and a dismissible strip across the diff is too much furniture for that.
     flash: Option<(String, Instant)>,
     /// Separate from `flash` so "Diff copied" never appears in the result band.
@@ -733,6 +747,8 @@ impl App {
             reveal_pair: None,
             modal_focus: None,
             pending_modal_focus_restore: None,
+            open_sources: false,
+            above_diff: 0.0,
             flash: None,
             diff_flash: None,
             last_window_title: None,
@@ -1539,7 +1555,8 @@ impl App {
                         Instant::now(),
                     ));
                 } else {
-                    self.flash = Some((format!("Saved to {}", path.display()), Instant::now()));
+                    // The band says where, for as long as the result is there.
+                    self.flash = Some(("Saved".into(), Instant::now()));
                     let snapshot = self.panels[i].record_save(path);
                     if let Some(session) = &mut self.mergetool {
                         session.record_save(snapshot);
@@ -2237,6 +2254,12 @@ impl App {
         egui::FontId::new(self.preferences.settings.mono_pt, egui::FontFamily::Monospace)
     }
 
+    /// The height of a row of the diff. On the pixel grid, because every position in the
+    /// diff is a multiple of it -- see `render::row_height`.
+    fn diff_row(&self, ctx: &egui::Context) -> f32 {
+        render::row_height(self.preferences.settings.mono_pt * 1.36, ctx.pixels_per_point())
+    }
+
     // ---- drawing ---------------------------------------------------------
 
     fn toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -2248,7 +2271,9 @@ impl App {
                 && self.pair_not_text().is_none()
         };
         let busy = self.renders.in_flight().is_some();
-        let label = if busy { "Rendering…" } else { "Compare" };
+        const COMPARE: &str = "Compare";
+        const RENDERING: &str = "Rendering…";
+        let label = if busy { RENDERING } else { COMPARE };
         let can_add_panel = self.panels.len() < MAX_PANELS;
         let mut compare = false;
         let mut view_changed = false;
@@ -2268,16 +2293,16 @@ impl App {
         // bounded lane so the utility buttons retain room at 720 pt / 20 pt.
         let before = (self.preferences.settings.side_by_side, self.preferences.settings.line_numbers, self.preferences.settings.wrap);
         let opts = &mut self.preferences.settings;
-        let ui_pt = ui.style().text_styles[&TextStyle::Body].size;
-        let utility_reserve = 215.0 * (ui_pt / 13.0).clamp(1.0, 1.6);
-        let mode_width = (ui.available_width() - utility_reserve - ui.spacing().item_spacing.x)
-            .max(0.0);
-        let compare_reserve = 215.0 * (ui_pt / 20.0).clamp(0.65, 1.0);
+        const ADD_PANEL: &str = "+ Panel";
+        const SETTINGS: &str = "Settings";
+        const HELP: &str = "?";
+        // Measured, so that the last button ends where the cards below do, in any font.
+        let gap = ui.spacing().item_spacing.x;
+        let utility_width = [ADD_PANEL, SETTINGS, HELP].map(|label| ui::button_width(ui, label)).iter().sum::<f32>() + 2.0 * gap;
+        let mode_width = (ui.available_width() - utility_width - gap).max(0.0);
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), strip_height),
-            // Both halves are equally tall and center their own controls. The left
-            // one grows when a scrollbar appears below the modes, and centered on
-            // that the right one would sink.
+            // Both halves are equally tall and center their own controls.
             Layout::left_to_right(Align::Min),
             |ui| {
                 ui.allocate_ui_with_layout(
@@ -2288,19 +2313,20 @@ impl App {
                         // The mode rail is taller than an ordinary button.
                         // Center both controls within the reserved strip.
                         ui.horizontal_centered(|ui| {
-                            compare = ui::primary(
+                            compare = ui::primary_among(
                                 ui,
                                 &t,
                                 label,
+                                &[COMPARE, RENDERING],
                                 keys::compare_label(),
                                 ready && !busy,
                             );
                             ui.add_space(8.0);
+                            let rest = Vec2::new(ui.available_width(), strip_height);
                             egui::ScrollArea::horizontal()
                                 .id_salt("toolbar-modes")
-                                .max_width((mode_width - compare_reserve).max(0.0))
                                 .auto_shrink([false, true])
-                                .show(ui, |ui| {
+                                .show(&mut ui::lane(ui, rest), |ui| {
                                     ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
                                         node.set_role(ui::scroll_region_role());
                                         node.set_label("View modes");
@@ -2336,20 +2362,20 @@ impl App {
                     },
                 );
                 ui.allocate_ui_with_layout(
-                    Vec2::new(utility_reserve, strip_height),
+                    Vec2::new(utility_width, strip_height),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        if ui::ghost_enabled(ui, "+ Panel", can_add_panel)
+                        if ui::ghost_enabled(ui, ADD_PANEL, can_add_panel)
                             .on_disabled_hover_text(PANELS_FULL)
                             .clicked()
                         {
                             add_panel = true;
                         }
-                        let gear = ui::disclosure(ui, "Settings", self.show_settings);
+                        let gear = ui::disclosure(ui, SETTINGS, self.show_settings);
                         if gear.on_hover_text(keys::settings_hint()).clicked() {
                             toggle_settings = true;
                         }
-                        if ui::icon(ui, "?", "Help", None)
+                        if ui::icon(ui, HELP, "Help", None)
                             .on_hover_text(keys::help_hint())
                             .clicked()
                         {
@@ -2474,41 +2500,122 @@ const EDITOR_PAD: f32 = 6.0;
 /// below -- which is a bad thing for a diff tool to look like. The leftover
 /// becomes padding inside the card, where it is invisible.
 fn whole_rows(ui: &egui::Ui, pad: f32) -> f32 {
-    // epaint rounds each laid-out row to a physical pixel; the raw font
-    // metrics can be fractional (14.53 pt at the default 12.5 pt font).
-    let scale = ui.ctx().pixels_per_point();
-    let row = (ui.text_style_height(&TextStyle::Monospace) * scale).round() / scale;
+    let row = editor_row(ui);
     let rows = ((ui.available_height() - pad) / row).floor().max(1.0);
     pad + rows * row
 }
 
-fn panel_card_width(available: f32, count: usize) -> f32 {
-    let count = count.max(1) as f32;
-    ((available - 8.0 * (count - 1.0)) / count).max(280.0)
+/// What an editor with one line of text takes in a source card, below its header.
+fn one_line_editor(ui: &egui::Ui) -> f32 {
+    ui.spacing().item_spacing.y + CARD_EDITOR_MARGIN.sum().y + EDITOR_PAD + editor_row(ui)
 }
 
-/// How tall the input row starts out, given the height left under the toolbar.
-///
-/// A share rather than a constant. At a flat 260 a taller window gave every one
-/// of those pixels to the diff: at 1130 the panels still showed seven lines of a
-/// thirteen-line file while 230 of empty card sat under the diff. The split is
-/// draggable and eframe remembers it, so this only decides where it starts --
-/// but where it starts is what most people ever see.
-fn source_panel_sizes(available: f32) -> (f32, f32, f32) {
-    if available < 640.0 {
-        // The maximum is intentional. A split remembered from a tall window
-        // used to survive a resize to 720×480 and leave a bottom Result plus no
-        // central diff at all.
-        (130.0, 96.0, 130.0)
-    } else {
-        // Capped, because past a point the panels are just a text editor with a
-        // diff underneath, and the diff is the thing being read.
-        (
-            (available * 0.3).clamp(260.0, 420.0),
-            160.0,
-            f32::INFINITY,
-        )
+/// The height of one line of text in an editor.
+fn editor_row(ui: &egui::Ui) -> f32 {
+    // epaint rounds each laid-out row to a physical pixel; the raw font
+    // metrics can be fractional (14.53 pt at the default 12.5 pt font).
+    let scale = ui.ctx().pixels_per_point();
+    (ui.text_style_height(&TextStyle::Monospace) * scale).round() / scale
+}
+
+fn panel_card_width(available: f32, count: usize) -> f32 {
+    let count = count.max(1) as f32;
+    // Rounded down. egui puts widgets on a grid, and a third of a point too much
+    // is a scrollbar under cards that all fit.
+    ((available - 8.0 * (count - 1.0)) / count).floor().max(280.0)
+}
+
+/// How wide each of these texts may be so that all of them fit into `room`. One that
+/// needs less than its share leaves the rest to the others.
+fn fair_share(natural: &[f32], room: f32) -> f32 {
+    let mut natural = natural.to_vec();
+    natural.sort_by(f32::total_cmp);
+    let mut left = room;
+    for (i, width) in natural.iter().enumerate() {
+        let share = left / (natural.len() - i) as f32;
+        if *width > share {
+            return share.max(0.0);
+        }
+        left -= width;
     }
+    f32::INFINITY
+}
+
+/// A panel with a handle: how large it starts out, and how small and large the handle
+/// makes it. Its margins are included.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PanelSize {
+    start: f32,
+    min: f32,
+    max: f32,
+}
+
+/// The least height at which each part of the window is of use, margins included, in the
+/// fonts it is drawn in.
+#[derive(Clone, Copy, Debug)]
+struct Least {
+    /// The source cards with nothing but their headers.
+    headers: f32,
+    /// The same with one line of each text.
+    editors: f32,
+    /// One more line of them.
+    line: f32,
+    strip: f32,
+    /// A take button and one row of the difference it takes, with all that stands above.
+    diff: f32,
+    /// The result's buttons and one line of its text.
+    result: f32,
+}
+
+impl Least {
+    /// Measured on the window's own `Ui`, before any of these parts is drawn. `cards` is
+    /// how many source panels there are, `diff_row` the height of a row of the diff, and
+    /// `above_diff` that of the messages and of the row for Find.
+    fn of(ui: &egui::Ui, cards: usize, diff_row: f32, above_diff: f32) -> Self {
+        let (spacing, line) = (ui.spacing(), editor_row(ui));
+        let (button, gap) = (spacing.interact_size.y, spacing.item_spacing.y);
+        let row = ui::strip_height(ui);
+        let across = ui.available_width() - SOURCES_MARGIN.sum().x;
+        let cards_across = cards as f32 * (panel_card_width(across, cards) + spacing.item_spacing.x) - spacing.item_spacing.x;
+        let bar = if cards_across > across { spacing.scroll.allocated_width() } else { 0.0 };
+        let headers = SOURCES_MARGIN.sum().y + bar + 2.0 * CARD_BORDER + CARD_HEADER_MARGIN.sum().y + button;
+        Self {
+            headers,
+            editors: headers + one_line_editor(ui).ceil(),
+            line: line.ceil(),
+            strip: STRIP_MARGIN.sum().y + row,
+            diff: (above_diff + diff_view::least_height(ui, diff_row) + DIFF_MARGIN.sum().y).ceil(),
+            result: (RESULT_MARGIN.sum().y + row + gap + BEFORE_RESULT + EDITOR_PAD + line).ceil(),
+        }
+    }
+}
+
+/// How large the source panels are, given the size left under the toolbar.
+///
+/// Until there is a result this is a share and not a constant: at a flat 260 a taller
+/// window gave every one of its pixels to the diff, and the panels still showed seven
+/// lines of a thirteen-line file. It is capped, because past a point the panels are just
+/// a text editor with a diff underneath, and the diff is the thing being read.
+///
+/// While there is a result the texts come second. The diff shows both sides already, and
+/// the result has to go somewhere. In a short window only their headers stay, unless
+/// `open` asks for the editors.
+///
+/// Nothing here jumps. Every point a window gains is shared out, so a taller one never
+/// shows less of the diff.
+fn source_panel_sizes(available: f32, building: bool, open: bool, least: Least) -> PanelSize {
+    let beyond_short = (available - 640.0).max(0.0);
+    let two_lines = least.editors + least.line;
+    let start = if open {
+        two_lines
+    } else if building {
+        (least.headers + beyond_short).min(two_lines)
+    } else {
+        let half_gap = f32::from(HALF_GAP);
+        (130.0 - half_gap + beyond_short).min((available * 0.3).clamp(260.0, 420.0) - half_gap).max(least.editors)
+    };
+    let max = (available - least.strip - least.diff - if building { least.result } else { 0.0 }).max(least.headers);
+    PanelSize { start: start.min(max), min: least.headers, max }
 }
 
 fn effective_result_placement(width: f32, preferred: ResultPlacement) -> ResultPlacement {
@@ -2519,34 +2626,70 @@ fn effective_result_placement(width: f32, preferred: ResultPlacement) -> ResultP
     }
 }
 
-/// How big the result band starts out, given what is left under the pair strip.
+/// How large the result is, given the size left under the pair strip.
 ///
-/// The bottom placement is a share for the same reason the input row is, and it
-/// needs one more: this is the buffer being *authored*. At a flat 240 -- minus
-/// margins and its own header -- that was four or five visible lines while the
-/// diff above it kept four hundred pixels, which is not an editor either, just a
-/// less cramped one than a column in the panel row would have been.
-fn result_panel_sizes(available: f32, placement: ResultPlacement) -> (f32, f32, f32) {
+/// A third of it. The result is the text being written, so at a flat height it would be a
+/// slit in a tall window; but what is taken into it is read in the diff, which therefore
+/// gets the other two. The least it starts with, 128, is three lines.
+///
+/// A side already shows the whole result at once, and every pixel there is one delta does
+/// not get to lay the diff out in. So a side stops growing earlier and always leaves the
+/// diff 360.
+fn result_panel_sizes(available: Vec2, placement: ResultPlacement, least: Least) -> PanelSize {
     match placement {
         ResultPlacement::Bottom => {
-            // 45% of what is left, and note what "left" means: this is called
-            // after the toolbar, the input row and the pair strip have taken
-            // theirs, so on a default 860 window it is handed 504, not 860.
-            // A `< 640` compact branch here -- written as though the argument
-            // were the window height -- therefore matched *always*, which is
-            // why the band was stuck at the compact 128 and showed four lines
-            // of the buffer being authored on any screen.
-            let max = (available - MIN_DIFF_OUTER_HEIGHT)
-                .max(MIN_RESULT_OUTER_HEIGHT)
-                .min(available.max(0.0));
-            let default = (available * 0.45).clamp(128.0, 520.0).min(max);
-            // Never a floor above the default, or a short window is given a
-            // band there is no room for.
-            (default, default.min(150.0), max)
+            let max = (available.y - least.diff).max(least.result).min(available.y.max(0.0));
+            let start = (available.y / 3.0).clamp(least.result.max(128.0), 520.0).min(max);
+            PanelSize { start, min: least.result.min(start), max }
         }
-        // A side already shows the whole result at once, and every pixel here
-        // is one delta does not get to lay the diff out in.
-        ResultPlacement::Left | ResultPlacement::Right => (440.0, 260.0, f32::INFINITY),
+        ResultPlacement::Left | ResultPlacement::Right => {
+            let max = (available.x - 360.0).max(240.0);
+            PanelSize { start: (available.x * 0.32).clamp(240.0, 440.0).min(max), min: 240.0, max }
+        }
+    }
+}
+
+/// Show a panel at the share of `available` that someone dragged its handle to, and at
+/// the size it starts out with until then.
+///
+/// egui remembers the size a panel was last drawn at, whether anyone chose it or a small
+/// window had no more to give, and asks for a default only once. A window made small and
+/// large again would keep the split of the small one. So egui is made to forget in every
+/// frame, and what it keeps for the next start is a share, which suits any window. A plain
+/// `f32`, because egui finds a value again by its type, and a type of this crate becomes
+/// another one with every version.
+fn show_split(
+    ui: &mut egui::Ui,
+    id: &'static str,
+    panel: egui::Panel,
+    available: f32,
+    size: PanelSize,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    let share_id = egui::Id::new(id).with("share");
+    // The id egui registers a panel's handle under.
+    let held = ui.ctx().read_response(egui::Id::new(id).with("__resize"))
+        .is_some_and(|handle| handle.dragged() || handle.drag_stopped());
+    let share = ui.data_mut(|data| {
+        if !held {
+            data.remove::<egui::containers::panel::PanelState>(egui::Id::new(id));
+        }
+        data.get_persisted::<f32>(share_id)
+    });
+    let before = ui.available_size();
+    panel
+        .resizable(true)
+        .show_separator_line(false)
+        // In whole points. Between them, texts and the buttons beside them would be
+        // rounded to different pixels.
+        .default_size(share.map_or(size.start, |share| share * available).round())
+        .min_size(size.min)
+        .max_size(size.max)
+        .show(ui, add);
+    if held {
+        // It lies along one edge, so it takes from one side of the rest only.
+        let taken = (before - ui.available_size()).max_elem();
+        ui.data_mut(|data| data.insert_persisted(share_id, taken / available));
     }
 }
 
@@ -2711,97 +2854,60 @@ impl eframe::App for App {
                 .show(ui, |ui| self.settings_drawer(ui));
         }
 
-        let compact_height = ui.available_height() < 640.0;
-        let (source_default, source_min, source_max) =
-            source_panel_sizes(ui.available_height());
-        // Compact and regular splits have distinct ids. Otherwise clamping a
-        // remembered tall split for a tiled window also overwrites the user's
-        // preferred split when the window is widened again.
-        let source_panel_id = if compact_height {
-            "panels-compact"
-        } else {
-            "panels"
-        };
-        // The handle runs down the middle of the gap between the cards and the
-        // strip below them, so either panel has one half of that gap.
-        const HALF_GAP: i8 = 6;
-        split_panels.push(source_panel_id);
-        egui::Panel::top(source_panel_id)
-            .resizable(true)
-            .default_size(source_default - f32::from(HALF_GAP))
-            .min_size(source_min - f32::from(HALF_GAP))
-            .max_size(source_max - f32::from(HALF_GAP))
-            .show_separator_line(false)
-            .frame(
-                Frame::new()
-                    .fill(t.surface)
-                    .inner_margin(Margin { left: 16, right: 16, top: 12, bottom: HALF_GAP }),
-            )
-            .show(ui, |ui| self.panel_row(ui, ctx));
+        let building = self.result_panel().is_some();
+        // An empty panel that was just added or cleared has nothing but its editor to offer.
+        let wants_editor = self.focus_panel.is_some_and(|i| !self.panels[i].result && self.panels[i].is_empty());
+        self.open_sources = building && (self.open_sources || wants_editor);
+        let cards = self.panels.len() - usize::from(building);
+        let least = Least::of(ui, cards, self.diff_row(ctx), self.above_diff);
+        // An id for each state. A split dragged for reading both texts is not the one
+        // wanted while a third is written.
+        let sources = if building { "panels-building" } else { "panels" };
+        let available = ui.available_height();
+        split_panels.push(sources);
+        show_split(
+            ui,
+            sources,
+            egui::Panel::top(sources).frame(Frame::new().fill(t.surface).inner_margin(SOURCES_MARGIN)),
+            available,
+            source_panel_sizes(available, building, self.open_sources, least),
+            |ui| self.panel_row(ui, ctx),
+        );
 
         egui::Panel::top("pair")
             .show_separator_line(false)
-            .frame(Frame::new().fill(t.surface).inner_margin(Margin {
-                left: 16,
-                right: 16,
-                top: HALF_GAP,
-                bottom: 10,
-            }))
+            .frame(Frame::new().fill(t.surface).inner_margin(STRIP_MARGIN))
             .show(ui, |ui| self.pair_strip(ui, ctx));
 
         // The inputs stay across the top; the result takes a whole edge of what is
         // left, so the buffer being authored is never a sixth of the panel row.
         // Added after the top panels and before the diff, so a side placement
         // reaches from the pair strip to the bottom of the window.
-        if self.result_panel().is_some() {
-            // An id per placement, not one shared: egui remembers a panel's size
-            // against its id, and a height dragged at the bottom is not a width
-            // at the side.
-            let placement =
-                effective_result_placement(ui.available_width(), self.preferences.settings.result_placement);
-            let (result_default, result_min, result_max) =
-                result_panel_sizes(ui.available_height(), placement);
-            let panel = match placement {
+        if building {
+            let available = ui.available_size();
+            let placement = effective_result_placement(available.x, self.preferences.settings.result_placement);
+            // An id per placement, not one shared: a split is remembered under its
+            // id, and a share of the height is not one of the width.
+            let (id, panel, available_along) = match placement {
                 // Costs the diff no width, which matters: delta lays out against
                 // a column count, and side by side is the widest thing here.
-                ResultPlacement::Bottom => {
-                    let id = if compact_height {
-                        "result-bottom-compact"
-                    } else {
-                        "result-bottom"
-                    };
-                    split_panels.push(id);
-                    egui::Panel::bottom(id).default_size(result_default)
-                }
-                ResultPlacement::Left => {
-                    split_panels.push("result-left");
-                    egui::Panel::left("result-left").default_size(result_default)
-                }
-                ResultPlacement::Right => {
-                    split_panels.push("result-right");
-                    egui::Panel::right("result-right").default_size(result_default)
-                }
+                ResultPlacement::Bottom => ("result-bottom", egui::Panel::bottom("result-bottom"), available.y),
+                ResultPlacement::Left => ("result-left", egui::Panel::left("result-left"), available.x),
+                ResultPlacement::Right => ("result-right", egui::Panel::right("result-right"), available.x),
             };
-            panel
-                .resizable(true)
-                .show_separator_line(false)
-                .min_size(result_min)
-                .max_size(result_max)
-                .frame(
-                    Frame::new()
-                        .fill(t.surface_raised)
-                        .inner_margin(Margin::symmetric(16, 12)),
-                )
-                .show(ui, |ui| self.result_band(ui, ctx));
+            split_panels.push(id);
+            show_split(
+                ui,
+                id,
+                panel.frame(Frame::new().fill(t.surface_raised).inner_margin(RESULT_MARGIN)),
+                available_along,
+                result_panel_sizes(available, placement, least),
+                |ui| self.result_band(ui, ctx),
+            );
         }
 
         egui::CentralPanel::no_frame()
-            .frame(Frame::new().fill(t.surface).inner_margin(Margin {
-                left: 16,
-                right: 16,
-                top: 0,
-                bottom: 16,
-            }))
+            .frame(Frame::new().fill(t.surface).inner_margin(DIFF_MARGIN))
             .show(ui, |ui| self.diff_area(ui, ctx, glyph));
         for panel in split_panels {
             ui::split_handle(ui, panel);

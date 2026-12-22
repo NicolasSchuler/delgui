@@ -2,11 +2,6 @@
 
 use super::*;
 
-/// The height of the row with Previous, Next and Copy diff.
-fn navigation_height(ui: &egui::Ui) -> f32 {
-    ui.spacing().interact_size.y.max(ui.text_style_height(&TextStyle::Body) + 12.0)
-}
-
 /// What stands beside the counter when changed lines end before their text does,
 /// and what to do about it. A change behind the cut is nowhere else on screen.
 fn cut_lines_note(count: usize, side_by_side: bool, wrap: bool) -> (String, &'static str) {
@@ -27,6 +22,14 @@ fn cut_lines_note(count: usize, side_by_side: bool, wrap: bool) -> (String, &'st
         (false, _) => "A line this long is not drawn to its end. Copy diff has all of it.",
     };
     (note, advice)
+}
+
+/// What the diff needs at least: the row with Previous and Next, a take button, one `row`
+/// of the difference it takes, and the scrollbar under a line too long for the view.
+pub(super) fn least_height(ui: &egui::Ui, row: f32) -> f32 {
+    ui::strip_height(ui) + ui.spacing().item_spacing.y + BEFORE_DIFF
+        + 2.0 * CARD_BORDER + DIFF_PAD.sum().y
+        + estimated_hunk_control_height(ui) + row + ui.spacing().scroll.allocated_width()
 }
 
 impl App {
@@ -129,17 +132,16 @@ impl App {
         const ROWS_UNDER_A_MESSAGE: f32 = 3.0;
         // Both of the strip's margins and the gap below it, then the navigation
         // row with its gaps, then both margins of the card.
-        let chrome = 16.0 + 8.0 + navigation_height(ui) + 12.0 + 20.0;
+        let chrome = 16.0 + 8.0 + ui::strip_height(ui) + 12.0 + 20.0;
         let spare = ui.available_height() - chrome - ROWS_UNDER_A_MESSAGE * line_height;
         let row = ui.text_style_height(&TextStyle::Body);
         let mut messages = self.current_messages();
-        let alone = messages.len() == 1;
         messages.retain(|message| match message.about {
             // Without rows there is nothing to put it above: the card says it.
             About::Comparison => self.shown_diff().is_some_and(|cached| !cached.is_blank()),
-            // The result band says as much. So this gives way to any other
-            // message, and to a diff that would otherwise not be in view.
-            About::Merge => message.tone != Tone::Info || message.remedy.is_some() || (alone && spare >= row),
+            // The result band says where the result goes and that it is not saved.
+            // Only what comes after a save is news here.
+            About::Merge => message.tone != Tone::Info || message.remedy.is_some(),
             _ => true,
         });
         let banners: Vec<_> = messages.iter().map(|message| ui::Banner {
@@ -163,11 +165,12 @@ impl App {
 
     pub(super) fn diff_area(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, glyph: f32) {
         let t = ui::tokens(ui);
-        // The scrollbar floats, so the only width the diff loses is this pad --
-        // which has to be counted, since the column count is what delta laid out
-        // against and a mismatch shows up as a ragged right edge.
-        const PAD: f32 = 12.0;
-        let cols = (((ui.available_width() - 2.0 * PAD) / glyph).floor() as usize).clamp(20, 1000);
+        let card = ui::card(&t, t.surface_sunken, false).inner_margin(DIFF_PAD);
+        // What delta lays out to has to be what is in view. So the card's margins and its
+        // border come off, and the scrollbar whether there is one or not: egui makes room
+        // for it only once the diff is too long, and the number of columns would change then.
+        let taken = card.total_margin().sum().x + ui.spacing().scroll.allocated_width();
+        let cols = (((ui.available_width() - taken) / glyph).floor() as usize).clamp(20, 1000);
         let opening = !std::mem::replace(&mut self.measured, true);
         if cols != self.columns {
             self.columns = cols;
@@ -175,12 +178,17 @@ impl App {
             self.pending_resize = (!opening).then_some(self.now);
         }
 
+        // Where the other parts of the window have nothing left to give, a message or the row
+        // for Find takes the place of Previous and Next. Without a take button and a row of
+        // its difference there would be nothing to walk through.
+        let has_room_for_navigation = ui.available_height() >= self.above_diff + least_height(ui, self.diff_row(ctx));
+        let top = ui.cursor().top();
+
         let font = self.mono_font();
         let palette = Palette::from_tokens(&t);
-        // On the pixel grid, because every position in the diff is a multiple
-        // of it -- see `render::row_height`.
-        let line_height = render::row_height(self.preferences.settings.mono_pt * 1.36, ctx.pixels_per_point());
+        let line_height = self.diff_row(ctx);
         self.message_strip(ui, ctx, &t, line_height);
+        let mut above_diff = ui.cursor().top() - top;
         let control_height = self
             .hunk_control_height
             .unwrap_or_else(|| estimated_hunk_control_height(ui));
@@ -234,16 +242,39 @@ impl App {
             let side_by_side = self.preferences.settings.side_by_side;
             let cut = self.shown_diff().map_or(0, |c| c.fit.cut);
             let cut = (cut > 0).then(|| cut_lines_note(cut, side_by_side, self.preferences.settings.wrap));
-            egui::containers::Sides::new()
-                .shrink_left()
-                .height(navigation_height(ui))
-                .show(
+            const PREVIOUS: &str = "Previous difference";
+            const NEXT: &str = "Next difference";
+            const COPY: &str = "Copy diff";
+            const ONE_COLUMN: &str = "Show in one column";
+            let small_width = |text: &str| ui::text_width(ui, ui::small(text));
+            let digits = hunk_count.to_string().len();
+            let count_width = ('0'..='9')
+                .map(|digit| digit.to_string().repeat(digits))
+                .map(|count| small_width(&format!("{count} of {count}")))
+                .fold(0.0, f32::max);
+            // The least important thing in this row, so it is left out where the buttons would
+            // have to be scrolled to.
+            let columns = format!("{} columns", self.columns);
+            let mut wanted = vec![ui::button_width(ui, COPY), small_width(&columns)];
+            if hunk_count > 0 {
+                wanted.extend([ui::button_width(ui, PREVIOUS), count_width, ui::button_width(ui, NEXT)]);
+            }
+            let cut_note = cut.as_ref().map(|(note, _)| note);
+            wanted.extend([joined.as_ref(), cut_note, ignoring.as_ref()].into_iter().flatten().map(|note| small_width(note)));
+            if cut.is_some() && side_by_side {
+                wanted.push(ui::button_width(ui, ONE_COLUMN));
+            }
+            let gaps = ui.spacing().item_spacing.x * wanted.len() as f32;
+            let has_room_for_columns = wanted.iter().sum::<f32>() + gaps <= ui.available_width();
+            if has_room_for_navigation {
+                egui::containers::Sides::new().shrink_left().height(ui::strip_height(ui)).show(
                     ui,
                     |ui| {
+                        let row = Vec2::new(ui.available_width(), ui::strip_height(ui));
                         egui::ScrollArea::horizontal()
                             .id_salt("diff-navigation")
                             .auto_shrink([false, true])
-                            .show(ui, |ui| {
+                            .show(&mut ui::lane(ui, row), |ui| {
                                 ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
                                     node.set_role(ui::scroll_region_role());
                                     node.set_label("Difference navigation");
@@ -254,11 +285,7 @@ impl App {
                                         // difference these wrapped to the same one, so they were
                                         // full-strength controls that visibly did nothing.
                                         let walkable = hunk_count > 1;
-                                        let previous = ui::ghost_enabled(
-                                            ui,
-                                            "Previous difference",
-                                            walkable,
-                                        )
+                                        let previous = ui::ghost_enabled(ui, PREVIOUS, walkable)
                                         .on_disabled_hover_text(&unwalkable);
                                         if previous.gained_focus() {
                                             previous.scroll_to_me(Some(Align::Center));
@@ -266,13 +293,19 @@ impl App {
                                         if previous.clicked() {
                                             move_hunk = -1;
                                         }
-                                        let count = ui.label(
-                                            ui::small(format!(
-                                                "{} of {}",
-                                                hunk_cursor.min(hunk_count - 1) + 1,
-                                                hunk_count
-                                            ))
-                                            .color(t.text_muted),
+                                        // As wide as its widest text, or Next would
+                                        // move away under the pointer that walks along.
+                                        let count = ui.add_sized(
+                                            [count_width, ui.spacing().interact_size.y],
+                                            egui::Label::new(
+                                                ui::small(format!(
+                                                    "{} of {}",
+                                                    hunk_cursor.min(hunk_count - 1) + 1,
+                                                    hunk_count
+                                                ))
+                                                .color(t.text_muted),
+                                            )
+                                            .extend(),
                                         );
                                         let current = hunk_cursor.min(hunk_count - 1);
                                         let position = self.renders.cache.get(&self.shown)
@@ -284,7 +317,7 @@ impl App {
                                             node.set_live(egui::accesskit::Live::Polite);
                                             node.set_label(format!("Difference {} of {}: {}", current + 1, hunk_count, position));
                                         });
-                                        let next = ui::ghost_enabled(ui, "Next difference", walkable)
+                                        let next = ui::ghost_enabled(ui, NEXT, walkable)
                                             .on_disabled_hover_text(&unwalkable);
                                         if next.gained_focus() {
                                             next.scroll_to_me(Some(Align::Center));
@@ -302,7 +335,7 @@ impl App {
                                     if let Some((note, advice)) = &cut {
                                         ui.label(ui::small(note).color(t.warning)).on_hover_text(*advice);
                                         if side_by_side {
-                                            let button = ui::ghost(ui, "Show in one column").on_hover_text(*advice);
+                                            let button = ui::ghost(ui, ONE_COLUMN).on_hover_text(*advice);
                                             if button.gained_focus() {
                                                 button.scroll_to_me(Some(Align::Center));
                                             }
@@ -318,16 +351,7 @@ impl App {
                             });
                     },
                     |ui| {
-                    // Beside the diff, which is the only thing it describes --
-                    // it used to sit in the toolbar between the view modes and
-                    // the actions, where it was shown even with both panels
-                    // empty and nothing laid out to any width at all.
-                    ui.label(ui::micro(ui, format!("{} cols", self.columns)).color(t.text_muted))
-                        .on_hover_text(
-                            "delta lays out against a column count, so the window's width is \
-                             translated back into columns and the diff re-rendered on resize.",
-                        );
-                    if ui::ghost_enabled(ui, "Copy diff", fresh)
+                    if ui::ghost_enabled(ui, COPY, fresh)
                         .on_hover_text("Copy the unified diff with panel names and signed lines.")
                         .on_disabled_hover_text(
                             "Re-render the current panels before copying this diff.",
@@ -336,16 +360,27 @@ impl App {
                     {
                         copy = true;
                     }
+                    // Beside the diff, which is the only thing it describes. In the
+                    // toolbar it would be shown even with both panels empty and
+                    // nothing laid out to any width at all.
+                    if has_room_for_columns {
+                        ui.label(ui::small(&columns).color(t.text_muted)).on_hover_text(format!(
+                            "The diff is {} characters wide. That follows the width of the window and the size of the diff font.",
+                            self.columns,
+                        ));
+                    }
                     if copied_status || copy {
                         ui::status(ui, "Diff copied", t.success);
                         ctx.request_repaint_after(FLASH);
                     }
                     },
                 );
+            }
             if copy && let Some(text) = self.clipboard_diff() {
                 ctx.copy_text(text);
                 self.diff_flash = Some(Instant::now());
             }
+            let top = ui.cursor().top();
             if self.show_find {
                 let scope = prepared.render_key.context;
                 let can_expand = !self.merging() && self.preferences.settings.context != Context::Whole;
@@ -468,14 +503,21 @@ impl App {
             if close_find {
                 self.show_find = false;
             }
-            ui.add_space(4.0);
+            above_diff += ui.cursor().top() - top;
+            ui.add_space(BEFORE_DIFF);
+        }
+        // The other parts were given their height for what stood here the last time. If it is
+        // something else now, all of them are drawn again.
+        if (above_diff - self.above_diff).abs() >= 1.0 {
+            self.above_diff = above_diff;
+            ctx.request_discard("what stands above the diff has changed");
+            ctx.request_repaint();
         }
 
         let restore = self.navigation.restore_offset.take();
         let failure = self.renders.failure(&self.current_key()).map(str::to_owned);
         let mut copy_empty = false;
-        ui::card(&t, t.surface_sunken, false)
-            .inner_margin(Margin::symmetric(PAD as i8, 10))
+        card
             .show(ui, |ui| {
                 ui.set_min_height(ui.available_height());
                 match self.shown_diff() {
@@ -489,6 +531,9 @@ impl App {
                             // candidate keeps a pixel position into a different
                             // document.
                             .id_salt((self.panels[self.reference].id(), self.panels[self.shown].id()))
+                            // As low as the card is. By default it takes 64 points, and in a
+                            // small window its scrollbar would be out of sight.
+                            .min_scrolled_height(0.0)
                             .auto_shrink([false, false]);
                         if let Some(y) = restore {
                             area = area.vertical_scroll_offset(y);

@@ -36,7 +36,7 @@ def load(path):
 4. Replace A with `{"retries": 3, "mode": "safe"}` and B with `{"retries": 5, "mode": "safe"}`. Both chips should read `json`, and only the digit should be marked as changed.
 5. Replace A with a script that begins with `#!/bin/sh` on its first line and `echo one` on its second, and B with the same script saying `echo two`. Both chips should read `sh`.
 6. Use B's **⋯ → Open…** to load `examples/config_after.rs`, confirming the replacement if asked. B's chip should read `rs`, and its tooltip should now say the language comes from the file's name. Paste the contents of `examples/config_before.rs` into A, whose chip should also read `rs`, this time sniffed. The diff should be highlighted as Rust.
-7. Click B's chip and type `txt`. The menu explains that typing a language overrides the file name. The Rust colouring should disappear. Choose **Detect automatically** and check that it returns.
+7. Click B's chip and type `txt`. The menu says that the language was taken from the file's name. The Rust colouring should disappear. Choose **Detect automatically** and check that it returns.
 8. Choose **Swap** in the pair strip. The same two inputs should now read in the other direction, still highlighted as Rust. Close the window and choose **Discard and quit**.
 
 **Evidence to keep.** Record the chip text after each paste and capture one highlighted and one prose comparison. Note any paste where the chip named a language you would not have chosen, with the pasted text.
