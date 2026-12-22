@@ -433,7 +433,7 @@ fn panel_update_frame_cost() {
     let ctx = egui::Context::default();
     let empty = frames(&ctx, || {});
     let delta = Delta::discover().unwrap();
-    let lookup = frames(&ctx, || assert!(!delta.try_languages().unwrap().is_empty()));
+    let lookup = frames(&ctx, || assert!(!delta.languages().unwrap().is_empty()));
     eprintln!("median empty pass {empty:?}, synchronous language lookup {lookup:?}");
     for size in [50_000, MAX_PANEL_BYTES] {
         let line = format!("{}\n", "a".repeat(99));

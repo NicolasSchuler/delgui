@@ -88,9 +88,9 @@ impl Comparison {
 
 /// Run one Git diff and draw that same patch with delta.
 ///
-/// [`Mode::Read`] supports file paths and buffers. To offer edits in
-/// [`Mode::Merge`], supply two [`Input::Buffer`] snapshots. A missing mapping
-/// leaves the displayed rows and the original patch available to the caller.
+/// Edits offered in [`Mode::Merge`] apply to the two snapshots in the
+/// [`Input`]s. A missing mapping leaves the displayed rows and the original patch
+/// available to the caller.
 ///
 /// # Errors
 ///
@@ -194,7 +194,7 @@ impl From<DeltaError> for HunksError {
 ///
 /// - [`HunksError::Git`] with the error from [`Delta::diff_cancellable`].
 /// - [`HunksError::Unverified`] if [`merge::verify`] refuses the ranges, as it
-///   must for a file path or for a buffer that is not UTF-8.
+///   must for a buffer that is not UTF-8.
 pub fn exact_hunks(
     delta: &Delta,
     left: &Input,
@@ -209,7 +209,7 @@ pub fn exact_hunks(
 
 fn verified(left: &Input, right: &Input, hunks: &[Hunk]) -> bool {
     fn text(input: &Input) -> Option<&str> {
-        std::str::from_utf8(input.as_bytes()?).ok()
+        std::str::from_utf8(input.as_bytes()).ok()
     }
     text(left).zip(text(right)).is_some_and(|(base, candidate)| merge::verify(base, candidate, hunks))
 }

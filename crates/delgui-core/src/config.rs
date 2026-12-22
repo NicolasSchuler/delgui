@@ -2,15 +2,16 @@
 //!
 //! delta reads `[delta]` from `$HOME/.gitconfig` and, when run inside a repo,
 //! from that repo's `.git/config`; it also honours `DELTA_FEATURES`. It does
-//! *not* honour `GIT_CONFIG_GLOBAL`. We ask `git` rather than parsing the files
-//! ourselves so include directives, conditional includes and precedence all
-//! behave the way delta will see them.
+//! *not* honour `GIT_CONFIG_GLOBAL` or the other variables that point Git at
+//! different files. We ask `git` rather than parsing the files ourselves so
+//! include directives, conditional includes and precedence all behave the way
+//! delta will see them, and take those variables away from it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::delta::{DeltaError, clear_config_overrides, map_run_error};
+use crate::delta::{DeltaError, clear_config_overrides, git, map_run_error};
 use crate::process::{PROCESS_LIMITS, ProcessLimits, run_simple_command};
 
 /// delta options as git reported them, from option name to raw value.
@@ -52,7 +53,7 @@ const BUILTIN_FEATURES: &[&str] = &[
 
 /// The `[delta]` configuration git reports, split the way delta reads it.
 ///
-/// Built by [`try_discover`]. delta still reads the gitconfig itself whenever it
+/// Built by [`discover`]. delta still reads the gitconfig itself whenever it
 /// is inherited; this copy exists so the app can show where the settings came
 /// from, offer the feature presets, and work out whether a toolbar choice
 /// contradicts them.
@@ -60,7 +61,7 @@ const BUILTIN_FEATURES: &[&str] = &[
 pub struct DeltaConfig {
     /// Plain `[delta]` entries, keyed without the `delta.` prefix.
     pub settings: Settings,
-    /// Named presets from `[delta "name"]` sections.
+    /// Named presets from `[delta "name"]` sections. A name can contain dots.
     pub features: BTreeMap<String, Settings>,
     /// Features delta will activate on its own, from `delta.features` and then
     /// `DELTA_FEATURES`.
@@ -181,14 +182,7 @@ fn parse_bool(value: &str) -> Option<bool> {
     }
 }
 
-/// Ask Git what delta would see, returning an empty configuration on failure.
-///
-/// Use [`try_discover`] when saved preferences depend on this answer.
-pub fn discover(cwd: Option<&Path>) -> DeltaConfig {
-    try_discover(cwd).unwrap_or_default()
-}
-
-/// Read delta settings from Git and apply `DELTA_FEATURES` once.
+/// Ask Git what delta would see, and apply `DELTA_FEATURES` once.
 ///
 /// The working directory determines whether a repository's local settings
 /// are visible. A successful lookup can return an empty configuration.
@@ -197,10 +191,17 @@ pub fn discover(cwd: Option<&Path>) -> DeltaConfig {
 ///
 /// Returns [`DeltaError`] if Git cannot read its configuration, fails to
 /// start or exceeds [`PROCESS_LIMITS`].
-pub fn try_discover(cwd: Option<&Path>) -> Result<DeltaConfig, DeltaError> {
-    let mut cmd = Command::new("git");
+pub fn discover(cwd: Option<&Path>) -> Result<DeltaConfig, DeltaError> {
+    let mut cmd = Command::new(git());
     cmd.args(["config", "--show-origin", "--get-regexp", r"^delta\."]);
     clear_config_overrides(&mut cmd);
+    // Git follows these to other files and delta does not (research.md §4). A
+    // preset found that way could be ticked and would do nothing.
+    for name in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG", "GIT_DIR"] {
+        cmd.env_remove(name);
+    }
+    // The one system-wide file delta reads. Homebrew's Git has another.
+    cmd.env("GIT_CONFIG_SYSTEM", "/etc/gitconfig");
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -263,8 +264,9 @@ fn parse_git_output(text: &str) -> DeltaConfig {
         };
 
         // `delta.side-by-side` is a setting; `delta.mypreset.line-numbers` is an
-        // entry inside the named feature `mypreset`.
-        match rest.split_once('.') {
+        // entry inside the named feature `mypreset`. The last dot separates them:
+        // a name such as `my.preset` can hold dots, an option cannot.
+        match rest.rsplit_once('.') {
             Some((feature, option)) => {
                 cfg.features
                     .entry(feature.to_string())

@@ -91,7 +91,7 @@ impl Languages {
             let delta = delta.clone();
             let ctx = ctx.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(delta.try_languages());
+                let _ = tx.send(delta.languages());
                 ctx.request_repaint();
             });
             *self = Self::Loading(rx);
@@ -194,8 +194,8 @@ impl Preferences {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(Catalogs {
-                themes: delta.try_syntax_themes(),
-                config: config::try_discover(None),
+                themes: delta.syntax_themes(),
+                config: config::discover(None),
             });
             ctx.request_repaint();
         });

@@ -316,21 +316,24 @@ Each save locks, rereads and atomically replaces the file, keeping preferences t
 
 | tool | version |
 | --- | --- |
-| `delta` | 0.18 or newer, on `PATH` |
-| `git` | on `PATH` with named pipe support (Git 2.42 or newer) |
+| `delta` | 0.18 or newer |
+| `git` | named pipe support (Git 2.42 or newer) |
 
-delgui looks both up on `PATH` when it starts. There is no setting or environment variable for another location and no bundled copy, and delgui never substitutes a renderer of its own. Git is needed because delgui runs `git diff` itself before every render. See [install.md](install.md#install-delta) to install delta, and [why a copy started from Finder may not find it](install.md#start-delgui-from-a-terminal-on-macos).
+delgui looks for both on `PATH` when it starts. An app started from Finder or the Dock gets a shorter `PATH` than your terminal, so delgui then looks for a missing program in these folders, in this order: `/opt/homebrew/bin`, `/usr/local/bin`, `/home/linuxbrew/.linuxbrew/bin`, `/opt/local/bin`, `~/.cargo/bin`, `~/.local/bin`. A program on `PATH` is used even if it is too old. The one exception is Apple's `/usr/bin/git`: if it is older than 2.42 or does not run, a Git from these folders takes its place.
+
+There is no setting or environment variable for another location and no bundled copy, and delgui never substitutes a renderer of its own. Git is needed because delgui runs `git diff` itself before every render. See [install.md](install.md#install-delta) to install delta, and [what to do if it is in another folder](install.md#start-delgui-from-a-terminal-on-macos).
 
 If either is missing or unsupported, delgui prints why to stderr and exits 1. Started without a terminal, it shows the same message in a dialog.
 
 | condition | what happens |
 | --- | --- |
-| `delta` is not on `PATH` | delgui names two ways to install it, `brew install git-delta` and `cargo install git-delta`, and exits. |
-| delta is older than the version above | delgui names the version it found and exits. |
+| `delta` is neither on `PATH` nor in the folders above | delgui names two ways to install it, `brew install git-delta` and `cargo install git-delta`, and exits. |
+| delta is older than the version above | delgui names the version it found and where, and exits. |
 | `delta --version` prints something delgui cannot read | delgui exits. |
 | delta refuses the patch | Reported in a banner; the previous diff stays on screen. |
-| `git` is not on `PATH` | delgui says so and exits. Every comparison runs `git diff` first, so Git is required, not optional. |
-| `git` fails | Fatal at startup if Git cannot read panel buffers; reported in a banner during a render or discovery. |
+| `git` is neither on `PATH` nor in the folders above | delgui says so and exits. Every comparison runs `git diff` first, so Git is required, not optional. |
+| Git cannot read panel buffers and is older than the version above | delgui names the version it found and where, and exits. |
+| `git` fails | delgui compares two short texts when it starts. If that fails, it quotes Git's complaint and exits. A later failure is reported in a banner. |
 | delta or Git takes longer than its [timeout](#limits) | The render is stopped and reported, suggesting Changes only or smaller inputs. |
 | delta or Git produces more output than its [cap](#limits) | Reported, rather than read into memory. |
 | the panels change while a render runs | Nothing is reported: that render is abandoned, and a render of the panels as they are now takes its place. |
@@ -358,7 +361,7 @@ You do not need this to use delgui. It records what delgui passes to Git and del
 In a dark window with default settings, the pipeline has this shape.
 
 ```text
-git --no-pager diff --no-index --no-color --no-ext-diff --no-textconv --unified=3 -- A B \
+git --no-pager diff --no-index --no-color --no-ext-diff --no-textconv --text -O/dev/null --unified=3 -- A B \
   | delta --paging=never --width=120 --file-style=omit --side-by-side --line-numbers \
           --wrap-max-lines=8 --hunk-header-style=line-number \
           --hunk-header-decoration-style=none --hunk-label=␟ --dark --word-diff-regex=. \
@@ -369,9 +372,11 @@ A and B reach Git through pipes (`/dev/fd/N`). delgui pipes the patch to delta a
 
 | argument | why |
 | --- | --- |
-| `--no-pager diff --no-index` | Two paths that are not in a repository. |
+| `--no-pager diff --no-index` | Two texts that belong to no repository. Git runs in `/`, so a `.gitattributes` or a damaged `.git/config` where you started delgui neither changes nor stops a comparison. |
 | `--no-color` | Colour would arrive inside the text about to be parsed. Git suppresses it off a terminal, but `color.diff = always` overrides that. |
 | `--no-ext-diff` `--no-textconv` | Never run a configured helper against private panel content. |
+| `--text` | Show the lines that differ even if your attributes file calls every file binary, or the text has a NUL character in it. |
+| `-O/dev/null` | Two texts have no order. Without this, Git stops when it cannot find the file that `diff.orderFile` names. |
 | `--unified=3` | The Show setting: 0 for Changes only, 3 for Some context, and 4000000 for Whole file, which covers any file the panel size limit admits. |
 | `--inter-hunk-context=0` | Keeps separate changes independently selectable in Changes only and while building a result. |
 | `--ignore-space-change`, `--ignore-all-space`, `--ignore-blank-lines`, `--ignore-cr-at-eol`, `--ignore-matching-lines=PATTERN` | The Differences settings, each only when on. They reach Git's diff step and never delta. The pattern is one argument, so a leading dash stays part of it. |
@@ -417,10 +422,12 @@ Applied to both Git and delta on every render.
 | --- | --- |
 | `COLORTERM` | **Set to `truecolor`, always.** A GUI process inherits none, and without it delta silently drops from 24-bit to 256 colours — invisible until you compare with your terminal. |
 | `TERM` | Set to `xterm-256color` only when unset. |
+| `GIT_DIR`, `GIT_WORK_TREE`, `GIT_ATTR_SOURCE` | Removed for Git, which compares outside every repository. `git difftool` sets the first two. |
+| `GIT_TRACE` and every variable that starts with it | Removed unless it names a file by its full path. Git would write the trace where delgui reads error messages. |
 | `GIT_DIFF_OPTS` | Removed so the selected number of context lines takes effect. |
 | `GIT_EXTERNAL_DIFF` | Removed, always. |
 | `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*`, `GIT_CONFIG_VALUE_*` | Removed, always, so the launching environment cannot inject config into a diff of private content. |
-| `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM` | Set to `/dev/null`, `/dev/null` and `1` only when gitconfig inheritance is off. delta ignores `GIT_CONFIG_GLOBAL`, but the diff step honours it. |
+| `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM` | Set to `/dev/null`, `/dev/null` and `1` only when gitconfig inheritance is off. delta ignores `GIT_CONFIG_GLOBAL`, but the diff step honours it. The list of presets comes from the files that delta reads, whatever these three say. |
 | `DELTA_FEATURES` | Read when discovering your configuration — a leading `+` appends to `delta.features`, otherwise it replaces. Removed from child processes after discovery so it cannot override your selection. |
 
 delgui has no environment variable of its own: the `DELGUI_` variables in its source are read only by its tests.

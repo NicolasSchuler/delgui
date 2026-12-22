@@ -145,7 +145,7 @@ impl Panel {
 
     /// The worker must compare these bytes even if a bound file changes on disk.
     pub(super) fn snapshot(&self) -> Input {
-        Input::Buffer(self.text.as_bytes().to_vec())
+        Input::new(self.text.as_bytes())
     }
 
     pub(super) fn replace(&mut self, text: String) {

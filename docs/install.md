@@ -11,7 +11,7 @@ Then [check your installation](#check-that-it-works).
 
 You need macOS or Linux, **delta 0.18 or newer** and **Git 2.42 or newer** with
 [named pipe support](https://github.com/git/git/blob/master/Documentation/RelNotes/2.42.0.adoc).
-delgui looks for both programs on your `PATH`. Check what your terminal finds.
+delgui uses the ones on your `PATH`. Check what your terminal finds.
 
 ```sh
 delta --version
@@ -20,6 +20,7 @@ git --version
 
 Git compares the text even outside a repository. delgui checks that Git can
 read two test buffers at startup. Some distributions backport the necessary Git fix.
+On macOS, delgui uses a Git from Homebrew or MacPorts if Apple’s own is too old.
 delgui uses Unix pipes and process groups, so there is no Windows build.
 
 ### Install delta

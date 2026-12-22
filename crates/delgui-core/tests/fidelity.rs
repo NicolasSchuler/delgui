@@ -9,6 +9,7 @@ use delgui_core::comparison::{HunkUnavailable, Mode, compare};
 use delgui_core::delta::{
     Appearance, Cancel, Delta, DeltaError, Granularity, Input, Options, Whitespace,
 };
+use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::sync::OnceLock;
@@ -26,10 +27,7 @@ fn delta() -> &'static Delta {
 }
 
 fn buffers() -> (Input, Input) {
-    (
-        Input::Buffer(LEFT.as_bytes().to_vec()),
-        Input::Buffer(RIGHT.as_bytes().to_vec()),
-    )
+    (Input::new(LEFT), Input::new(RIGHT))
 }
 
 /// Runs independent subprocess-heavy cases across a bounded worker pool so a
@@ -62,6 +60,8 @@ fn all_modes() -> Vec<(&'static str, Options)> {
     let base = || Options {
         inherit_gitconfig: false,
         default_language: Some("rs".into()),
+        // delta's own default, stated because `BAT_THEME` can name another.
+        syntax_theme: Some("Monokai Extended".into()),
         ..Options::default()
     };
     vec![
@@ -169,11 +169,19 @@ fn render_delta_two_file(
         cmd.current_dir(dir);
     }
     if !opts.inherit_gitconfig {
-        cmd.env_remove("DELTA_FEATURES");
         cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
         cmd.env("GIT_CONFIG_SYSTEM", "/dev/null");
         cmd.env("GIT_CONFIG_NOSYSTEM", "1");
     }
+    // The Git that delta starts here hears everything the owned step shuts out:
+    // variables, and attributes that call a file binary.
+    for name in ["DELTA_FEATURES", "GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF", "GIT_CONFIG_PARAMETERS"] {
+        cmd.env_remove(name);
+    }
+    cmd.env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "core.attributesFile")
+        .env("GIT_CONFIG_VALUE_0", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1");
     let out = cmd.output().expect("spawn delta two-file mode");
     assert!(
         matches!(out.status.code(), Some(0 | 1)),
@@ -189,14 +197,14 @@ fn render_delta_two_file(
 /// `@@` hunk header in cyan (`\x1b[36m...\x1b[m`), whereas `Delta::diff`
 /// deliberately passes `--no-color`. Under `--color-only` and `--raw`, delta
 /// passes those lines through untouched, so strip only those Git header
-/// wrappers there.
+/// wrappers there. The `index` line goes altogether: Git writes it for files,
+/// not for pipes.
 fn normalize_passthrough_git_headers(rendered: &[u8]) -> String {
     String::from_utf8_lossy(rendered)
         .lines()
         .map(|line| {
             if let Some(rest) = line.strip_prefix("\x1b[1m").and_then(|s| s.strip_suffix("\x1b[m"))
                 && (rest.starts_with("diff --git ")
-                    || rest.starts_with("index ")
                     || rest.starts_with("--- ")
                     || rest.starts_with("+++ "))
             {
@@ -210,8 +218,18 @@ fn normalize_passthrough_git_headers(rendered: &[u8]) -> String {
                 line
             }
         })
+        .filter(|line| !line.trim_start_matches("\x1b[1m").starts_with("index "))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// `patch` as Git writes it for two files, in place of the pipes that carried
+/// the text. delta shows the names in some modes, as links for example.
+fn between_files(patch: Vec<u8>, left: &str, right: &str) -> Vec<u8> {
+    let patch = String::from_utf8(patch).unwrap();
+    let input = |prefix: &str| patch.lines().find_map(|line| line.strip_prefix(prefix)).expect("a named input");
+    let (old, new) = (input("--- "), input("+++ "));
+    patch.replace(old, &format!("a/{left}")).replace(new, &format!("b/{right}")).into_bytes()
 }
 
 /// The frontend runs the `git diff --no-index` step itself for every render,
@@ -226,21 +244,22 @@ fn normalize_passthrough_git_headers(rendered: &[u8]) -> String {
 #[test]
 fn patch_path_matches_two_file_mode() {
     let d = delta();
-    let modes = all_modes();
     let dir = unique_test_dir("patch-modes");
     std::fs::create_dir_all(&dir).unwrap();
-    let (pl, pr) = (dir.join("left"), dir.join("right"));
-    std::fs::write(&pl, LEFT).unwrap();
-    std::fs::write(&pr, RIGHT).unwrap();
+    std::fs::write(dir.join("left"), LEFT).unwrap();
+    std::fs::write(dir.join("right"), RIGHT).unwrap();
+    let mut modes = all_modes();
+    for (_, opts) in &mut modes {
+        opts.working_dir = Some(dir.clone());
+    }
     let expected_diff_args = modes[0].1.git_diff_args();
     let expected_working_dir = modes[0].1.working_dir.clone();
-    let patch = d
-        .diff(&Input::Path(pl.clone()), &Input::Path(pr.clone()), &modes[0].1)
-        .expect("diff");
+    let (left, right) = buffers();
+    let patch = between_files(d.diff(&left, &right, &modes[0].1).expect("diff"), "left", "right");
     par_for_each(&modes, |&(name, ref opts)| {
         assert_eq!(opts.git_diff_args(), expected_diff_args, "mode {name:?} changed git_diff_args");
         assert_eq!(opts.working_dir, expected_working_dir, "mode {name:?} changed working_dir");
-        let direct = render_delta_two_file(d, &pl, &pr, opts);
+        let direct = render_delta_two_file(d, "left".as_ref(), "right".as_ref(), opts);
         let piped = d.render_patch(&patch, opts).expect("render patch");
         if matches!(name, "color-only" | "raw") {
             assert_eq!(
@@ -259,37 +278,33 @@ fn patch_path_matches_two_file_mode() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// The same, for the inputs that reach delta as real paths -- where delta infers
-/// the syntax from the filename rather than from `--default-language`, and does
-/// it from a `+++ b/…` header on the piped path instead of from argv.
+/// A panel and the same bytes on disk must look alike, since file-vs-paste is the
+/// headline use case. In a terminal delta infers the syntax from the file's name.
+/// A panel reaches it without one, so delgui states the language instead.
 #[test]
-fn patch_path_matches_two_file_mode_for_files_too() {
+fn a_stated_language_draws_what_delta_infers_from_a_file_name() {
     let d = delta();
-    let dir = unique_test_dir("patch-path");
+    let dir = unique_test_dir("file-name");
     std::fs::create_dir_all(&dir).unwrap();
     let (pl, pr) = (dir.join("l.rs"), dir.join("r.rs"));
     std::fs::write(&pl, LEFT).unwrap();
     std::fs::write(&pr, RIGHT).unwrap();
-    let opts = Options {
+    let inferred = Options {
         inherit_gitconfig: false,
+        syntax_theme: Some("Monokai Extended".into()),
         ..Options::default()
     };
-    let direct = render_delta_two_file(d, &pl, &pr, &opts);
-    let patch = d
-        .diff(&Input::Path(pl), &Input::Path(pr), &opts)
-        .expect("diff");
-    let piped = d.render_patch(&patch, &opts).expect("render patch");
+    let direct = render_delta_two_file(d, &pl, &pr, &inferred);
     std::fs::remove_dir_all(&dir).ok();
 
-    assert!(
-        direct.windows(5).any(|w| w == b"38;2;"),
-        "the fixture stopped being syntax-highlighted, so this proves nothing",
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&direct),
-        String::from_utf8_lossy(&piped),
-        "owning the diff step changed the rendering of file-backed panels",
-    );
+    let (left, right) = buffers();
+    let draw = |language: Option<&str>| {
+        let opts = Options { default_language: language.map(String::from), ..inferred.clone() };
+        String::from_utf8(d.render(&left, &right, &opts).expect("render")).unwrap()
+    };
+    let direct = String::from_utf8(direct).unwrap();
+    assert_eq!(draw(Some("rs")), direct);
+    assert_ne!(draw(None), direct, "the fixture is not highlighted, so this proves nothing");
 }
 
 /// The one thing every comparable tool offers that delta's two-file mode cannot:
@@ -299,8 +314,8 @@ fn patch_path_matches_two_file_mode_for_files_too() {
 #[test]
 fn whitespace_can_be_ignored_because_the_diff_step_is_ours() {
     let d = delta();
-    let left = Input::Buffer("fn main() {\n    let s = 1;\n}\n".into());
-    let right = Input::Buffer("fn main() {\n\tlet   s   =   1;\n}\n".into());
+    let left = Input::new("fn main() {\n    let s = 1;\n}\n");
+    let right = Input::new("fn main() {\n\tlet   s   =   1;\n}\n");
     let exact = Options {
         inherit_gitconfig: false,
         default_language: Some("rs".into()),
@@ -332,8 +347,8 @@ fn whitespace_can_be_ignored_because_the_diff_step_is_ours() {
 #[test]
 fn lines_matching_a_pattern_are_not_differences() {
     let d = delta();
-    let left = Input::Buffer("build 4919\nreal change\n".into());
-    let right = Input::Buffer("build 5820\nreal change\n".into());
+    let left = Input::new("build 4919\nreal change\n");
+    let right = Input::new("build 5820\nreal change\n");
     let opts = Options {
         inherit_gitconfig: false,
         ignore_matching: Some("^build ".into()),
@@ -344,8 +359,8 @@ fn lines_matching_a_pattern_are_not_differences() {
         "the only changed line matched the pattern",
     );
 
-    let left = Input::Buffer("build 4919\nreal change\n".into());
-    let right = Input::Buffer("build 5820\nreal change, edited\n".into());
+    let left = Input::new("build 4919\nreal change\n");
+    let right = Input::new("build 5820\nreal change, edited\n");
     assert!(
         !d.diff(&left, &right, &opts).expect("diff").is_empty(),
         "a change that is not all pattern is still a difference",
@@ -381,8 +396,8 @@ fn emphasized(rendered: &[u8]) -> Vec<String> {
 #[test]
 fn granularity_narrows_what_is_emphasized() {
     let d = delta();
-    let left = Input::Buffer("fn main() {\n    let greeting = \"hi\";\n}\n".into());
-    let right = Input::Buffer("fn main() {\n    let greeting = \"hello\";\n}\n".into());
+    let left = Input::new("fn main() {\n    let greeting = \"hi\";\n}\n");
+    let right = Input::new("fn main() {\n    let greeting = \"hello\";\n}\n");
     let base = Options {
         inherit_gitconfig: false,
         default_language: Some("rs".into()),
@@ -450,8 +465,8 @@ fn parser_understands_every_escape_delta_emits() {
 #[test]
 fn wrapping_reveals_both_comparison_operators_in_a_narrow_diff() {
     let prefix = "allow_dispatch = order.is_paid and address.is_verified and warehouse.has_stock and carrier.is_available and order.total_eur ";
-    let left = Input::Buffer(format!("{prefix}> 100\n").into_bytes());
-    let right = Input::Buffer(format!("{prefix}>= 100\n").into_bytes());
+    let left = Input::new(format!("{prefix}> 100\n"));
+    let right = Input::new(format!("{prefix}>= 100\n"));
     let d = delta();
     let mut opts = Options {
         width: 60,
@@ -476,9 +491,9 @@ fn wrapping_reveals_both_comparison_operators_in_a_narrow_diff() {
 #[test]
 fn default_wrapping_renders_long_minified_lines_within_the_budget() {
     let payload = "abcde".repeat(46_200);
-    let input = |value| Input::Buffer(format!(
+    let input = |value| Input::new(format!(
         "{{\"payload\":\"{payload}\",\"value\":{value}}}\n"
-    ).into_bytes());
+    ));
     let opts = Options {
         width: 60,
         side_by_side: true,
@@ -496,7 +511,7 @@ fn default_wrapping_renders_long_minified_lines_within_the_budget() {
 #[test]
 fn listed_language_extensions_control_real_pasted_text_highlighting() {
     let d = delta();
-    let known = d.languages();
+    let known = d.languages().unwrap();
     for extension in ["rs", "py", "json", "txt", "md", "http", "ipynb"] {
         assert!(known.iter().any(|language| language == extension), "{extension} is missing");
     }
@@ -514,8 +529,8 @@ fn listed_language_extensions_control_real_pasted_text_highlighting() {
     };
     let diff = |left: &str, right: &str| {
         d.diff(
-            &Input::Buffer(left.as_bytes().to_vec()),
-            &Input::Buffer(right.as_bytes().to_vec()),
+            &Input::new(left),
+            &Input::new(right),
             &base,
         )
         .expect("diff for language override")
@@ -638,36 +653,6 @@ fn end_of_line_background_fill_is_captured() {
     assert!(
         filled > 0,
         "expected some lines to carry an EL background fill"
-    );
-}
-
-/// A pasted buffer and the same bytes on disk must render identically, since
-/// file-vs-paste is the headline use case.
-#[test]
-fn buffer_and_path_inputs_agree() {
-    let d = delta();
-    let dir = std::env::temp_dir().join(format!("delgui-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let (pl, pr) = (dir.join("l.rs"), dir.join("r.rs"));
-    std::fs::write(&pl, LEFT).unwrap();
-    std::fs::write(&pr, RIGHT).unwrap();
-
-    let opts = Options {
-        inherit_gitconfig: false,
-        default_language: Some("rs".into()),
-        ..Options::default()
-    };
-    let from_paths = d
-        .render(&Input::Path(pl), &Input::Path(pr), &opts)
-        .expect("render");
-    let (bl, br) = buffers();
-    let from_buffers = d.render(&bl, &br, &opts).expect("render");
-
-    std::fs::remove_dir_all(&dir).ok();
-    assert_eq!(
-        String::from_utf8_lossy(&from_paths),
-        String::from_utf8_lossy(&from_buffers),
-        "pasted text rendered differently from the identical file on disk"
     );
 }
 
@@ -821,22 +806,67 @@ fn partial_stdout_does_not_hide_a_delta_failure() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// Git exits 1 for two texts that differ, and also when it cannot get at one of
+/// them. Then there is no patch, and that must not look like two equal texts.
+#[test]
+fn a_git_that_cannot_read_its_inputs_is_an_error_and_not_an_empty_diff() {
+    const CHILD: &str = "DELGUI_TEST_UNREADABLE_INPUT";
+    if std::env::var_os(CHILD).is_some() {
+        let (left, right) = buffers();
+        let answer = delta().diff(&left, &right, &Options::default());
+        assert!(matches!(&answer, Err(DeltaError::GitRefused { code: Some(1 | 128), message })
+            if message.contains("Could not access")), "{answer:?}");
+        return;
+    }
+    for status in [1, 128] {
+        let script = format!("for input; do :; done\necho \"error: Could not access '$input'\" >&2\nexit {status}\n");
+        run_alone_with_git("a_git_that_cannot_read_its_inputs_is_an_error_and_not_an_empty_diff", CHILD, &script);
+    }
+}
+
+/// The output of a child that left part of its input unread looks complete. It
+/// says nothing about the rest of the panels.
+#[test]
+fn a_program_that_stops_reading_is_an_error_and_not_a_short_diff() {
+    const CHILD: &str = "DELGUI_TEST_STOPS_READING";
+    if std::env::var_os(CHILD).is_some() {
+        let side = |letter: &str| Input::new(letter.repeat(1_000_000));
+        let answer = delta().diff(&side("a"), &side("b"), &Options::default());
+        assert!(matches!(answer, Err(DeltaError::Io(_))), "{answer:?}");
+        return;
+    }
+    run_alone_with_git("a_program_that_stops_reading_is_an_error_and_not_a_short_diff", CHILD,
+        "printf -- '--- a\\n+++ b\\n@@ -1 +1 @@\\n-a\\n+b\\n'\nexit 1\n");
+
+    let dir = unique_test_dir("stops-reading");
+    std::fs::create_dir_all(&dir).unwrap();
+    let short = dir.join("delta");
+    write_executable(&short, "#!/bin/sh\necho 'only the start'\n");
+    let d = Delta { path: short, version: (0, 19, 2), version_string: "delta test".into() };
+    let answer = d.render_patch(&vec![b'x'; 1_000_000], &Options::default());
+    assert!(matches!(answer, Err(DeltaError::Io(_))), "{answer:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_nonempty_patch_cannot_become_equal_when_delta_omits_rows_or_markers() {
     let dir = unique_test_dir("missing-render");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("delta");
     let d = Delta { path, version: (0, 19, 2), version_string: "delta test".into() };
-    let (left, right) = buffers();
-    for (output, expected) in [
-        ("", HunkUnavailable::NoRows),
-        ("unmarked text", HunkUnavailable::Unmapped),
+    let (left, right) = (Input::new("a\n"), Input::new("b\n"));
+    let opts = Options { hunk_headers: false, ..Options::default() };
+    for (output, drawn, expected) in [
+        ("", "", HunkUnavailable::NoRows),
+        ("unmarked text", "unmarked text", HunkUnavailable::Unmapped),
+        // The mark of the difference, without a row that belongs to it.
+        ("a header\\n␟", "a header", HunkUnavailable::Unmapped),
     ] {
         write_executable(&d.path, &format!("#!/bin/sh\ncat >/dev/null\nprintf '{output}'\n"));
-        let result = compare(&d, &left, &right, &Options::default(), Mode::Merge, &Cancel::default()).unwrap();
+        let result = compare(&d, &left, &right, &opts, Mode::Merge, &Cancel::default()).unwrap();
         assert!(!result.is_equal());
         assert_eq!(result.hunks, Err(expected));
-        assert_eq!(result.lines.iter().map(ansi::Line::plain_text).collect::<String>(), output);
+        assert_eq!(result.lines.iter().map(ansi::Line::plain_text).collect::<String>(), drawn);
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -848,19 +878,18 @@ fn catalogs_distinguish_failure_from_empty_and_can_be_retried() {
     let path = dir.join("delta");
     let d = Delta { path, version: (0, 19, 2), version_string: "delta test".into() };
     write_executable(&d.path, "#!/bin/sh\necho 'unavailable' >&2\nexit 2\n");
-    assert!(matches!(d.try_languages(), Err(DeltaError::Refused { code: Some(2), .. })));
-    assert!(matches!(d.try_syntax_themes(), Err(DeltaError::Refused { code: Some(2), .. })));
-    assert!(d.languages().is_empty() && d.syntax_themes().is_empty());
+    assert!(matches!(d.languages(), Err(DeltaError::Refused { code: Some(2), .. })));
+    assert!(matches!(d.syntax_themes(), Err(DeltaError::Refused { code: Some(2), .. })));
 
     write_executable(&d.path, "#!/bin/sh\necho 'malformed'\n");
-    assert!(d.try_languages().is_err() && d.try_syntax_themes().is_err());
+    assert!(d.languages().is_err() && d.syntax_themes().is_err());
     write_executable(&d.path, "#!/bin/sh\nexit 0\n");
-    assert!(d.try_languages().unwrap().is_empty());
-    assert!(d.try_syntax_themes().unwrap().is_empty());
+    assert!(d.languages().unwrap().is_empty());
+    assert!(d.syntax_themes().unwrap().is_empty());
 
     write_executable(&d.path, "#!/bin/sh\nexec delta \"$@\"\n");
-    assert!(d.try_languages().unwrap().iter().any(|ext| ext == "rs"));
-    assert!(!d.try_syntax_themes().unwrap().is_empty());
+    assert!(d.languages().unwrap().iter().any(|ext| ext == "rs"));
+    assert!(!d.syntax_themes().unwrap().is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -868,7 +897,7 @@ fn catalogs_distinguish_failure_from_empty_and_can_be_retried() {
 fn git_configuration_can_be_retried_after_a_read_failure() {
     const CHILD: &str = "DELGUI_TEST_CONFIG_RETRY";
     if let Ok(case) = std::env::var(CHILD) {
-        let config = delgui_core::config::try_discover(None);
+        let config = delgui_core::config::discover(None);
         match case.as_str() {
             "empty" => assert!(config.unwrap().is_empty()),
             "broken" => assert!(matches!(config, Err(DeltaError::GitRefused { .. }))),
@@ -891,13 +920,158 @@ fn git_configuration_can_be_retried_after_a_read_failure() {
             .args(["--exact", "git_configuration_can_be_retried_after_a_read_failure"])
             .current_dir(&dir)
             .env(CHILD, case)
-            .env("GIT_CONFIG_GLOBAL", &path)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", &dir)
+            .env("XDG_CONFIG_HOME", &dir)
             .env_remove("DELTA_FEATURES")
+            // Git writes its trace where it complains, but a trace is no complaint.
+            .env("GIT_TRACE", "1")
             .status()
             .unwrap();
         assert!(status.success(), "{case}");
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Git reads more files than delta does. A preset that only Git finds could be
+/// ticked and would change nothing.
+#[test]
+fn the_listed_presets_are_those_that_delta_reads() {
+    const CHILD: &str = "DELGUI_TEST_PRESET";
+    if let Ok(expected) = std::env::var(CHILD) {
+        let config = delgui_core::config::discover(None).unwrap();
+        let listed = config.selectable_features().contains(&"my.preset".to_owned());
+        assert_eq!(listed, expected == "listed");
+        let (left, right) = buffers();
+        let draw = |features: Vec<String>| {
+            delta().render(&left, &right, &Options { features, ..Options::default() }).unwrap()
+        };
+        assert_eq!(draw(vec!["my.preset".into()]) != draw(Vec::new()), listed, "delta disagrees");
+        return;
+    }
+
+    let dir = unique_test_dir("presets");
+    for (file, variable, expected) in [
+        ("home/.gitconfig", None, "listed"),
+        ("home/.config/git/config", None, "listed"),
+        ("repo/.git/config", None, "listed"),
+        ("other", Some("GIT_CONFIG_GLOBAL"), "not listed"),
+        ("other", Some("GIT_CONFIG_SYSTEM"), "not listed"),
+        ("other", Some("GIT_CONFIG"), "not listed"),
+        ("elsewhere/.git/config", Some("GIT_DIR"), "not listed"),
+    ] {
+        for repository in ["repo", "elsewhere"] {
+            init_repository(&dir.join(repository));
+        }
+        std::fs::create_dir_all(dir.join("home/.config/git")).unwrap();
+        // Git needs what `init` wrote there, so this goes after it.
+        let mut config = std::fs::OpenOptions::new().append(true).create(true).open(dir.join(file)).unwrap();
+        config.write_all(b"[delta \"my.preset\"]\nside-by-side = true\n").unwrap();
+        run_alone("the_listed_presets_are_those_that_delta_reads", CHILD, |test| {
+            test.current_dir(dir.join("repo")).env(CHILD, expected).env("HOME", dir.join("home"));
+            for name in ["XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "DELTA_FEATURES"] {
+                test.env_remove(name);
+            }
+            if let Some(variable) = variable {
+                let file = dir.join(file);
+                test.env(variable, if variable == "GIT_DIR" { file.parent().unwrap() } else { &file });
+            }
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Two panels belong to no repository. A file in the folder delgui was started
+/// in, or one for all repositories, must neither turn them into "Binary files
+/// differ" nor stop delgui from starting.
+#[test]
+fn no_repository_or_attributes_file_changes_or_stops_a_comparison() {
+    const CHILD: &str = "DELGUI_TEST_LAUNCH_FOLDER";
+    if std::env::var_os(CHILD).is_some() {
+        delgui_core::delta::require_git().expect("delgui starts in this folder");
+        for inherit_gitconfig in [false, true] {
+            for nul in ["", "\0"] {
+                let side = |mark: &str| {
+                    let line = |i| if [2, 17].contains(&i) { format!("{mark}{nul}\n") } else { format!("line {i}\n") };
+                    Input::new((0..20).map(line).collect::<String>())
+                };
+                let opts = Options { inherit_gitconfig, ..Options::default() };
+                let changed = |mode| {
+                    let diff = compare(delta(), &side("old"), &side("new"), &opts, mode, &Cancel::default())
+                        .expect("a comparison");
+                    diff.hunks.expect("differences to step through and take").into_iter()
+                        .map(|(hunk, _)| (hunk.old, hunk.new)).collect::<Vec<_>>()
+                };
+                assert_eq!(changed(Mode::Read), [(0..6, 0..6), (14..20, 14..20)], "{inherit_gitconfig} {nul:?}");
+                assert_eq!(changed(Mode::Merge), [(2..3, 2..3), (17..18, 17..18)], "{inherit_gitconfig} {nul:?}");
+            }
+        }
+        return;
+    }
+
+    let cases = [
+        ("repo/.gitattributes", "* binary\n"),
+        ("repo/.gitattributes", "* -diff\n"),
+        ("repo/.git/config", "[broken\n"),
+        ("repo/.git/config", "[diff]\norderFile = not-there\n"),
+        ("repo/.git/config", "[diff]\ninterHunkContext = 20\n"),
+        ("repo/.git", "gitdir: /not/there/.git/worktrees/repo\n"),
+        ("home/.config/git/attributes", "* binary\n"),
+        ("home/.gitconfig", "[diff]\norderFile = not-there\n"),
+    ];
+    par_for_each(&cases.into_iter().enumerate().collect::<Vec<_>>(), |&(i, (file, text))| {
+        let dir = unique_test_dir(&format!("launch-folder-{i}"));
+        std::fs::create_dir_all(dir.join("home/.config/git")).unwrap();
+        std::fs::create_dir_all(dir.join("repo")).unwrap();
+        if file != "repo/.git" {
+            init_repository(&dir.join("repo"));
+        }
+        std::fs::write(dir.join(file), text).unwrap();
+        // `git difftool` starts delgui with these two, and they name the repository
+        // wherever Git runs.
+        for from_git in [false, true] {
+            eprintln!("{file} with {text:?}, started by Git: {from_git}");
+            run_alone("no_repository_or_attributes_file_changes_or_stops_a_comparison", CHILD, |test| {
+                test.current_dir(dir.join("repo")).env("HOME", dir.join("home"));
+                for name in ["XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"] {
+                    test.env_remove(name);
+                }
+                if from_git {
+                    test.env("GIT_DIR", dir.join("repo/.git")).env("GIT_WORK_TREE", ".");
+                }
+            });
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    });
+}
+
+/// An app started from the Dock gets a `PATH` without Homebrew's or Cargo's
+/// folder. Each step has to find its program all the same: the check at start-up,
+/// the presets, the diff and the rendering.
+#[test]
+fn every_step_finds_tools_that_are_installed_but_not_on_path() {
+    const CHILD: &str = "DELGUI_TEST_SHORT_PATH";
+    if std::env::var_os(CHILD).is_some() {
+        delgui_core::delta::require_git().unwrap();
+        assert_eq!(delgui_core::config::discover(None).unwrap().active, ["review"]);
+        let (left, right) = buffers();
+        assert!(!delta().render(&left, &right, &Options::default()).unwrap().is_empty());
+        return;
+    }
+
+    let dir = unique_test_dir("short-path");
+    let on_path = |name: &str| {
+        let folders = std::env::var_os("PATH").unwrap();
+        std::env::split_paths(&folders).map(|folder| folder.join(name)).find(|program| program.is_file()).unwrap()
+    };
+    for (folder, program) in [(".local/bin", "git"), (".cargo/bin", "delta")] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+        std::os::unix::fs::symlink(on_path(program), dir.join(folder).join(program)).unwrap();
+    }
+    std::fs::write(dir.join(".gitconfig"), "[delta]\nfeatures = review\n").unwrap();
+    run_alone("every_step_finds_tools_that_are_installed_but_not_on_path", CHILD, |test| {
+        test.env("HOME", &dir).env("PATH", dir.join("nothing")).current_dir(&dir);
+        test.env_remove("DELTA_FEATURES").env_remove("XDG_CONFIG_HOME");
+    });
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -955,32 +1129,14 @@ fn hostile_external_diff_environment_is_ignored() {
     std::fs::remove_dir_all(dir).ok();
 }
 
-#[test]
-fn path_operands_remain_files_even_when_they_look_like_options() {
-    let dir = unique_test_dir("path-operands");
-    std::fs::create_dir_all(&dir).unwrap();
-    let opts = Options {
-        working_dir: Some(dir.clone()),
-        inherit_gitconfig: false,
-        ..Options::default()
-    };
-    for (left, right) in [("--version", "--help"), ("--", "-"), ("-a", "-u3")] {
-        std::fs::write(dir.join(left), "before\n").unwrap();
-        std::fs::write(dir.join(right), "after\n").unwrap();
-        let patch = delta().diff(&Input::Path(left.into()), &Input::Path(right.into()), &opts).unwrap();
-        assert!(String::from_utf8_lossy(&patch).contains("-before\n+after\n"), "{left} and {right}");
-    }
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
 /// Check the actual patch, not just the presence of `--unified=0`. Git honours
 /// `GIT_DIFF_OPTS` even with an explicit context and can join changes via config.
 #[test]
 fn tight_context_keeps_changes_separate_under_inherited_git_settings() {
     const CHILD: &str = "DELGUI_TEST_TIGHT_CONTEXT";
     if std::env::var_os(CHILD).is_some() {
-        let left = Input::Buffer(b"a\n1\n2\n3\nb\n".to_vec());
-        let right = Input::Buffer(b"c\n1\n2\n3\nd\n".to_vec());
+        let left = Input::new("a\n1\n2\n3\nb\n");
+        let right = Input::new("c\n1\n2\n3\nd\n");
         for pin_hunk_structure in [false, true] {
             let opts = Options { context: 0, pin_hunk_structure, ..Options::default() };
             let patch = delta().diff(&left, &right, &opts).unwrap();
@@ -1014,7 +1170,7 @@ fn tight_context_keeps_changes_separate_under_inherited_git_settings() {
 fn feature_environment_is_applied_once() {
     const CHILD: &str = "DELGUI_TEST_FEATURE_ENVIRONMENT";
     if std::env::var_os(CHILD).is_some() {
-        let config = delgui_core::config::discover(None);
+        let config = delgui_core::config::discover(None).unwrap();
         if std::env::var("DELTA_FEATURES").unwrap().starts_with('+') {
             assert_eq!(config.active, ["line-numbers", "side-by-side"]);
         } else {
@@ -1049,8 +1205,6 @@ fn feature_environment_is_applied_once() {
             .env(CHILD, "1")
             .env("HOME", &dir)
             .env("XDG_CONFIG_HOME", &dir)
-            .env_remove("GIT_CONFIG_GLOBAL")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_COUNT", "1")
             .env("GIT_CONFIG_KEY_0", "delta.features")
             .env("GIT_CONFIG_VALUE_0", "hidden")
@@ -1067,7 +1221,7 @@ fn feature_environment_is_applied_once() {
 #[test]
 fn identical_inputs_render_nothing_and_succeed() {
     let d = delta();
-    let same = || Input::Buffer(LEFT.as_bytes().to_vec());
+    let same = || Input::new(LEFT);
     let opts = Options {
         inherit_gitconfig: false,
         ..Options::default()
@@ -1184,8 +1338,8 @@ fn a_cancelled_render_stops_promptly_and_leaks_nothing() {
         });
         let started = Instant::now();
         let (l, r) = (
-            Input::Buffer(left.clone().into_bytes()),
-            Input::Buffer(right.clone().into_bytes()),
+            Input::new(left.clone()),
+            Input::new(right.clone()),
         );
         let result = d
             .diff_cancellable(&l, &r, &opts, &cancel)
@@ -1245,6 +1399,43 @@ fn run_descriptor_check_in_subprocess(test: &str) -> bool {
     true
 }
 
+/// Runs the test called `name` again in a process of its own, with `child` set so
+/// that it takes its other branch. Environment and working folder belong to a
+/// whole process, so a test cannot change them for itself.
+fn run_alone(name: &str, child: &str, prepare: impl FnOnce(&mut Command)) {
+    let mut test = Command::new(std::env::current_exe().unwrap());
+    test.args(["--exact", name]).env(child, "1");
+    prepare(&mut test);
+    let output = test.output().unwrap();
+    // The runner prints a failed assertion here too, and calls it a success if
+    // the name fits no test.
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(report.contains(" 1 passed"), "{report}{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// [`run_alone`] with a shell script in place of Git.
+fn run_alone_with_git(name: &str, child: &str, script: &str) {
+    let dir = unique_test_dir("stand-in-git");
+    std::fs::create_dir_all(&dir).unwrap();
+    write_executable(&dir.join("git"), &format!("#!/bin/sh\n{script}"));
+    let mut path = dir.clone().into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap());
+    run_alone(name, child, |test| {
+        test.env("PATH", path);
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn init_repository(folder: &std::path::Path) {
+    std::fs::create_dir_all(folder).unwrap();
+    let mut init = Command::new("git");
+    // A Git hook that runs these tests has set both, for another repository.
+    init.args(["init", "-q"]).current_dir(folder).env_remove("GIT_DIR").env_remove("GIT_WORK_TREE");
+    let output = init.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
 /// How many descriptors this process holds. `/dev/fd` lists exactly that on
 /// macOS and Linux both, and reading it is cheaper than parsing `lsof`.
 fn open_descriptors() -> usize {
@@ -1252,26 +1443,6 @@ fn open_descriptors() -> usize {
         .expect("enumerate open descriptors")
         .inspect(|entry| { entry.as_ref().expect("read descriptor entry"); })
         .count()
-}
-
-/// A file that disappears from under a panel makes Git exit 1 with nothing on
-/// stdout -- which is byte-identical to "these inputs are the same". Without
-/// reading the status the GUI shows a blank pane and no reason for it.
-#[test]
-fn a_vanished_file_is_an_error_not_an_empty_diff() {
-    let d = delta();
-    let opts = Options {
-        inherit_gitconfig: false,
-        ..Options::default()
-    };
-    let present = Input::Buffer(LEFT.as_bytes().to_vec());
-    let missing = Input::Path("/nonexistent/delgui/gone.rs".into());
-    match d.render(&present, &missing, &opts) {
-        Err(DeltaError::GitRefused { message, .. }) => {
-            assert!(!message.is_empty(), "delta's complaint was dropped")
-        }
-        other => panic!("expected a refusal, got {other:?}"),
-    }
 }
 
 fn unique_test_dir(label: &str) -> std::path::PathBuf {
@@ -1311,8 +1482,8 @@ fn a_successful_render_keeps_what_delta_warned_about() {
         ..Options::default()
     };
     let (left, right) = (
-        Input::Buffer(LEFT.as_bytes().to_vec()),
-        Input::Buffer(RIGHT.as_bytes().to_vec()),
+        Input::new(LEFT),
+        Input::new(RIGHT),
     );
     let patch = d.diff(&left, &right, &opts).unwrap();
     let rendering = d
@@ -1328,8 +1499,8 @@ fn a_successful_render_keeps_what_delta_warned_about() {
     assert!(rendering.warnings.iter().all(|w| !w.contains('\u{1b}')));
 
     let quiet = Options {
-        inherit_gitconfig: false,
-        ..Options::default()
+        syntax_theme: Some("Monokai Extended".into()),
+        ..opts
     };
     let rendering = d
         .render_patch_reporting(&patch, &quiet, &Cancel::default())
@@ -1338,9 +1509,10 @@ fn a_successful_render_keeps_what_delta_warned_about() {
 }
 
 /// `delta --version` prints `delta 0.17.0`, and the message used to quote that
-/// whole line after its own "delta": "found delta delta 0.17.0".
+/// whole line after its own "delta": "found delta delta 0.17.0". The path is
+/// there because a newer delta elsewhere does not help while `PATH` has this one.
 #[test]
-fn a_delta_below_the_floor_is_named_by_its_version_number_alone() {
+fn a_delta_below_the_floor_is_named_by_its_version_number_and_its_path() {
     let dir = unique_test_dir("old-delta");
     std::fs::create_dir_all(&dir).unwrap();
     let old = dir.join("delta");
@@ -1350,8 +1522,8 @@ fn a_delta_below_the_floor_is_named_by_its_version_number_alone() {
     assert!(matches!(error, DeltaError::TooOld { .. }), "got {error:?}");
     let (major, minor) = delgui_core::delta::MINIMUM_VERSION;
     assert_eq!(
-        error.to_string(),
-        format!("found delta 0.17.0, but delgui needs at least {major}.{minor}")
+        error.to_string().lines().next().unwrap(),
+        format!("found delta 0.17.0 at {}, but delgui needs at least {major}.{minor}.", old.display())
     );
 }
 

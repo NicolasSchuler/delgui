@@ -17,7 +17,7 @@
 delgui prints this and exits before opening a window:
 
 ```text
-delgui: `delta` was not found on PATH.
+delgui: `delta` was not found on PATH or where Homebrew, MacPorts and Cargo install it.
 delgui renders diffs with the real delta binary and does not
 substitute its own renderer.
 
@@ -27,17 +27,17 @@ substitute its own renderer.
 
 Started from Finder, the Dock or a launcher, it shows the same text in a dialog titled "delgui
 can’t start". Run `command -v delta` in a terminal. If it prints nothing,
-[install delta](install.md#install-delta). If it prints a path, start delgui from that terminal:
-on macOS a launcher gives programs a shorter `PATH`, as
-[Start delgui from a terminal on macOS](install.md#start-delgui-from-a-terminal-on-macos) explains.
+[install delta](install.md#install-delta). If it prints a path, delta is in a folder that delgui does
+not know. Start delgui from that terminal, or
+[tell the launcher where delta is](install.md#start-delgui-from-a-terminal-on-macos).
 
 ## found delta …, but delgui needs at least 0.18
 
-The delta on your `PATH` is older than 0.18, and the message names the version it found. Upgrade
+The delta that delgui found is older than 0.18. The message names its version and where it is. Upgrade
 with `brew upgrade git-delta`, `cargo install git-delta` or a download from
 [delta's releases](https://github.com/dandavison/delta/releases); distribution packages often lag
-behind. If you already installed a newer delta, an older copy comes first on your `PATH`:
-`which -a delta` lists every copy in the order they are found.
+behind. If you already installed a newer delta, the older copy comes first on your `PATH`, and delgui
+uses the first one there. `which -a delta` lists every copy in that order.
 
 ## could not parse `delta --version` output
 
@@ -48,19 +48,29 @@ Run `which -a delta` and `delta --version`: the right one prints `delta` and a v
 ## `git` was not found on PATH
 
 ```text
-delgui: `git` was not found on PATH.
+delgui: `git` was not found on PATH or where Homebrew and MacPorts install it.
 delgui runs `git diff --no-index` before every delta render,
 so it needs Git too.
 ```
 
 Git finds the differences that delta draws, so delgui needs it even for pasted text. Install it
-(on macOS, `xcode-select --install` or `brew install git`); the launcher caveat above applies too.
+(on macOS, `xcode-select --install` or `brew install git`). If it is installed, delgui does not know its
+folder, and the advice for delta above applies too.
 
-## Git could not compare panel buffers
+## found Git …, but delgui needs at least 2.42
 
-Older Git versions on Linux can compare the names of two pipes instead of the text
-inside them. delgui checks the patch for two known inputs before opening a window. Install
-Git 2.42 or newer, then check `git --version` in the same shell you use to start delgui.
+Before it opens a window, delgui lets Git compare two short texts. Older versions on Linux compare the
+names of the two pipes instead of the text inside them. The message names the version and where that Git
+is. Update it. If a newer one is already installed, put its folder first on your `PATH`: `which -a git`
+lists every copy in the order they are found.
+
+On macOS, delgui passes over Apple’s own Git if that is too old and Homebrew or MacPorts has installed
+another.
+
+## … could not compare two short texts
+
+The same check failed, but not because of the version. The message names the Git that delgui started and
+quotes its complaint. Repair or reinstall that Git, or put the folder of another one first on your `PATH`.
 
 ## delta exited with status …, or git exited with status …
 

@@ -63,7 +63,7 @@ fn git_diff_labels_describe_the_source_without_exposing_temporary_paths() {
         assert!(app.panels[i].path.is_none());
         assert_eq!(app.panels[i].header_tooltip(&app.panel_label(i)), "/dev/null");
         assert!(!app.panels[i].is_empty(), "a missing Git version occupies its input slot");
-        assert!(matches!(app.panels[i].snapshot(), Input::Buffer(bytes) if bytes.is_empty()));
+        assert!(app.panels[i].snapshot().as_bytes().is_empty());
         app.panels[i].bind(before.clone()).unwrap();
         assert_eq!(app.panels[i].git_diff_label, None);
         assert!(app.panels[i].git_diff_source.is_none());
@@ -282,28 +282,17 @@ fn explicit_file_pairs_compare_even_when_one_or_both_files_are_empty() {
     std::fs::remove_dir_all(dir).ok();
 }
 
-/// The panel is an editor, so what it shows has to be what gets compared.
-/// Handing delta the path instead means it re-reads the file and renders
+/// The panel is an editor, so what it shows has to be what gets compared, and
+/// merge mode splices its text. Handing delta what the file holds renders
 /// something the user cannot see -- which looked exactly like the app
 /// ignoring every keystroke.
 #[test]
 fn editing_a_file_panel_compares_the_buffer_and_not_the_file() {
     let mut p = file_panel("fn main() {}\n");
-    assert!(matches!(p.snapshot(), Input::Buffer(_)));
+    assert_eq!(p.snapshot().as_bytes(), b"fn main() {}\n");
+    p.text.insert_str(0, "// edited\n");
     p.edited = true;
-    match p.snapshot() {
-        Input::Buffer(b) => assert_eq!(b, p.text.as_bytes()),
-        Input::Path(_) => panic!("an edited panel handed delta the file on disk"),
-    }
-}
-
-/// Merge mode splices `panel.text`, so the diff it splices from has to have
-/// been made of `panel.text` too. Handing git the path instead lets the file
-/// change between the diff and the take.
-#[test]
-fn merge_mode_sends_both_sides_as_buffers() {
-    let p = file_panel("fn main() {}\n");
-    assert!(matches!(p.snapshot(), Input::Buffer(_)));
+    assert_eq!(p.snapshot().as_bytes(), b"// edited\nfn main() {}\n");
 }
 
 /// Once the bytes travel as a pipe, delta has no filename to infer from, so
@@ -485,16 +474,6 @@ fn an_explicit_language_beats_both_the_extension_and_the_sniffer() {
     );
 }
 
-#[test]
-fn an_explicit_language_override_uses_a_buffer_snapshot() {
-    let mut panel = file_panel("fn main() {}\n");
-    panel.language = Some("py".into());
-    match panel.snapshot() {
-        Input::Buffer(bytes) => assert_eq!(bytes, panel.text.as_bytes()),
-        Input::Path(_) => panic!("a real extension would override the explicit language"),
-    }
-}
-
 /// Prose is a normal thing to paste and delta renders it fine unhighlighted.
 #[test]
 fn a_pasted_prose_panel_claims_no_language() {
@@ -564,14 +543,16 @@ fn a_plain_render_knows_where_its_differences_are() {
     for hunk_headers in [false, true] {
         let mut app = test_app();
         app.preferences.settings.hunk_headers = hunk_headers;
+        // Whoever runs this can have a gitconfig that joins the two.
+        app.preferences.settings.inherit_gitconfig = false;
         app.panels[0].text = before.clone();
         app.panels[1].text = after.clone();
         assert!(!app.merging());
 
         let cached = render_job(
             &delta,
-            &Input::Buffer(before.clone().into_bytes()),
-            &Input::Buffer(after.clone().into_bytes()),
+            &Input::new(before.clone()),
+            &Input::new(after.clone()),
             &app.effective_options(),
             app.current_key(),
             false,

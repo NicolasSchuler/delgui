@@ -27,8 +27,8 @@
 use std::fmt::Write as _;
 
 use delgui_core::delta::{
-    Appearance, DeltaError, Granularity, MINIMUM_VERSION, Options, PROCESS_LIMITS,
-    TIMEOUT_PER_MEGABYTE, WRAP_MAX_LINES, Whitespace,
+    Appearance, DeltaError, Granularity, INSTALL_FOLDERS, MINIMUM_GIT_VERSION, MINIMUM_VERSION, Options,
+    PROCESS_LIMITS, TIMEOUT_PER_MEGABYTE, WRAP_MAX_LINES, Whitespace,
 };
 use delgui_core::merge::HUNK_LABEL;
 
@@ -192,12 +192,12 @@ fn describe_appearance(appearance: Appearance) -> &'static str {
 fn describe_error(error: &DeltaError) -> (&'static str, &'static str) {
     match error {
         DeltaError::NotFound => (
-            "`delta` is not on `PATH`",
+            "`delta` is neither on `PATH` nor in the folders above",
             "delgui names two ways to install it, `brew install git-delta` and `cargo install git-delta`, and exits.",
         ),
         DeltaError::TooOld { .. } => (
             "delta is older than the version above",
-            "delgui names the version it found and exits.",
+            "delgui names the version it found and where, and exits.",
         ),
         DeltaError::UnreadableVersion { .. } => (
             "`delta --version` prints something delgui cannot read",
@@ -208,12 +208,16 @@ fn describe_error(error: &DeltaError) -> (&'static str, &'static str) {
             "Reported in a banner; the previous diff stays on screen.",
         ),
         DeltaError::GitNotFound => (
-            "`git` is not on `PATH`",
+            "`git` is neither on `PATH` nor in the folders above",
             "delgui says so and exits. Every comparison runs `git diff` first, so Git is required, not optional.",
+        ),
+        DeltaError::GitTooOld { .. } => (
+            "Git cannot read panel buffers and is older than the version above",
+            "delgui names the version it found and where, and exits.",
         ),
         DeltaError::GitRefused { .. } => (
             "`git` fails",
-            "Fatal at startup if Git cannot read panel buffers; reported in a banner during a render or discovery.",
+            "delgui compares two short texts when it starts. If that fails, it quotes Git's complaint and exits. A later failure is reported in a banner.",
         ),
         DeltaError::TimedOut { .. } => (
             "delta or Git takes longer than its [timeout](#limits)",
@@ -836,19 +840,26 @@ pub fn reference() -> String {
 
     // ---- Requirements and errors -----------------------------------------------
     let (major, minor) = MINIMUM_VERSION;
+    let (git_major, git_minor) = MINIMUM_GIT_VERSION;
     let _ = write!(
         d,
         "## Requirements and errors\n\n\
          | tool | version |\n| --- | --- |\n\
-         | `delta` | {major}.{minor} or newer, on `PATH` |\n\
-         | `git` | on `PATH` with named pipe support (Git 2.42 or newer) |\n\n\
-         delgui looks both up on `PATH` when it starts. There is no setting or environment variable \
+         | `delta` | {major}.{minor} or newer |\n\
+         | `git` | named pipe support (Git {git_major}.{git_minor} or newer) |\n\n\
+         delgui looks for both on `PATH` when it starts. An app started from Finder or the Dock gets a shorter \
+         `PATH` than your terminal, so delgui then looks for a missing program in these folders, in this order: \
+         {folders}. A program on `PATH` is used even if it is too old. The one exception is Apple's \
+         `/usr/bin/git`: if it is older than {git_major}.{git_minor} or does not run, a Git from these folders \
+         takes its place.\n\n\
+         There is no setting or environment variable \
          for another location and no bundled copy, and delgui never substitutes a renderer of its own. Git is needed \
          because delgui runs `git diff` itself before every render. See \
          [install.md](install.md#install-delta) to install delta, and \
-         [why a copy started from Finder may not find it](install.md#start-delgui-from-a-terminal-on-macos).\n\n\
+         [what to do if it is in another folder](install.md#start-delgui-from-a-terminal-on-macos).\n\n\
          If either is missing or unsupported, delgui prints why to stderr and exits 1. Started without a \
-         terminal, it shows the same message in a dialog.\n\n"
+         terminal, it shows the same message in a dialog.\n\n",
+        folders = INSTALL_FOLDERS.map(|folder| format!("`{folder}`")).join(", "),
     );
     d.push_str("| condition | what happens |\n| --- | --- |\n");
     // One of each variant, so the exhaustive match above is actually reached.
@@ -856,6 +867,7 @@ pub fn reference() -> String {
         DeltaError::NotFound,
         DeltaError::TooOld {
             found: String::new(),
+            path: "".into(),
         },
         DeltaError::UnreadableVersion {
             output: String::new(),
@@ -865,6 +877,10 @@ pub fn reference() -> String {
             message: String::new(),
         },
         DeltaError::GitNotFound,
+        DeltaError::GitTooOld {
+            found: String::new(),
+            path: "".into(),
+        },
         DeltaError::GitRefused {
             code: None,
             message: String::new(),
@@ -961,9 +977,11 @@ pub fn reference() -> String {
         pipeline(&o)
     );
     d.push_str("| argument | why |\n| --- | --- |\n");
-    d.push_str("| `--no-pager diff --no-index` | Two paths that are not in a repository. |\n");
+    d.push_str("| `--no-pager diff --no-index` | Two texts that belong to no repository. Git runs in `/`, so a `.gitattributes` or a damaged `.git/config` where you started delgui neither changes nor stops a comparison. |\n");
     d.push_str("| `--no-color` | Colour would arrive inside the text about to be parsed. Git suppresses it off a terminal, but `color.diff = always` overrides that. |\n");
     d.push_str("| `--no-ext-diff` `--no-textconv` | Never run a configured helper against private panel content. |\n");
+    d.push_str("| `--text` | Show the lines that differ even if your attributes file calls every file binary, or the text has a NUL character in it. |\n");
+    d.push_str("| `-O/dev/null` | Two texts have no order. Without this, Git stops when it cannot find the file that `diff.orderFile` names. |\n");
     let _ = writeln!(
         d,
         "| `--unified={default_context}` | The Show setting: {} for Changes only, {} for Some \
@@ -1032,10 +1050,12 @@ pub fn reference() -> String {
     d.push_str("| variable | treatment |\n| --- | --- |\n");
     d.push_str("| `COLORTERM` | **Set to `truecolor`, always.** A GUI process inherits none, and without it delta silently drops from 24-bit to 256 colours — invisible until you compare with your terminal. |\n");
     d.push_str("| `TERM` | Set to `xterm-256color` only when unset. |\n");
+    d.push_str("| `GIT_DIR`, `GIT_WORK_TREE`, `GIT_ATTR_SOURCE` | Removed for Git, which compares outside every repository. `git difftool` sets the first two. |\n");
+    d.push_str("| `GIT_TRACE` and every variable that starts with it | Removed unless it names a file by its full path. Git would write the trace where delgui reads error messages. |\n");
     d.push_str("| `GIT_DIFF_OPTS` | Removed so the selected number of context lines takes effect. |\n");
     d.push_str("| `GIT_EXTERNAL_DIFF` | Removed, always. |\n");
     d.push_str("| `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*`, `GIT_CONFIG_VALUE_*` | Removed, always, so the launching environment cannot inject config into a diff of private content. |\n");
-    d.push_str("| `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM` | Set to `/dev/null`, `/dev/null` and `1` only when gitconfig inheritance is off. delta ignores `GIT_CONFIG_GLOBAL`, but the diff step honours it. |\n");
+    d.push_str("| `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM` | Set to `/dev/null`, `/dev/null` and `1` only when gitconfig inheritance is off. delta ignores `GIT_CONFIG_GLOBAL`, but the diff step honours it. The list of presets comes from the files that delta reads, whatever these three say. |\n");
     d.push_str("| `DELTA_FEATURES` | Read when discovering your configuration — a leading `+` appends to `delta.features`, otherwise it replaces. Removed from child processes after discovery so it cannot override your selection. |\n\n");
     d.push_str("delgui has no environment variable of its own: the `DELGUI_` variables in its source are read only by its tests.\n\n");
 

@@ -40,7 +40,7 @@ mod ui;
 
 use std::io::IsTerminal as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use delgui_core::delta::{self, Delta, DeltaError};
 
@@ -65,6 +65,7 @@ git config --global mergetool.delgui.trustExitCode true
 /// app, where a `⌘` on Linux names a key that keyboard does not have.
 fn usage() -> String {
     let (major, minor) = delta::MINIMUM_VERSION;
+    let (git_major, git_minor) = delta::MINIMUM_GIT_VERSION;
     format!(
         "\
 delgui — paste two versions, see the real delta diff, merge them a click at a time
@@ -86,8 +87,9 @@ delgui — paste two versions, see the real delta diff, merge them a click at a 
   --version     print the version and exit
   -h, --help    this message
 
-Needs delta {major}.{minor} or newer and Git 2.42 or newer (with named pipe support) on PATH. Rendering is done by the
-real delta binary, so your [delta] gitconfig applies.
+Needs delta {major}.{minor} or newer and Git {git_major}.{git_minor} or newer (with named pipe support). Both are looked for on
+PATH, then where Homebrew, MacPorts and Cargo install them. Rendering is done by the real
+delta binary, so your [delta] gitconfig applies.
 
 Drop a file onto a panel to load it there. In the app, {help} or the ? button
 lists every keyboard shortcut.
@@ -105,22 +107,63 @@ Documentation: {docs}
     )
 }
 
-fn main() -> eframe::Result<()> {
+/// How a run ended, which is all that decides what Git is told.
+enum End {
+    /// `--help` or `--version` answered, or the window was closed. `merged` is
+    /// whether Git's file holds the merge, and `None` outside a merge for Git.
+    Done { merged: Option<bool> },
+    /// The arguments make no sense. Holds what is wrong with them.
+    Misused(String),
+    /// delta or Git is missing or not usable.
+    CannotStart(DeltaError),
+    /// The system gave delgui no window, or took it away.
+    NoWindow(eframe::Error),
+}
+
+impl End {
+    /// The exit status. Git stages the file it handed over only on a zero exit,
+    /// and only with `trustExitCode`, so nothing but a finished merge may end a
+    /// `--mergetool` run with 0.
+    ///
+    /// `App::on_exit` asks [`app::mergetool_exit_status`] too, for the case that
+    /// macOS ends the loop without returning to [`main`].
+    fn status(&self) -> i32 {
+        match self {
+            Self::Done { merged } => app::mergetool_exit_status(*merged).unwrap_or(0),
+            Self::Misused(_) => 2,
+            Self::CannotStart(_) | Self::NoWindow(_) => 1,
+        }
+    }
+
+    /// Say why on stderr, if there is something to say.
+    fn explain(&self) {
+        match self {
+            Self::Done { .. } => {}
+            Self::Misused(message) => eprint!("delgui: {message}\n\n{}", usage()),
+            Self::CannotStart(error) => explain_failed_start(error),
+            Self::NoWindow(error) => eprintln!("delgui: {error}"),
+        }
+    }
+}
+
+fn main() {
+    let end = run();
+    end.explain();
+    std::process::exit(end.status());
+}
+
+fn run() -> End {
     let (inputs, watch, want_hotkey) = match cli::parse(std::env::args_os().skip(1)) {
         Ok(Command::Help) => {
             print!("{}", usage());
-            return Ok(());
+            return End::Done { merged: None };
         }
         Ok(Command::Version) => {
             println!("delgui {}", env!("CARGO_PKG_VERSION"));
-            return Ok(());
+            return End::Done { merged: None };
         }
         Ok(Command::Open { inputs, watch, hotkey }) => (inputs, watch, hotkey),
-        Err(message) => {
-            eprintln!("delgui: {message}\n");
-            eprint!("{}", usage());
-            std::process::exit(2);
-        }
+        Err(message) => return End::Misused(message),
     };
     let (files, merged, paste, combine) = match inputs {
         Inputs::Panels { files, paste, combine } => (files, None, paste, combine),
@@ -140,15 +183,13 @@ fn main() -> eframe::Result<()> {
     // same reason -- every render runs `git diff --no-index` before delta sees
     // anything -- so it is asked for here rather than discovered by a diff that
     // fails on every keystroke.
-    let delta = Delta::discover().unwrap_or_else(cannot_start);
-    delta::require_git().unwrap_or_else(cannot_start);
+    let delta = match Delta::discover().and_then(|delta| delta::require_git().map(|()| delta)) {
+        Ok(delta) => delta,
+        Err(error) => return End::CannotStart(error),
+    };
 
-    let resolved = Arc::new(AtomicBool::new(false));
-    let mergetool = merged.map(|merged| app::MergeTool {
-        merged,
-        resolved: Arc::clone(&resolved),
-    });
-    let in_mergetool = mergetool.is_some();
+    let mergetool = merged.map(|merged| app::MergeTool { merged, resolved: Arc::default() });
+    let resolved = mergetool.as_ref().map(|tool| Arc::clone(&tool.resolved));
     let settings_file = eframe::storage_dir("delgui").map(|dir| dir.join("app.ron"));
     let outcome = eframe::run_native(
         "delgui",
@@ -198,15 +239,10 @@ fn main() -> eframe::Result<()> {
             )))
         }),
     );
-    // Git stages the file it handed over only on a zero exit, and only with
-    // `trustExitCode`. Closing the window without writing the merge is a real
-    // answer -- "not resolved" -- and has to be reported as one. `App::on_exit`
-    // uses the same decision if macOS ends the loop without returning here.
-    if let Some(status) = app::mergetool_exit_status(in_mergetool.then(|| resolved.load(Ordering::Relaxed))) {
-        outcome?;
-        std::process::exit(status);
+    match outcome {
+        Ok(()) => End::Done { merged: resolved.map(|resolved| resolved.load(Ordering::Relaxed)) },
+        Err(error) => End::NoWindow(error),
     }
-    outcome
 }
 
 /// Say why, where someone is looking: always on stderr, and in a dialog for
@@ -217,7 +253,7 @@ fn main() -> eframe::Result<()> {
 /// keyboard, so from a shell it interrupts whatever is being typed elsewhere
 /// to repeat a sentence the terminal already shows -- once per file under
 /// `git difftool`.
-fn cannot_start<T>(error: DeltaError) -> T {
+fn explain_failed_start(error: &DeltaError) {
     eprintln!("delgui: {error}");
     if !std::io::stderr().is_terminal() {
         rfd::MessageDialog::new()
@@ -227,11 +263,29 @@ fn cannot_start<T>(error: DeltaError) -> T {
             .set_buttons(rfd::MessageButtons::Ok)
             .show();
     }
-    std::process::exit(1);
 }
 
 #[cfg(test)]
 mod tests {
+    use super::End;
+    use delgui_core::delta::DeltaError;
+
+    /// Git stages the file on a zero exit, conflict markers and all. A closed
+    /// window without a saved merge is a real answer, "not resolved".
+    #[test]
+    fn git_hears_of_a_resolved_conflict_only_after_a_saved_merge() {
+        assert_eq!(End::Done { merged: Some(true) }.status(), 0);
+        for (end, status) in [
+            (End::Done { merged: Some(false) }, 1),
+            (End::CannotStart(DeltaError::NotFound), 1),
+            (End::NoWindow(eframe::Error::AppCreation("no display".into())), 1),
+            (End::Misused("too few files".into()), 2),
+        ] {
+            assert_eq!(end.status(), status);
+        }
+        assert_eq!(End::Done { merged: None }.status(), 0, "outside a merge, closing the window is no failure");
+    }
+
     /// A flag the parser accepts and `--help` never mentions is a flag nobody
     /// finds. Whole words, because a substring test passes `-h` on the strength
     /// of `--hotkey`.

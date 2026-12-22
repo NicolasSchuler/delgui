@@ -2,10 +2,13 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Duration;
 
-use crate::process::{RunError, over_two_inputs, run_simple_command, run_with_stdin};
+use crate::process::{Captured, RunError, over_two_inputs, run_simple_command, run_with_stdin};
 pub use crate::process::{Cancel, Input, PROCESS_LIMITS, ProcessLimits, TIMEOUT_PER_MEGABYTE};
+use crate::programs::Folders;
+pub use crate::programs::INSTALL_FOLDERS;
 
 /// Oldest delta we are willing to drive, as `(major, minor)`.
 ///
@@ -26,8 +29,9 @@ pub const WRAP_MAX_LINES: u32 = 8;
 /// [`DeltaError::Cancelled`] is the one that should not reach a person at all.
 #[derive(Debug)]
 pub enum DeltaError {
-    /// `delta` is not on PATH. Per the non-goals, this is fatal and loud: we do
-    /// not fall back to rendering diffs ourselves.
+    /// `delta` is neither on PATH nor in one of the [`INSTALL_FOLDERS`]. Per the
+    /// non-goals, this is fatal and loud: we do not fall back to rendering diffs
+    /// ourselves.
     ///
     /// Also what [`Delta::discover_at`] reports for a path with nothing there,
     /// and what a render reports if [`Delta::path`] has since gone.
@@ -39,6 +43,9 @@ pub enum DeltaError {
         /// The number alone, not the line `delta --version` printed: that line
         /// starts with the program's name, and the message supplies its own.
         found: String,
+        /// Which delta that was. One on PATH is used even if a newer one is
+        /// installed elsewhere, so the number alone could puzzle.
+        path: PathBuf,
     },
     /// `delta --version` succeeded but printed no `major.minor` number, so
     /// there is nothing to hold against [`MINIMUM_VERSION`].
@@ -60,14 +67,23 @@ pub enum DeltaError {
         /// put in front of a user.
         message: String,
     },
-    /// `git` is not on PATH. Every render owns its `git diff --no-index` step,
-    /// so Git is a required part of the rendering pipeline.
+    /// `git` is neither on PATH nor in one of the [`INSTALL_FOLDERS`]. Every
+    /// render owns its `git diff --no-index` step, so Git is a required part of
+    /// the rendering pipeline.
     GitNotFound,
+    /// Git failed the comparison [`require_git`] tries, and is older than
+    /// [`MINIMUM_GIT_VERSION`], which explains it.
+    GitTooOld {
+        /// The version it reported, as `major.minor.patch`.
+        found: String,
+        /// Which Git that was, as in [`DeltaError::TooOld`].
+        path: PathBuf,
+    },
     /// `git diff --no-index` refused. Exit 1 with a produced patch means the
-    /// inputs differ; exit 1 without one is still a failure such as a vanished
-    /// input.
+    /// inputs differ; exit 1 without one is still a failure, such as an input
+    /// Git cannot get at.
     ///
-    /// Also used when [`require_git`] or [`crate::config::try_discover`] fails.
+    /// Also used when [`require_git`] or [`crate::config::discover`] fails.
     GitRefused {
         /// Git's exit status; `None` when a signal killed it.
         code: Option<i32>,
@@ -112,15 +128,11 @@ impl std::fmt::Display for DeltaError {
         match self {
             Self::NotFound => write!(
                 f,
-                "`delta` was not found on PATH.\n\
+                "`delta` was not found on PATH or where Homebrew, MacPorts and Cargo install it.\n\
                  delgui renders diffs with the real delta binary and does not\n\
                  substitute its own renderer.\n\n  brew install git-delta\n  cargo install git-delta"
             ),
-            Self::TooOld { found } => write!(
-                f,
-                "found delta {found}, but delgui needs at least {}.{}",
-                MINIMUM_VERSION.0, MINIMUM_VERSION.1
-            ),
+            Self::TooOld { found, path } => too_old(f, "delta", found, path, MINIMUM_VERSION),
             Self::UnreadableVersion { output } => {
                 write!(f, "could not parse `delta --version` output: {output:?}")
             }
@@ -130,10 +142,11 @@ impl std::fmt::Display for DeltaError {
             },
             Self::GitNotFound => write!(
                 f,
-                "`git` was not found on PATH.\n\
+                "`git` was not found on PATH or where Homebrew and MacPorts install it.\n\
                  delgui runs `git diff --no-index` before every delta render,\n\
                  so it needs Git too."
             ),
+            Self::GitTooOld { found, path } => too_old(f, "Git", found, path, MINIMUM_GIT_VERSION),
             Self::GitRefused { code, message } => match code {
                 Some(c) => write!(f, "git exited with status {c}.\n{message}"),
                 None => write!(f, "git was killed by a signal.\n{message}"),
@@ -156,6 +169,17 @@ impl std::fmt::Display for DeltaError {
 
 impl std::error::Error for DeltaError {}
 
+fn too_old(
+    f: &mut std::fmt::Formatter<'_>, name: &str, found: &str, path: &Path, (major, minor): (u32, u32),
+) -> std::fmt::Result {
+    write!(
+        f,
+        "found {name} {found} at {}, but delgui needs at least {major}.{minor}.\n\
+         Update it, or put the folder of a newer one first on PATH.",
+        path.display()
+    )
+}
+
 /// A located delta binary and the version it reported.
 ///
 /// [`Delta::discover`] is how one is meant to be made, because it is what holds
@@ -166,8 +190,7 @@ impl std::error::Error for DeltaError {}
 #[derive(Clone, Debug)]
 pub struct Delta {
     /// The program every call spawns, exactly as it was given. From
-    /// [`Delta::discover`] that is the bare name `delta`, so it is looked up on
-    /// `PATH` at each spawn rather than resolved once.
+    /// [`Delta::discover`] that is the full path it was found at.
     pub path: PathBuf,
     /// `(major, minor, patch)` parsed out of `version_string`; a missing or
     /// unparseable patch number reads as 0.
@@ -180,23 +203,24 @@ pub struct Delta {
 impl Delta {
     /// Probe `delta --version` and check it against [`MINIMUM_VERSION`].
     ///
-    /// `delta` is looked up on this process's `PATH`, at every spawn. A GUI
-    /// launched from Finder inherits launchd's `PATH`, and would not find a
-    /// Homebrew delta.
+    /// The delta on this process's `PATH` is used if there is one, even if it is
+    /// too old. A GUI launched from Finder gets a `PATH` without the folders
+    /// Homebrew or Cargo install into, so without one on `PATH` it is looked for
+    /// in the [`INSTALL_FOLDERS`].
     ///
     /// # Errors
     ///
-    /// As [`Delta::discover_at`]; [`DeltaError::NotFound`] means `delta` is not
-    /// on `PATH`.
+    /// As [`Delta::discover_at`]; [`DeltaError::NotFound`] means that no folder
+    /// has it.
     pub fn discover() -> Result<Self, DeltaError> {
-        Self::discover_at(Path::new("delta"))
+        Self::discover_at(&Folders::of_this_process().find("delta"))
     }
 
     /// Probe the delta at `path` and check it against [`MINIMUM_VERSION`].
     ///
     /// `path` is kept as given: a bare name is looked up on `PATH` at every
-    /// spawn, as [`Delta::discover`] does with `delta`. Only the major and minor
-    /// versions are compared; the patch number is recorded, not checked.
+    /// spawn. Only the major and minor versions are compared; the patch number is
+    /// recorded, not checked.
     ///
     /// # Errors
     ///
@@ -216,6 +240,7 @@ impl Delta {
         if (version.0, version.1) < MINIMUM_VERSION {
             return Err(DeltaError::TooOld {
                 found: format!("{}.{}.{}", version.0, version.1, version.2),
+                path: path.to_path_buf(),
             });
         }
         Ok(Self {
@@ -227,19 +252,11 @@ impl Delta {
 
     /// Syntax themes this delta build knows about, as `(name, is_dark)`.
     ///
-    /// Returns an empty list on failure. Use [`Self::try_syntax_themes`] to
-    /// distinguish a failed lookup from an empty catalog.
-    pub fn syntax_themes(&self) -> Vec<(String, bool)> {
-        self.try_syntax_themes().unwrap_or_default()
-    }
-
-    /// List syntax themes as `(name, is_dark)`, reporting lookup failures.
-    ///
     /// # Errors
     ///
     /// Returns [`DeltaError`] if the command fails, exceeds [`PROCESS_LIMITS`]
     /// or prints an unrecognized listing.
-    pub fn try_syntax_themes(&self) -> Result<Vec<(String, bool)>, DeltaError> {
+    pub fn syntax_themes(&self) -> Result<Vec<(String, bool)>, DeltaError> {
         let output = probe_delta(&self.path, &["--no-gitconfig", "--list-syntax-themes"])?;
         let listing = String::from_utf8_lossy(&output);
         let themes = listing
@@ -259,19 +276,11 @@ impl Delta {
     /// The file extensions delta lists for `--default-language`, sorted and
     /// lowercased for case-insensitive lookup.
     ///
-    /// Returns an empty list on failure. Use [`Self::try_languages`] to
-    /// distinguish a failed lookup from an empty catalog.
-    pub fn languages(&self) -> Vec<String> {
-        self.try_languages().unwrap_or_default()
-    }
-
-    /// List sorted, lowercase language extensions, reporting lookup failures.
-    ///
     /// # Errors
     ///
     /// Returns [`DeltaError`] if the command fails, exceeds [`PROCESS_LIMITS`]
     /// or prints an unrecognized listing.
-    pub fn try_languages(&self) -> Result<Vec<String>, DeltaError> {
+    pub fn languages(&self) -> Result<Vec<String>, DeltaError> {
         let output = probe_delta(&self.path, &["--no-gitconfig", "--list-languages"])?;
         let listing = strip_sgr(&String::from_utf8_lossy(&output));
         let extensions = parse_languages(&listing);
@@ -284,9 +293,9 @@ impl Delta {
     /// Render a comparison, returning delta's raw ANSI stdout.
     ///
     /// [`Delta::diff`] and then [`Delta::render_patch`] over its result, with no
-    /// way to cancel. The core comparison pipeline calls the two `_cancellable` forms itself,
-    /// because it keeps the patch as well as the rendering and abandons a
-    /// render whose panels have changed under it.
+    /// way to cancel. [`comparison::compare`](crate::comparison::compare) calls
+    /// [`Delta::diff_cancellable`] and [`Delta::render_patch_reporting`] instead,
+    /// because it keeps the patch and delta's warnings as well as the rendering.
     ///
     /// # Errors
     ///
@@ -317,9 +326,10 @@ impl Delta {
     ///
     /// # Errors
     ///
-    /// - [`DeltaError::GitNotFound`] if `git` is not on `PATH`.
+    /// - [`DeltaError::GitNotFound`] if there is no `git` to run.
     /// - [`DeltaError::GitRefused`] if `git diff` exits above 1, is killed, or
-    ///   exits 1 without a patch, which is how it reports a missing input.
+    ///   exits 1 without a patch, which is how it reports an input it cannot get
+    ///   at.
     /// - [`DeltaError::TimedOut`] past [`PROCESS_LIMITS`] scaled by
     ///   [`ProcessLimits::for_input`] for the two sides' combined size.
     /// - [`DeltaError::OutputTooLarge`] if the patch outgrows
@@ -345,19 +355,10 @@ impl Delta {
         opts: &Options,
         cancel: &Cancel,
     ) -> Result<Vec<u8>, DeltaError> {
-        if cancel.is_cancelled() {
-            return Err(DeltaError::Cancelled);
-        }
-        let mut cmd = Command::new("git");
-        cmd.args(opts.git_diff_args());
-        opts.apply_env(&mut cmd);
-
-        let limits = PROCESS_LIMITS.for_input(left.size() + right.size());
-        let out = over_two_inputs(cmd, left, right, "git diff", limits, Some(cancel))
-            .map_err(|e| map_run_error(e, DeltaError::GitNotFound))?;
+        let out = run_git_diff(git(), left, right, opts, cancel)?;
         // Exit 1 plus a patch is "the files differ", which is the whole point.
         // Any higher status, or exit 1 without a patch, is a refusal. The
-        // latter is how Git reports a missing input.
+        // latter is how Git reports an input it cannot get at.
         let is_difference = out.status.code() == Some(1) && !out.stdout.is_empty();
         if !out.status.success() && !is_difference {
             return Err(DeltaError::GitRefused {
@@ -479,6 +480,75 @@ pub struct Rendering {
 /// could otherwise fill [`ProcessLimits::stderr_bytes`] with them.
 pub const MAX_WARNINGS: usize = 4;
 
+/// Oldest Git whose `diff --no-index` reads the pipes that carry the panels, as
+/// `(major, minor)`.
+///
+/// [`require_git`] tries such a comparison and names this version only if that
+/// fails, so an older Git with the change added by its distribution will do.
+pub const MINIMUM_GIT_VERSION: (u32, u32) = (2, 42);
+
+/// The Git that comparisons, the start-up check and configuration discovery run.
+///
+/// Settled once per process, so that all three speak of the same one.
+pub(crate) fn git() -> &'static Path {
+    static GIT: OnceLock<PathBuf> = OnceLock::new();
+    let apples = cfg!(target_os = "macos").then_some(Path::new("/usr/bin/git"));
+    GIT.get_or_init(|| locate_git(&Folders::of_this_process(), apples))
+}
+
+/// `PATH` decides, unless all it has is the Git that comes with macOS.
+///
+/// That one is on every `PATH`. It can be older than [`MINIMUM_GIT_VERSION`],
+/// and without Apple's developer tools it only offers to install them, so an
+/// app started from the Dock would never get to the newer one from Homebrew.
+fn locate_git(folders: &Folders, apples: Option<&Path>) -> PathBuf {
+    let git = folders.find("git");
+    if Some(git.as_path()) == apples
+        && git_version(&git).is_none_or(|(major, minor, _)| (major, minor) < MINIMUM_GIT_VERSION)
+        && let Some(installed) = folders.installed("git")
+    {
+        return installed;
+    }
+    git
+}
+
+fn git_version(git: &Path) -> Option<(u32, u32, u32)> {
+    let mut cmd = Command::new(git);
+    cmd.arg("--version");
+    let out = run_simple_command(cmd, "git", PROCESS_LIMITS).ok()?;
+    parse_version(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// `git diff --no-index` as every comparison and the start-up check run it. Only
+/// the two pipes are missing.
+///
+/// Two buffers belong to no repository, so none may have a say in how they are
+/// compared: Git starts in a folder without one, and without the variables that
+/// name one, which `git difftool` sets for its tools. Otherwise a `.gitattributes`
+/// in the folder delgui was started in turns every diff into "Binary files
+/// differ", and a damaged `.git/config` there stops them all.
+fn git_diff_command(git: &Path, opts: &Options) -> Command {
+    let mut cmd = Command::new(git);
+    cmd.args(opts.git_diff_args());
+    opts.apply_env(&mut cmd);
+    cmd.current_dir("/").env_remove("GIT_DIR").env_remove("GIT_WORK_TREE");
+    // Git refuses to run with this one where there is no repository.
+    cmd.env_remove("GIT_ATTR_SOURCE");
+    cmd
+}
+
+fn run_git_diff(
+    git: &Path,
+    left: &Input,
+    right: &Input,
+    opts: &Options,
+    cancel: &Cancel,
+) -> Result<Captured, DeltaError> {
+    let limits = PROCESS_LIMITS.for_input((left.as_bytes().len() + right.as_bytes().len()) as u64);
+    over_two_inputs(|| git_diff_command(git, opts), left, right, "git diff", limits, cancel)
+        .map_err(|e| map_run_error(e, DeltaError::GitNotFound))
+}
+
 /// Confirm Git can compare the pipes that carry panel contents.
 ///
 /// Every render owns its `git diff --no-index` step, so a missing Git is as
@@ -486,45 +556,52 @@ pub const MAX_WARNINGS: usize = 4;
 /// message that names the problem and a diff area that fails identically on
 /// every keystroke.
 ///
+/// `git` is looked up like delta in [`Delta::discover`], with one exception. If
+/// `PATH` only has the Git that comes with macOS, and that is too old or does not
+/// run, one from the [`INSTALL_FOLDERS`] is used.
+///
 /// # Errors
 ///
-/// [`DeltaError::GitNotFound`] if `git` is not on `PATH`, and
-/// [`DeltaError::GitRefused`] if Git cannot read both test buffers.
-/// [`DeltaError::TimedOut`], [`DeltaError::OutputTooLarge`] and
+/// [`DeltaError::GitNotFound`] if there is no `git` to run,
+/// [`DeltaError::GitTooOld`] if it cannot read both test buffers and its version
+/// explains that, and [`DeltaError::GitRefused`] with Git's own complaint if the
+/// version does not. [`DeltaError::TimedOut`], [`DeltaError::OutputTooLarge`] and
 /// [`DeltaError::Io`] arise as they do for any child.
 pub fn require_git() -> Result<(), DeltaError> {
-    check_git_pipes(Command::new("git"))
+    check_git(git())
 }
 
-fn check_git_pipes(mut cmd: Command) -> Result<(), DeltaError> {
+fn check_git(git: &Path) -> Result<(), DeltaError> {
+    let opts = Options { inherit_gitconfig: false, ..Options::default() };
+    let (left, right) = (Input::new("delgui-left\n"), Input::new("delgui-right\n"));
+    let out = run_git_diff(git, &left, &right, &opts, &Cancel::default())?;
     // Older Git on Linux successfully compares the two /dev/fd symlink
     // targets ("pipe:[...]") instead of reading either file. Check both
     // payloads so treating both pipes as empty cannot pass either.
-    let opts = Options { inherit_gitconfig: false, ..Options::default() };
-    let mut args = opts.git_diff_args();
-    // A repository can mark all files as binary. Force text for this probe.
-    args.insert(args.len() - 1, "--text".into());
-    cmd.args(args);
-    opts.apply_env(&mut cmd);
-    let left = Input::Buffer(b"delgui-left\n".to_vec());
-    let right = Input::Buffer(b"delgui-right\n".to_vec());
-    let out = over_two_inputs(cmd, &left, &right, "git diff", PROCESS_LIMITS, None)
-        .map_err(|e| map_run_error(e, DeltaError::GitNotFound))?;
-    if out.status.code() != Some(1) || !out.stdout.ends_with(b"\n-delgui-left\n+delgui-right\n") {
-        let mut message = String::from(
-            "Git could not compare panel buffers. Use Git 2.42 or newer with named pipe support."
-        );
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if let Some(detail) = stderr.lines().map(str::trim).find(|line| !line.is_empty()) {
-            message.push('\n');
-            message.push_str(detail);
-        }
-        return Err(DeltaError::GitRefused { code: out.status.code(), message });
+    if out.status.code() == Some(1) && out.stdout.ends_with(b"\n-delgui-left\n+delgui-right\n") {
+        return out.input_error.map_or(Ok(()), |error| Err(DeltaError::Io(error)));
     }
-    if let Some(error) = out.input_error {
-        return Err(DeltaError::Io(error));
+    if let Some((major, minor, patch)) = git_version(git)
+        && (major, minor) < MINIMUM_GIT_VERSION
+    {
+        return Err(DeltaError::GitTooOld {
+            found: format!("{major}.{minor}.{patch}"),
+            path: git.to_path_buf(),
+        });
     }
-    Ok(())
+    let reason = if out.stderr.trim_ascii().is_empty() {
+        "It did not read them from `/dev/fd`.".to_owned()
+    } else {
+        first_complaint(&out.stderr)
+    };
+    Err(DeltaError::GitRefused {
+        code: out.status.code(),
+        message: format!(
+            "{} could not compare two short texts, which delgui tries before it starts.\n{reason}\n\
+             Repair it, or put the folder of another Git first on PATH.",
+            git.display()
+        ),
+    })
 }
 
 fn probe_delta(path: &Path, args: &[&str]) -> Result<Vec<u8>, DeltaError> {
@@ -548,13 +625,17 @@ fn invalid_listing(flag: &str) -> DeltaError {
     ))
 }
 
-/// Discovery must see the same Git configuration as the diff and render steps.
+/// Discovery must see the same Git configuration as the diff and render steps,
+/// and all three read a child's complaints from its stderr. Git traces go there
+/// too, unless the variable names a file.
 pub(crate) fn clear_config_overrides(cmd: &mut Command) {
     cmd.env_remove("GIT_CONFIG_PARAMETERS");
     cmd.env_remove("GIT_CONFIG_COUNT");
-    for (key, _) in std::env::vars_os() {
+    for (key, value) in std::env::vars_os() {
         let name = key.to_string_lossy();
-        if name.starts_with("GIT_CONFIG_KEY_") || name.starts_with("GIT_CONFIG_VALUE_") {
+        if name.starts_with("GIT_CONFIG_KEY_") || name.starts_with("GIT_CONFIG_VALUE_")
+            || name.starts_with("GIT_TRACE") && !Path::new(&value).is_absolute()
+        {
             cmd.env_remove(key);
         }
     }
@@ -867,7 +948,8 @@ pub struct Options {
     /// for tests (`GIT_CONFIG_GLOBAL` is *not* honoured by delta).
     pub inherit_gitconfig: bool,
     /// Directory delta runs in. This is load-bearing: a repo-local `[delta]`
-    /// section is picked up from here when `inherit_gitconfig` is set.
+    /// section is picked up from here when `inherit_gitconfig` is set. The `git
+    /// diff` step runs outside every repository, whatever this says.
     pub working_dir: Option<PathBuf>,
     /// Appended to delta's argv verbatim, after everything the fields above
     /// produce. It is for flags they do not cover: repeating a flag
@@ -920,6 +1002,13 @@ impl Options {
             // Never execute configured helpers against private panel content.
             "--no-ext-diff".into(),
             "--no-textconv".into(),
+            // The user's own attributes file can call everything binary, and Git
+            // does so itself for a text with a NUL in it. The diff would then be
+            // one line without anything to read or take.
+            "--text".into(),
+            // `diff.orderFile` may be relative, and Git stops if it is not in
+            // the folder Git runs in. One pair has no order to begin with.
+            "-O/dev/null".into(),
         ];
         // Only where a hunk is a pair of line ranges something will be spliced
         // at; see the field. A plain render leaves git's own heuristics alone.
@@ -1141,6 +1230,8 @@ mod tests {
                 "--no-color",
                 "--no-ext-diff",
                 "--no-textconv",
+                "--text",
+                "-O/dev/null",
                 "--diff-algorithm=myers",
                 "--no-indent-heuristic",
                 "--unified=7",
@@ -1239,22 +1330,71 @@ mod tests {
         super::require_git().expect("these tests already require git on PATH");
     }
 
+    fn test_dir(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("delgui-git-{label}-{}", std::process::id()))
+    }
+
+    /// A `git` in `folder` that runs `version` for `--version` and `diff` for
+    /// everything else.
+    fn stand_in(folder: &Path, version: &str, diff: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::create_dir_all(folder).unwrap();
+        let git = folder.join("git");
+        std::fs::write(&git, format!("#!/bin/sh\n[ \"$1\" = --version ] && {{ {version}; exit; }}\n{diff}\n")).unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git
+    }
+
     #[test]
-    fn git_must_compare_buffer_contents_at_startup() {
-        for (script, status) in [
-            ("echo '-pipe:[100]'; echo '+pipe:[101]'; exit 1", 1),
-            ("exit 0", 0),
-            ("echo 'cannot read pipe' >&2; exit 128", 128),
+    fn a_git_that_cannot_compare_two_buffers_is_refused_for_the_real_reason() {
+        let dir = test_dir("startup");
+        let git = dir.join("git");
+        let too_old = |found| format!("found Git {found} at {}, but delgui needs at least 2.42.", git.display());
+        let refused = |status, reason: &str| format!(
+            "git exited with status {status}.\n{} could not compare two short texts, which delgui tries before it starts.\n{reason}",
+            git.display()
+        );
+        for (version, diff, expected) in [
+            // On Linux, an older Git compares where the links in `/dev/fd` point.
+            ("echo git version 2.39.5", "echo '-pipe:[100]'; echo '+pipe:[101]'; exit 1", too_old("2.39.5")),
+            ("echo git version 2.41.0", "echo 'fatal: something else' >&2; exit 128", too_old("2.41.0")),
+            // The version is fine, so it is not the reason.
+            ("echo git version 2.42.0", "echo 'fatal: bad config line 1' >&2; exit 128", refused(128, "fatal: bad config line 1")),
+            ("echo git version 2.56.1", "exit 0", refused(0, "It did not read them from `/dev/fd`.")),
+            // What stands in for Git on macOS until the developer tools are installed.
+            ("exit 1", "echo 'xcrun: error: invalid active developer path' >&2; exit 1", refused(1, "xcrun: error: invalid active developer path")),
         ] {
-            let mut cmd = Command::new("sh");
-            cmd.args(["-c", script]);
-            let error = check_git_pipes(cmd).unwrap_err();
-            assert!(matches!(error, DeltaError::GitRefused { code: Some(code), .. } if code == status));
-            assert!(error.to_string().contains("Git 2.42"));
-            if status == 128 {
-                assert!(error.to_string().contains("cannot read pipe"));
-            }
+            stand_in(&dir, version, diff);
+            let message = check_git(&git).unwrap_err().to_string();
+            assert!(message.starts_with(&expected), "{version}; {diff}: {message}");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `/usr/bin` is on every `PATH`, and an app started from the Dock gets no
+    /// folder with a newer Git before it.
+    #[test]
+    fn only_an_unusable_git_from_apple_gives_way_to_an_installed_one() {
+        let dir = test_dir("apple");
+        let (system, brew) = (dir.join("system"), dir.join("brew"));
+        let installed = stand_in(&brew, "echo git version 2.56.1", "");
+        for (version, from_apple, gives_way) in [
+            ("echo 'git version 2.39.5 (Apple Git-154)'", true, true),
+            ("echo 'xcode-select: note: No developer tools were found' >&2; exit 1", true, true),
+            ("echo 'git version 2.54.0 (Apple Git-157)'", true, false),
+            ("echo git version 2.39.5", false, false),
+        ] {
+            let git = stand_in(&system, version, "");
+            let folders = |install: &[&PathBuf]| Folders {
+                path: vec![system.clone()],
+                install: install.iter().copied().cloned().collect(),
+            };
+            let apples = from_apple.then_some(git.as_path());
+            let expected = if gives_way { &installed } else { &git };
+            assert_eq!(&locate_git(&folders(&[&brew]), apples), expected, "{version}, Apple's: {from_apple}");
+            assert_eq!(locate_git(&folders(&[]), apples), git, "{version}: there is no other");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The safety flags are not negotiable; the two that shape the diff are.
@@ -1340,7 +1480,7 @@ mod tests {
         };
         let cancel = Cancel::default();
         cancel.cancel();
-        let input = || Input::Buffer(b"a\n".to_vec());
+        let input = || Input::new("a\n");
         // A missing binary would be `NotFound` had anything been spawned.
         assert!(matches!(
             delta.render_patch_cancellable(b"", &Options::default(), &cancel),

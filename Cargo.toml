@@ -56,9 +56,10 @@ strip = "debuginfo"
 # The documentation convention (RFC 1574 and the API guidelines' C-DOC items),
 # enforced the way rustc and clippy already know how to: every public item has
 # a doc comment, a `Result` has an `# Errors` section, a possible panic has a
-# `# Panics` section, identifiers in prose are backticked, and every intra-doc
-# link resolves to something the reader can see. CI runs with `-D warnings`,
-# so a missing doc fails the build rather than drifting.
+# `# Panics` section, an unsafe block has a `// SAFETY:` comment, identifiers in
+# prose are backticked, and every intra-doc link resolves to something the
+# reader can see. CI runs with `-D warnings`, so a missing doc fails the build
+# rather than drifting.
 [workspace.lints.rust]
 missing_docs = "warn"
 
@@ -66,6 +67,7 @@ missing_docs = "warn"
 missing_errors_doc = "warn"
 missing_panics_doc = "warn"
 missing_safety_doc = "warn"
+undocumented_unsafe_blocks = "warn"
 doc_markdown = "warn"
 too_long_first_doc_paragraph = "warn"
 

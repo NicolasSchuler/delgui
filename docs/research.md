@@ -97,6 +97,24 @@ reproducible test is `--no-gitconfig` (or overriding `HOME`) — which is why ev
 test in `fidelity.rs` sets `inherit_gitconfig: false`. The two variables have to be
 removed separately: delta 0.25.0 read both of them with that flag.
 
+Measured again on 2026-12-22 with delta 0.25.0, one source at a time and with a log of the files that
+delta opens. "Git" is what `git config` reports.
+
+| source | delta | Git |
+| --- | --- | --- |
+| `~/.gitconfig` and `~/.config/git/config`, or the one in `XDG_CONFIG_HOME` | yes | yes |
+| the repository's `.git/config`, from a subfolder too, and its `config.worktree` | yes | yes |
+| `include.path` and `includeIf` in those files | yes | yes |
+| `/etc/gitconfig` | yes | Homebrew's Git reads `/opt/homebrew/etc/gitconfig` instead |
+| `git -c`, which arrives as `GIT_CONFIG_PARAMETERS` | yes | yes |
+| `GIT_CONFIG_COUNT` with its keys and values | **no** | yes |
+| `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG` | **no** | yes |
+| `GIT_DIR` | **no** | yes |
+
+`config::discover` therefore takes the last three rows away from Git before it asks for the presets, and
+`-c` too, because delgui does not pass that on to delta. `the_listed_presets_are_those_that_delta_reads`
+holds the list to what delta draws.
+
 ## 5. Size limits are lower than they look
 
 5% of lines changed, timed end to end:
@@ -225,6 +243,28 @@ Leaking them instead is worse. Two descriptors per render, one render per keystr
 broke permanently after **123 renders**, roughly two minutes of typing, and every later render
 failed with "Too many open files". Both failure modes now have a test.
 
+The same complaint has a second cause on macOS, with every descriptor held open as it should be. Each
+process has its own `/dev/fd`, yet `stat` and `lstat` on `/dev/fd/N` can fail with `EBADF` while
+*another* process asks about the same number. Among four processes that kept asking about one number,
+about 6% of the calls failed. With a number each, none did. `open` never failed, and what `stat` did
+report was always a pipe.
+
+Before it opens its two inputs, Git calls `stat` and then `lstat` on both. A failed `lstat` ends it with
+exit 1, no patch and "Could not access '/dev/fd/N'":
+
+| neighbours asking about the same numbers | failed `git diff` runs |
+| --- | --- |
+| none | 0 of 60 |
+| 2 | 23 of 400 |
+| 6 | 301 of 1,500 |
+
+Git has read nothing by then, so a new run over new pipes has the same chance as the first.
+`over_two_inputs` allows five. Two tests that render many times show the difference. Each ran 80 times,
+three copies at once, next to three programs that kept asking about the same numbers. With one start per
+diff, `concurrent_renders_do_not_race_over_dev_fd_numbers` failed 5 times and
+`rendering_repeatedly_does_not_leak_descriptors` 7 times. With up to five, neither failed. The three
+programs only make it frequent: without them, four copies of the first test still failed once in 80 runs.
+
 ## 14. egui 0.36 font facts
 
 egui 0.36 rasterises through `skrifa`/`harfrust`/`vello_cpu`, **not `ab_glyph`**: `.ttc`
@@ -314,10 +354,10 @@ programmatic write is what stops one ⌘Z throwing a merge away.
 ## 16. One render path, and what it buys
 
 `delta a b` is documented as `diff -u a b | delta`, and it is: piping our own `git diff --no-index`
-into `delta` produces **byte-identical** output for every mode the app offers, for buffers and for
-real paths alike (`patch_path_matches_two_file_mode`). The one thing that differs is not the
-rendering — under `--color-only` delta passes Git's `diff --git a/dev/fd/7 …` header straight
-through, and two spawns get two descriptor numbers.
+into `delta` produces **byte-identical** output for every mode the app offers
+(`patch_path_matches_two_file_mode`). What differs is not the rendering but the names of the inputs:
+under `--color-only` delta passes Git's `diff --git a/dev/fd/7 …` header straight through, and for
+pipes Git writes no `index` line below it.
 
 So the app runs the diff step itself for *every* render, not only while merging. What that buys is
 everything decided before delta sees a patch, none of which reaches delta's argv or can be read back
@@ -346,8 +386,23 @@ mid-comment instead of whole:
  +static void brand_new()     +static void brand_new()
 ```
 
-`--no-ext-diff`, `--no-textconv` and `--no-color` are unconditional: they are safety and
-parseability, not shape.
+`--no-ext-diff`, `--no-textconv`, `--no-color`, `--text` and `-O/dev/null` are unconditional: they are
+safety and parseability, not shape.
+
+**Where Git runs matters too.** delta's two-file mode runs it in the current folder, and `--no-index`
+does not stop Git from reading the repository there. Measured with Git 2.56.1 on 2026-12-22:
+
+| in the folder | the comparison |
+| --- | --- |
+| `.gitattributes` or `.git/info/attributes` with `* binary` or `* -diff` | "Binary files differ" |
+| a damaged `.git/config`, or a mistyped `diff.algorithm` in it | Git exits 128 |
+| `diff.orderFile = name`, in a subfolder | Git exits 128 |
+| a worktree whose main repository is gone | Git exits 128 |
+
+Running Git in `/` with `--text` cures all of these from a terminal. `git difftool` starts its tool with
+`GIT_DIR` and `GIT_WORK_TREE=.`, which bring the repository back, so both have to go. `git mergetool`
+sets neither. A relative `diff.orderFile` in the user's own gitconfig is looked up from `/` and fails
+there, hence `-O/dev/null`.
 
 ## 17. Marking every hunk is free, or nearly
 

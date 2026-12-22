@@ -43,8 +43,8 @@ fn options() -> Options {
 /// delta's rendered output.
 fn hunks(base: &str, cand: &str, opts: &Options) -> Vec<Hunk> {
     let (left, right) = (
-        Input::Buffer(base.as_bytes().to_vec()),
-        Input::Buffer(cand.as_bytes().to_vec()),
+        Input::new(base.as_bytes().to_vec()),
+        Input::new(cand.as_bytes().to_vec()),
     );
     let patch = delta().diff(&left, &right, opts).expect("git diff");
     merge::parse(&patch)
@@ -54,8 +54,8 @@ fn hunks(base: &str, cand: &str, opts: &Options) -> Vec<Hunk> {
 fn pipeline(base: &str, cand: &str, opts: &Options) -> (Vec<Hunk>, Vec<Line>) {
     let delta = delta();
     let (left, right) = (
-        Input::Buffer(base.as_bytes().to_vec()),
-        Input::Buffer(cand.as_bytes().to_vec()),
+        Input::new(base.as_bytes().to_vec()),
+        Input::new(cand.as_bytes().to_vec()),
     );
     let patch = delta.diff(&left, &right, opts).expect("git diff");
     let rendered = delta.render_patch(&patch, opts).expect("delta");
@@ -205,8 +205,8 @@ fn dropping_the_marked_rows_restores_the_unmarked_rendering() {
         // Neither `side_by_side` nor `marked_hunks` reaches `git diff`, so
         // compute the patch once per `(context, case)` instead of four times.
         let (left, right) = (
-            Input::Buffer(base.as_bytes().to_vec()),
-            Input::Buffer(cand.as_bytes().to_vec()),
+            Input::new(base.as_bytes().to_vec()),
+            Input::new(cand.as_bytes().to_vec()),
         );
         let patch = delta.diff(&left, &right, &diff_opts).expect("git diff");
         let hunks = merge::parse(&patch);
@@ -337,8 +337,8 @@ fn every_hunk_is_marked_exactly_once_in_the_rendering() {
     assert!(!diff_opts.hunk_headers, "unified mode covers hunk_headers=false");
     let patches = par_map(CASES, |&(name, base, cand)| {
         let (left, right) = (
-            Input::Buffer(base.as_bytes().to_vec()),
-            Input::Buffer(cand.as_bytes().to_vec()),
+            Input::new(base.as_bytes().to_vec()),
+            Input::new(cand.as_bytes().to_vec()),
         );
         let patch = delta.diff(&left, &right, &diff_opts).expect("git diff");
         let hunks = merge::parse(&patch);
@@ -475,8 +475,8 @@ fn the_change_count_does_not_depend_on_the_context_width() {
         changed[i] = format!("changed {i}\n");
     }
     let (left, right) = (
-        Input::Buffer(lines.concat().into_bytes()),
-        Input::Buffer(changed.concat().into_bytes()),
+        Input::new(lines.concat().into_bytes()),
+        Input::new(changed.concat().into_bytes()),
     );
     let mut hunks = Vec::new();
     for context in [0, 3, 1_000_000] {
@@ -508,8 +508,8 @@ fn mismatched_marks_never_remove_a_row_of_file_content() {
 fn comparison(base: &str, candidate: &str, opts: &Options, mode: Mode) -> Comparison {
     compare(
         delta(),
-        &Input::Buffer(base.as_bytes().to_vec()),
-        &Input::Buffer(candidate.as_bytes().to_vec()),
+        &Input::new(base.as_bytes().to_vec()),
+        &Input::new(candidate.as_bytes().to_vec()),
         opts,
         mode,
         &Cancel::default(),
@@ -525,6 +525,30 @@ fn marker_content_is_drawn_verbatim_without_unsafe_actions() {
         assert_eq!(diff.hunks, Err(HunkUnavailable::Unmapped));
         assert_eq!(diff.lines.iter().map(Line::plain_text).collect::<Vec<_>>(), ["␟foo", "␟bar"]);
     }
+}
+
+/// Previous and Next scroll to the first row of a difference. A merge draws a
+/// separator of its own after the last one.
+#[test]
+fn a_difference_starts_at_its_header_and_ends_before_the_separator() {
+    let side = |mark: &str| -> String {
+        let line = |i| if [5, 45].contains(&i) { format!("line {i} {mark}\n") } else { format!("line {i}\n") };
+        (0..60).map(line).collect()
+    };
+    let ends = |hunk_headers| {
+        let opts = Options { hunk_headers, ..options() };
+        let diff = comparison(&side("old"), &side("new"), &opts, Mode::Read);
+        let text = |row: usize| diff.lines[row].plain_text();
+        diff.hunks.unwrap().iter().map(|(_, rows)| (text(rows.start), text(rows.end - 1))).collect::<Vec<_>>()
+    };
+    let bare = ends(false);
+    assert_eq!(bare.len(), 2);
+    // What delta draws in front of a line does not matter here.
+    for ((first, last), i) in bare.iter().zip([5, 45]) {
+        assert!(first.ends_with(&format!("line {i} old")) && last.ends_with(&format!("line {i} new")), "{bare:?}");
+    }
+    let headers = ends(true);
+    assert!(headers[0].0.starts_with("6: line 4") && headers[1].0.starts_with("46: line 44"), "{headers:?}");
 }
 
 #[test]
@@ -599,13 +623,22 @@ fn text_that_delta_wraps_over_several_rows_is_found_in_its_hunk() {
 }
 
 #[test]
-fn a_path_can_be_read_but_not_verified_for_takes() {
-    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/config_before.rs");
-    let diff = compare(delta(), &Input::Path(file), &Input::Buffer(Vec::new()),
+fn bytes_that_are_not_text_can_be_read_but_not_verified_for_takes() {
+    let diff = compare(delta(), &Input::new(b"caf\xe9\n"), &Input::new("café\n"),
         &options(), Mode::Merge, &Cancel::default()).unwrap();
     assert!(!diff.is_equal());
     assert!(!diff.lines.is_empty());
     assert_eq!(diff.hunks, Err(HunkUnavailable::Unverified));
+}
+
+/// Taking a difference copies a range of lines, so the user's `diff.algorithm`
+/// and `diff.indentHeuristic` must not decide where one begins.
+#[test]
+fn a_merge_states_how_git_divides_the_differences() {
+    let args = Mode::Merge.options(&Options::default()).git_diff_args();
+    for arg in ["--diff-algorithm=myers", "--no-indent-heuristic", "--unified=0", "--inter-hunk-context=0"] {
+        assert!(args.iter().any(|given| given == arg), "{arg} is not among {args:?}");
+    }
 }
 
 #[test]
@@ -628,7 +661,7 @@ fn comparison_keeps_ordered_presets_and_extra_delta_options() {
 
 /// Git's hunks as the rules for two versions take them.
 fn exact(from: &str, to: &str) -> Vec<Hunk> {
-    exact_hunks(delta(), &Input::Buffer(from.into()), &Input::Buffer(to.into()), &options(), &Cancel::default())
+    exact_hunks(delta(), &Input::new(from), &Input::new(to), &options(), &Cancel::default())
         .unwrap_or_else(|error| panic!("{error}: {from:?} to {to:?}"))
 }
 
@@ -901,7 +934,7 @@ fn additions_and_deletions_are_told_apart_at_both_ends_of_a_file() {
 #[test]
 fn exact_hunks_leave_out_nothing_that_the_screen_ignores() {
     let ignoring = Options { whitespace: Whitespace::All, ignore_matching: Some(".*".into()), context: 3, ..options() };
-    let (left, right) = (Input::Buffer("a\nb\nc\n".into()), Input::Buffer(" a\nb\n c\n".into()));
+    let (left, right) = (Input::new("a\nb\nc\n"), Input::new(" a\nb\n c\n"));
     let hunks = exact_hunks(delta(), &left, &right, &ignoring, &Cancel::default()).unwrap();
     assert_eq!(hunks.iter().map(|hunk| hunk.old.clone()).collect::<Vec<_>>(), [0..1, 2..3]);
     assert_eq!(exact_hunks(delta(), &left, &left, &ignoring, &Cancel::default()).unwrap(), []);
@@ -909,13 +942,9 @@ fn exact_hunks_leave_out_nothing_that_the_screen_ignores() {
 
 #[test]
 fn exact_hunks_are_refused_for_inputs_they_cannot_be_checked_against() {
-    let text = Input::Buffer("a\n".into());
-    let file = Input::Path(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"));
-    let others = [("a file", file), ("not UTF-8", Input::Buffer(b"\xff\n".to_vec())), ("binary", Input::Buffer(b"a\0b\n".to_vec()))];
-    for (name, other) in others {
-        let answer = exact_hunks(delta(), &text, &other, &options(), &Cancel::default());
-        assert!(matches!(answer, Err(HunksError::Unverified)), "{name}: {answer:?}");
-    }
+    let text = Input::new("a\n");
+    let answer = exact_hunks(delta(), &text, &Input::new(b"\xff\n"), &options(), &Cancel::default());
+    assert!(matches!(answer, Err(HunksError::Unverified)), "not UTF-8: {answer:?}");
     let cancel = Cancel::default();
     cancel.cancel();
     let answer = exact_hunks(delta(), &text, &text, &options(), &cancel);

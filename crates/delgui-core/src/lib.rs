@@ -19,6 +19,7 @@ pub mod language;
 mod markers;
 pub mod merge;
 mod process;
+mod programs;
 pub mod watch;
 
 pub use ansi::{Color, Line, Span, Style};

@@ -4,7 +4,7 @@
 
 Run `delgui --version` and `delgui --help` to check the installed build. This guide describes the version it comes with. Install delgui with Homebrew (`brew install NicolasSchuler/tap/delgui`), the shell installer or a release archive.
 
-delgui requires delta 0.18 or newer and Git 2.42 or newer with named pipe support on `PATH`. A Git repository is optional for everyday comparisons. Launch from a terminal, including on macOS.
+delgui requires delta 0.18 or newer and Git 2.42 or newer with named pipe support, on `PATH` or where Homebrew, MacPorts or Cargo install them. A Git repository is optional for everyday comparisons. Launch from a terminal, including on macOS.
 
 - `delgui` opens two editable panels. Paste the original into A and a revision into B, then choose **Compare**.
 - `delgui a.txt b.txt c.txt` compares each candidate with a single baseline. Switch tabs to change candidates.

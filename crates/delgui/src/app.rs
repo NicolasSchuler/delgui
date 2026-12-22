@@ -528,8 +528,8 @@ const SETTINGS_DRAWER_WIDTH: f32 = 400.0;
 
 impl App {
     pub fn new(delta: Delta, settings: Settings, launch: Launch) -> Self {
-        let themes = delta.try_syntax_themes();
-        Self::with_catalogs(delta, settings, launch, themes, config::try_discover(None))
+        let themes = delta.syntax_themes();
+        Self::with_catalogs(delta, settings, launch, themes, config::discover(None))
     }
 
     #[cfg(test)]

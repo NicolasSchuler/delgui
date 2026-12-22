@@ -17,6 +17,23 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   renders per keystroke, so a few minutes of typing hit the 256-descriptor ceiling a
   Finder-launched process gets and broke the session;
   `rendering_repeatedly_does_not_leak_descriptors` is that one.
+- **A Git that could not look at its pipes is started again.** On macOS a program that asks about
+  `/dev/fd/N` can be told that it is closed, only because another program asked about the same number
+  at that moment. Git then exits 1 with "Could not access '/dev/fd/N'" and no patch, without having
+  read anything. `over_two_inputs` recognises exactly that and runs the diff over new pipes, five
+  times at most. It repeats no other failure (`research.md` §13).
+- **The diff step runs outside every repository.** Two buffers belong to none, so `git_diff_command`
+  starts Git in `/`, without the `GIT_DIR` and `GIT_WORK_TREE` that `git difftool` sets for its tools,
+  and with `--text` and `-O/dev/null`. In the folder delgui was started in, a `.gitattributes` with
+  `* binary` reduced every comparison to "Binary files differ", and a damaged `.git/config` or a
+  `diff.orderFile` that Git could not find stopped them all. The user's own gitconfig still shapes a
+  plain diff; a repository's does not. `require_git` runs the same command at start-up, so the check
+  and the renders cannot disagree about a folder. delta keeps `Options::working_dir`, because a
+  repository's `[delta]` section is meant to apply.
+- **Presets are listed from the files delta reads.** Git follows `GIT_CONFIG_GLOBAL`,
+  `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG` and `GIT_DIR` to other files and delta does
+  not (`research.md` §4). `config::discover` therefore keeps them from Git. A preset that only Git
+  sees could be ticked and would change nothing.
 - **delta infers syntax from the right-hand path only.** So `App::resolve_language` consults the
   *shown* panel before the reference, and since the GUI hands every panel over as a `/dev/fd/N`
   buffer (see [Panels](#panels) below), every render needs `--default-language`. In delta it is only a
@@ -55,7 +72,7 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
 - **Watch the parent directory.** Editors may replace a file or its parent by rename.
   `FileWatcher` checks directory identity, rebinds replaced directories and handles rescan
   events. `Following` coalesces notifications per path. `watch_rerender` covers both the
-  direct path API and the GUI reload, buffer snapshot and cache pipeline.
+  core rendering the new contents and the GUI reload, buffer snapshot and cache pipeline.
 - **Rendering is single-flight, debounced, and abandons stale work.** `App::schedule` starts a
   render only when none is running, and `poll` drops what comes back under a stale `RenderKey`, so a
   late answer neither replaces a newer diff nor reports an error for text that has changed since.
@@ -89,8 +106,8 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   `git diff --no-index` itself, so `Delta::diff` runs that step and `Delta::render_patch` pipes the
   same bytes back in to be drawn. The two are byte-identical — `research.md` §7 and §15 measured
   it, and `patch_path_matches_two_file_mode` pins it against delta's native two-file invocation
-  (normalizing only `--color-only` and `--raw`'s Git header/hunk-header colours from delta's
-  internal `git diff --color=always`).
+  (normalizing only Git's own header lines under `--color-only` and `--raw`: delta's internal
+  `git diff --color=always` colours them, and Git writes an `index` line for files but not for pipes).
   What it buys is that the app knows the diff it is showing: the context width and the hunk ranges
   are decided before delta sees a patch, never reach delta's argv, and cannot be read back out of
   the rendering. Do not "simplify" it back to `Delta::render` for the non-merge case, and do not
@@ -105,8 +122,8 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   splices from. A plain render must leave those alone: `diff.indentHeuristic` is on by default and
   decides whether an added function arrives whole or split mid-comment, and delta's own two-file
   mode honours it — forcing it off everywhere would make every ordinary diff worse than the one
-  delta would have drawn. `--no-ext-diff`, `--no-textconv` and `--no-color` are not in that
-  bargain; they are unconditional.
+  delta would have drawn. `--no-ext-diff`, `--no-textconv`, `--no-color`, `--text` and `-O/dev/null`
+  are not in that bargain; they are unconditional.
 - **`Options::fingerprint` includes both argument lists and the working directory.** The cache key is built from
   it, and a setting that shapes the diff without reaching delta's argv — the context width, an
   ignore flag — would otherwise leave the cache serving the previous render forever. Spelling the
@@ -175,7 +192,8 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   not, and a successful save publishes immediately because Save and quit can close in that same
   frame. Measured against real git: the four placeholders expand as documented, the temp files
   keep the original extension (so delta still infers the syntax), exit 0 stages the file and exit
-  1 leaves it conflicted. Git may also restore a backup over the working file.
+  1 leaves it conflicted. `End::status` in `main.rs` gives every way a run can end its number, so a
+  start that fails leaves the conflict alone too. Git may also restore a backup over the working file.
   `MergeSession` keeps expected bytes when a result restarts. A disk recovery copy and a
   result export are separate operations. Only replacing Git's destination entry resolves it.
   Hard links and symlinks to input files remain protected.

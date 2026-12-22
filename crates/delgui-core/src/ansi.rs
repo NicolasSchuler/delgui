@@ -174,7 +174,7 @@ struct Sink {
     style: Style,
     link: Option<String>,
     /// Escapes we did not recognise. The research predicts this stays empty;
-    /// `unknown_escapes` exists so a regression shows up as a test failure
+    /// `parse_reporting_unknown` exists so a regression shows up as a test failure
     /// rather than as silently mis-rendered output.
     unknown: Vec<String>,
 }
@@ -379,6 +379,14 @@ mod tests {
         assert_eq!(spans[0].link.as_deref(), Some("file:///example.rs"));
         assert_eq!(spans[1].link, spans[0].link);
         assert_eq!(spans[2].link, None);
+    }
+
+    /// A changed empty line has a background and no text.
+    #[test]
+    fn a_last_row_that_is_only_background_is_kept_without_a_newline() {
+        let lines = parse(b"\x1b[41m\x1b[0K");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].fill_to_eol, Some(Color::Indexed(1)));
     }
 
     #[test]
