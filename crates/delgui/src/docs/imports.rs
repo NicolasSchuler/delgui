@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// A name from its crate on, such as `["delgui", "app", "files", "atomic_write"]`.
 pub(super) type Name = Vec<String>;
 
+#[derive(Clone)]
 struct Module {
     /// What the page calls it, such as `app/files`. A module written inside a
     /// file is a part of the file's.
@@ -23,24 +24,44 @@ struct Module {
 }
 
 /// Every module that is not only for tests, by its full name.
-pub(super) struct Sources(BTreeMap<Name, Module>);
+pub(super) struct Sources {
+    modules: BTreeMap<Name, Module>,
+    /// What the modules in each file take, see [`Self::names`].
+    taken: BTreeMap<String, BTreeSet<Name>>,
+}
 
 impl Sources {
     /// Both crates, from their root files on. `read` returns the file at a path in
     /// the repository.
     pub(super) fn new(read: impl Fn(&str) -> String) -> Self {
-        let mut sources = Self(BTreeMap::new());
+        let mut sources = Self { modules: BTreeMap::new(), taken: BTreeMap::new() };
         for (name, root) in [("delgui_core", "lib"), ("delgui", "main")] {
             sources.add(vec![name.to_owned()], root.to_owned(), &read);
         }
-        sources
+        sources.follow()
+    }
+
+    /// The same sources with `code` at the end of `file`, as the page calls it.
+    /// Reads only that file again.
+    pub(super) fn with(&self, file: &str, code: &str, read: impl Fn(&str) -> String) -> Self {
+        let (place, _) = self.modules.iter().find(|(_, module)| module.file == file).expect("a file of the two crates");
+        let mut planted = Self { modules: self.modules.clone(), taken: BTreeMap::new() };
+        planted.add(place.clone(), file.to_owned(), &|path: &str| format!("{}\n{code}\n", read(path)));
+        planted.follow()
+    }
+
+    /// Follow every name to where it is from.
+    fn follow(mut self) -> Self {
+        let files: BTreeSet<&str> = self.modules.values().map(|module| module.file.as_str()).collect();
+        self.taken = files.into_iter().map(|file| (file.to_owned(), self.taken_by(file))).collect();
+        self
     }
 
     fn add(&mut self, mut place: Name, file: String, read: &impl Fn(&str) -> String) {
         let source = read(&format!("crates/{}/src/{file}.rs", place[0].replace('_', "-")));
         let tokens = without_tests(&tokens(&source));
         let module = || Module { file: file.clone(), imports: Vec::new(), mentions: BTreeSet::new() };
-        self.0.insert(place.clone(), module());
+        self.modules.insert(place.clone(), module());
         let (mut files, mut braces, mut rest) = (Vec::new(), Vec::new(), &tokens[..]);
         let mut before = ["", ""];
         while let [token, behind @ ..] = rest {
@@ -49,7 +70,7 @@ impl Sources {
                 ("mod", [name, ";", ..]) => files.push([&place[..], &[(*name).to_owned()]].concat()),
                 ("mod", [name, "{", behind @ ..]) => {
                     place.push((*name).to_owned());
-                    self.0.insert(place.clone(), module());
+                    self.modules.insert(place.clone(), module());
                     braces.push(true);
                     rest = behind;
                 }
@@ -60,7 +81,7 @@ impl Sources {
                     }
                 }
                 ("use", [first, ..]) if *first != "<" => {
-                    let imports = &mut self.0.get_mut(&place).unwrap().imports;
+                    let imports = &mut self.modules.get_mut(&place).unwrap().imports;
                     rest = import(behind, Vec::new(), imports);
                 }
                 // Behind a dot or a type in angle brackets is something of its own.
@@ -70,7 +91,7 @@ impl Sources {
                         path.push((*next).to_owned());
                         rest = behind;
                     }
-                    self.0.get_mut(&place).unwrap().mentions.insert(path);
+                    self.modules.get_mut(&place).unwrap().mentions.insert(path);
                 }
                 _ => {}
             }
@@ -84,16 +105,20 @@ impl Sources {
 
     /// Everything that the module which the page calls `file` takes from
     /// elsewhere, and from its own other parts.
-    pub(super) fn names(&self, file: &str) -> BTreeSet<Name> {
+    pub(super) fn names(&self, file: &str) -> impl Iterator<Item = &Name> {
+        self.taken.get(file).into_iter().flatten()
+    }
+
+    fn taken_by(&self, file: &str) -> BTreeSet<Name> {
         let mut found = BTreeSet::new();
-        for (place, module) in self.0.iter().filter(|(_, module)| module.file == file) {
+        for (place, module) in self.modules.iter().filter(|(_, module)| module.file == file) {
             let globs = module.imports.iter().filter(|(name, _)| name == "*");
             let globs: Vec<Name> = globs.filter_map(|(_, path)| self.resolve(place, path, &[])).collect();
             found.extend(module.imports.iter().filter_map(|(_, path)| self.resolve(place, path, &globs)));
             for path in &module.mentions {
                 let name = self.resolve(place, path, &globs);
                 // A variable can have the name of a module, and `ui` often does.
-                found.extend(name.filter(|name| path.len() > 1 || !self.0.contains_key(name)));
+                found.extend(name.filter(|name| path.len() > 1 || !self.modules.contains_key(name)));
             }
         }
         found
@@ -101,7 +126,7 @@ impl Sources {
 
     /// The module that has `name`, as the page calls it.
     pub(super) fn home(&self, name: &[String]) -> Option<&str> {
-        (1..=name.len()).rev().find_map(|length| self.0.get(&name[..length])).map(|module| module.file.as_str())
+        (1..=name.len()).rev().find_map(|length| self.modules.get(&name[..length])).map(|module| module.file.as_str())
     }
 
     /// Whether `name` is from `other`: a module or one below it, or else a path
@@ -119,9 +144,9 @@ impl Sources {
     /// below it counted in.
     pub(super) fn arrow(&self, module: &str) -> String {
         let (mut near, mut core) = (BTreeSet::new(), BTreeSet::new());
-        let in_core = self.0.iter().any(|(place, found)| found.file == module && place[0] == "delgui_core");
-        for name in self.files().into_iter().filter(|file| is_below(file, module)).flat_map(|file| self.names(file)) {
-            let Some(home) = self.home(&name).filter(|home| !is_below(home, module)) else { continue };
+        let in_core = self.modules.iter().any(|(place, found)| found.file == module && place[0] == "delgui_core");
+        for name in self.files().filter(|file| is_below(file, module)).flat_map(|file| self.names(file)) {
+            let Some(home) = self.home(name).filter(|home| !is_below(home, module)) else { continue };
             let constant = name.last().is_some_and(|last| !last.contains(char::is_lowercase));
             match (home, module.strip_prefix("app/")) {
                 ("app", Some(_)) => {}
@@ -146,8 +171,8 @@ impl Sources {
         if uses.is_empty() { String::new() } else { format!("[-> {}]", uses.join(", ")) }
     }
 
-    pub(super) fn files(&self) -> BTreeSet<&str> {
-        self.0.values().map(|module| module.file.as_str()).collect()
+    pub(super) fn files(&self) -> impl Iterator<Item = &str> {
+        self.taken.keys().map(String::as_str)
     }
 
     /// The full name of what `path` means in the module at `place`, which imports
@@ -171,7 +196,7 @@ impl Sources {
             let sees_imports = place.starts_with(&name) || name.len() == 1;
             match (word.as_str(), sees_imports.then(|| self.look_up(&name, word)).flatten()) {
                 ("super", _) => name.truncate(name.len() - 1),
-                ("*", _) if self.0.contains_key(&name) => {}
+                ("*", _) if self.modules.contains_key(&name) => {}
                 (_, Some(found)) => name = found,
                 (_, None) => name.push(word.clone()),
             }
@@ -183,10 +208,10 @@ impl Sources {
     /// it or something it imports.
     fn look_up(&self, place: &[String], word: &str) -> Option<Name> {
         let below = [place, &[word.to_owned()]].concat();
-        if self.0.contains_key(&below) {
+        if self.modules.contains_key(&below) {
             return Some(below);
         }
-        let (_, path) = self.0.get(place)?.imports.iter().find(|(name, _)| name == word)?;
+        let (_, path) = self.modules.get(place)?.imports.iter().find(|(name, _)| name == word)?;
         // `use egui::{self, Ui}`: the first word is the crate and not the import.
         if path[0] == word { Some(path.clone()) } else { self.resolve(place, path, &[]) }
     }

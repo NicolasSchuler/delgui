@@ -190,9 +190,9 @@ impl From<DeltaError> for HunksError {
 /// Git's hunks between two buffers, exact and verified, without a rendering.
 ///
 /// These are the hunks [`compare`] offers in [`Mode::Merge`]: one for each
-/// difference, whatever the preferences ignore on screen. The rules in
-/// [`merge`] take them, for an ancestor and a side as well as for an ancestor
-/// and a result.
+/// difference, whatever the preferences ignore on screen. Only their places can
+/// differ, see [`merge::as_exact`]. The rules in [`merge`] take them, for an
+/// ancestor and a side as well as for an ancestor and a result.
 ///
 /// # Errors
 ///
@@ -206,8 +206,12 @@ pub fn exact_hunks(
     preferences: &Options,
     cancel: &Cancel,
 ) -> Result<Vec<Hunk>, HunksError> {
-    let patch = delta.diff_cancellable(left, right, &Mode::Merge.options(preferences), cancel)?;
-    let hunks = merge::parse(&patch);
+    // A line of context makes Git read both texts to their ends. Without any it
+    // drops equal blocks there, and `git merge-file`, which these places have to
+    // agree with, does not.
+    let opts = Options { context: 1, ..Mode::Merge.options(preferences) };
+    let patch = delta.diff_cancellable(left, right, &opts, cancel)?;
+    let hunks = merge::runs(&patch);
     if verified(left, right, &hunks) { Ok(hunks) } else { Err(HunksError::Unverified) }
 }
 

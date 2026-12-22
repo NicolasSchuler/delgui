@@ -13,6 +13,12 @@
 //! The times below are CPU seconds on an Apple M4 at 160 columns, with delta
 //! 0.25.0 where no version is named.
 
+use std::borrow::Cow;
+use std::iter;
+
+use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
+
+use crate::ansi;
 use crate::merge::{Hunk, parse_header};
 
 /// Rows any line may continue on, side by side with Wrap on.
@@ -218,11 +224,11 @@ fn long_lines(patch: &[u8], room: &Room, length: usize) -> (Vec<Long>, Vec<[Comp
             Compared { characters: line.len() + spaces, length: line.len() }
         } else {
             let text = String::from_utf8_lossy(&line[1..]);
-            let text = text.strip_suffix('\r').unwrap_or(&text);
-            let read = 1 + text.chars().map(|c| width(c, 1)).sum::<usize>();
+            let text = drawn(text.strip_suffix('\r').unwrap_or(&text));
+            let read = 1 + text.width();
             long.push(Long {
                 changed,
-                rows: sides.iter().map(|side| rows(text, columns[*side], room.tab)).max().unwrap_or(1),
+                rows: sides.iter().map(|side| rows(&text, columns[*side], room.tab)).max().unwrap_or(1),
                 length: read,
             });
             Compared { characters: 1 + text.chars().count() + spaces, length: read }
@@ -268,12 +274,14 @@ fn format_width(format: &str, digits: usize) -> usize {
 /// Rows `text` fills. Every row but the last ends in a wrap mark, and a wide
 /// character that would not fit in front of it moves to the next row.
 fn rows(text: &str, columns: usize, tab: usize) -> usize {
-    let mut rest = text.chars().map(|c| width(c, tab)).sum::<usize>();
     // Tabs become spaces before delta wraps, and those can be split.
-    let mut widths = text.chars().flat_map(|c| {
-        let (count, each) = if c == '\t' { (tab, 1) } else { (1, width(c, tab)) };
-        std::iter::repeat_n(each, count)
-    }).peekable();
+    let (mut rest, mut widths) = (0, Vec::with_capacity(text.len()));
+    for character in characters(text) {
+        let (count, each) = if character == "\t" { (tab, 1) } else { (1, character.width()) };
+        widths.extend(iter::repeat_n(each, count));
+        rest += count * each;
+    }
+    let mut widths = widths.into_iter().peekable();
     let mut rows = 1;
     while rest > columns {
         let mut used = 0;
@@ -286,19 +294,39 @@ fn rows(text: &str, columns: usize, tab: usize) -> usize {
     rows
 }
 
-/// Terminal columns of one character: the wide blocks of Unicode, the marks
-/// that take none, and one for the rest. An odd character counted wrongly moves
-/// the result by a column, which only matters to a line at the very limit.
-fn width(c: char, tab: usize) -> usize {
-    match c {
-        '\t' => tab,
-        '\u{300}'..='\u{36f}' | '\u{200b}'..='\u{200f}' | '\u{fe00}'..='\u{fe0f}' => 0,
-        '\u{1100}'..='\u{115f}' | '\u{2e80}'..='\u{303e}' | '\u{3041}'..='\u{a4cf}'
-        | '\u{ac00}'..='\u{d7a3}' | '\u{f900}'..='\u{faff}' | '\u{fe30}'..='\u{fe6f}'
-        | '\u{ff00}'..='\u{ff60}' | '\u{ffe0}'..='\u{ffe6}' | '\u{1f300}'..='\u{1f64f}'
-        | '\u{1f680}'..='\u{1f6ff}' | '\u{1f900}'..='\u{1f9ff}' | '\u{20000}'..='\u{3fffd}' => 2,
-        _ => 1,
+/// What delta draws of `text`: it takes out the colours of a pasted log.
+fn drawn(text: &str) -> Cow<'_, str> {
+    if !text.contains('\u{1b}') {
+        return Cow::Borrowed(text);
     }
+    let rows = ansi::parse(text.as_bytes());
+    Cow::Owned(rows.into_iter().flat_map(|row| row.spans).map(|span| span.text).collect())
+}
+
+/// `text` one character after the other as a reader sees them. What makes the one
+/// before it no wider belongs to that, such as an accent, and so does the sign
+/// without a width that turns `⚠` into an emoji of two columns.
+fn characters(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    iter::from_fn(move || {
+        let mut end = rest.chars().next()?.len_utf8();
+        // The last part with a width of its own is all that the next one can join,
+        // and a line can consist of thousands of parts that do.
+        let mut last = 0;
+        for next in rest[end..].chars().take_while(|next| !next.is_ascii()) {
+            let longer = end + next.len_utf8();
+            if next.width() != Some(0) {
+                if rest[last..longer].width() > rest[last..end].width() {
+                    break;
+                }
+                last = end;
+            }
+            end = longer;
+        }
+        let (character, after) = rest.split_at(end);
+        rest = after;
+        Some(character)
+    })
 }
 
 /// The largest limit from `least` to `most` that `affordable` accepts. It is
@@ -369,6 +397,18 @@ mod tests {
 
     /// The characters that delta gets to compare decide it: not those behind a
     /// cut, a wide one only once, and a tab as the spaces it becomes.
+    #[test]
+    fn a_line_is_measured_in_the_characters_a_reader_sees() {
+        let split = |text: &str| characters(text).map(str::to_owned).collect::<Vec<_>>();
+        let each = ["a", "e\u{301}", "日", "⚠\u{fe0f}", "👩\u{200d}🚀", "✅", "."];
+        assert_eq!(split(&each.concat()), each);
+        assert_eq!(split(""), [""; 0]);
+        // Measured from its start again for every part, this one takes minutes.
+        let joined = "👩\u{200d}".repeat(100_000);
+        assert_eq!((split(&joined).len(), rows(&joined, 3, 8)), (1, 1));
+        assert_eq!(drawn("\u{1b}[1;32mok\u{1b}[0m \u{1b}]8;;https://example.com\u{7}here\u{1b}]8;;\u{7}"), "ok here");
+    }
+
     #[test]
     fn lines_are_compared_by_words_only_when_too_much_of_them_is_left() {
         let whole_words = |removed: &str, added: &str, room: &Room| {

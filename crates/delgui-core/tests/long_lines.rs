@@ -81,7 +81,13 @@ fn assert_cuts_are_counted(base: &Options, tab: usize, layout: &Layout) {
         .map(|length| line("a", 1, length, last)).collect::<String>();
     // A tab is one character where delta counts what it reads.
     let tab = if side_by_side { tab } else { 1 };
-    let every = |last| plain(last) + &[("日", 2), ("\t", tab), ("한x", 3), ("😀", 2), ("e\u{301}", 1)].iter()
+    // The second row holds a sign that only an invisible character makes wide, an emoji made
+    // of two, and the colour of a pasted log, which delta takes out of the text. The sign has
+    // a space after it, or delta would measure that character with the changed word.
+    let every = |last| plain(last) + &[
+        ("日", 2), ("\t", tab), ("한x", 3), ("😀", 2), ("e\u{301}", 1), ("✅", 2), ("⭐ ", 3),
+        ("⚠\u{fe0f} ", 3), ("👩\u{200d}🚀", 2), ("\u{1b}[32mok\u{1b}[0m", 2),
+    ].iter()
         .flat_map(|&(pattern, each)| {
             // A wide character that no longer fits leaves a gap in every row.
             let gap = if side_by_side && wrap { MAX_WRAP_LINES as usize } else { 1 };

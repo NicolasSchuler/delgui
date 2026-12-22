@@ -60,8 +60,47 @@ pub fn parse(unified_diff: &[u8]) -> Vec<Hunk> {
         .collect()
 }
 
-/// How many separate changes a unified diff holds: runs of added and removed
-/// lines with nothing unchanged between them.
+/// Every separate change in a unified diff, as the hunk it would be without
+/// context: a run of removed and added lines with nothing unchanged between them.
+///
+/// At zero context these are the hunks that [`parse`] finds.
+pub fn runs(unified_diff: &[u8]) -> Vec<Hunk> {
+    let mut runs: Vec<Hunk> = Vec::new();
+    // Which line of each side comes next, and what the header above named.
+    let mut at: Option<(usize, usize, String)> = None;
+    let mut in_run = false;
+    for line in unified_diff.split(|byte| *byte == b'\n') {
+        let sign = line.first();
+        // Inside a hunk a header is the only line that can begin with `@`.
+        if sign == Some(&b'@') {
+            at = parse_header(&String::from_utf8_lossy(line)).map(|hunk| (hunk.old.start, hunk.new.start, hunk.context));
+            in_run = false;
+            continue;
+        }
+        // The two file-name lines above the first header begin with `-` and `+` too.
+        let Some((old, new, context)) = &mut at else { continue };
+        match sign {
+            Some(sign @ (b'-' | b'+')) => {
+                if !in_run {
+                    runs.push(Hunk { old: *old..*old, new: *new..*new, context: context.clone() });
+                    in_run = true;
+                }
+                if let Some(run) = runs.last_mut() {
+                    let (line, range) = if *sign == b'-' { (old, &mut run.old) } else { (new, &mut run.new) };
+                    *line += 1;
+                    range.end = *line;
+                }
+            }
+            // `\ No newline at end of file` annotates the line above it, so a
+            // removed line and its replacement on either side are one change.
+            Some(b'\\') => {}
+            _ => (*old, *new, in_run) = (*old + 1, *new + 1, false),
+        }
+    }
+    runs
+}
+
+/// How many separate changes a unified diff holds, see [`runs`].
 ///
 /// The same as the number of hunks at zero context, and more than it at any
 /// other width -- far more when the context is the whole file, where git
@@ -70,24 +109,7 @@ pub fn parse(unified_diff: &[u8]) -> Vec<Hunk> {
 /// it. Where each one was *drawn* is not known and is not derived: side by
 /// side, delta decides how removed and added lines share rows.
 pub fn change_count(unified_diff: &[u8]) -> usize {
-    let (mut count, mut in_hunk, mut in_change) = (0, false, false);
-    for line in unified_diff.split(|byte| *byte == b'\n') {
-        match line.first() {
-            // The two file-name lines above the first hunk begin with `-` and
-            // `+` as well, which is what `in_hunk` is for. Inside a hunk a
-            // header is the only line that can begin with `@`.
-            Some(b'@') if line.starts_with(b"@@ -") => (in_hunk, in_change) = (true, false),
-            Some(b'+' | b'-') if in_hunk => {
-                count += usize::from(!in_change);
-                in_change = true;
-            }
-            // `\ No newline at end of file` annotates the line above it, so a
-            // removed line and its replacement on either side are one change.
-            Some(b'\\') => {}
-            _ => in_change = false,
-        }
-    }
-    count
+    runs(unified_diff).len()
 }
 
 /// Which hunks have `text` in one of their lines, as positions in [`parse`]'s
@@ -279,6 +301,38 @@ pub fn verify(base: &str, cand: &str, hunks: &[Hunk]) -> bool {
     b[bi..] == c[ci..]
 }
 
+/// The hunks of a merge on screen, in the places where
+/// [`exact_hunks`](crate::comparison::exact_hunks) has them. [`effect`] and
+/// [`Changes::conflict_at`] compare places, so they need them from here.
+///
+/// A line added among equal ones could be any of these, and Git names the last.
+/// Without context lines it does not look that far: it first drops what both texts
+/// end with, in blocks of a kilobyte. Taking the hunk gives the same text in both
+/// places, but only one of them is where another diff has the same change.
+pub fn as_exact<'a>(hunks: impl IntoIterator<Item = &'a Hunk>, old: &str, new: &str) -> Vec<Hunk> {
+    let mut hunks: Vec<Hunk> = hunks.into_iter().cloned().collect();
+    // Below every other hunk Git has seen the text up to the next one.
+    if let Some(last) = hunks.last_mut() {
+        let steps = match (last.old.is_empty(), last.new.is_empty()) {
+            (true, false) => repeats(new, &last.new),
+            (false, true) => repeats(old, &last.old),
+            // Lines that were replaced stay with each other.
+            _ => 0,
+        };
+        for range in [&mut last.old, &mut last.new] {
+            *range = range.start + steps..range.end + steps;
+        }
+    }
+    hunks
+}
+
+/// How many lines further down `range` could stand in `text` without a difference.
+fn repeats(text: &str, range: &Range<usize>) -> usize {
+    let lines = lines(text);
+    let (Some(from), Some(below)) = (lines.get(range.start..), lines.get(range.end..)) else { return 0 };
+    from.iter().zip(below).take_while(|(line, below)| line == below).count()
+}
+
 /// What two sides changed in one ancestor, as [`independent`] sorts it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Changes {
@@ -359,7 +413,8 @@ impl Changes {
     /// changed since then is looked up in the ancestor.
     ///
     /// Taking or typing anything in a conflict decides it, also where the sides
-    /// changed several lines of it separately.
+    /// changed several lines of it separately. Where both only added something,
+    /// that takes a new line there: work on the lines around it decides nothing.
     pub fn outstanding(&self, since_seed: &[Hunk], made: &[Hunk]) -> Outstanding {
         let mut taken: Vec<&Hunk> = self.ours.iter().chain(&self.theirs).collect();
         taken.sort_by_key(|hunk| hunk.old.start);
@@ -378,7 +433,7 @@ impl Changes {
         let lost = |hunks: &[Hunk]| {
             hunks
                 .iter()
-                .filter(|hunk| place(&seeded(hunk.old.start, hunk.new.len()), since_seed).is_none())
+                .filter(|hunk| !touching(since_seed, &seeded(hunk.old.start, hunk.new.len()), |hunk| &hunk.old).is_empty())
                 .filter_map(|hunk| place(&hunk.old, made))
                 .collect()
         };
@@ -395,8 +450,8 @@ impl Changes {
 
     /// Which of the [`conflicts`](Self::conflicts) taking `hunk` would decide.
     ///
-    /// `hunk` leads from a result to one of the two sides, and `own` are that
-    /// side's exact hunks against the ancestor.
+    /// `hunk` leads from a result to one of the two sides, as [`as_exact`] places
+    /// it, and `own` are that side's exact hunks against the ancestor.
     pub fn conflict_at(&self, hunk: &Hunk, own: &[Hunk]) -> Option<usize> {
         let own = touching(own, &hunk.new, |hunk| &hunk.new);
         self.conflicts.iter().position(|range| own.iter().any(|change| collide(range, &change.old)))
@@ -423,7 +478,7 @@ pub enum Effect {
     Mixed,
 }
 
-/// Classify a hunk from a result to a candidate.
+/// Classify a hunk from a result to a candidate, as [`as_exact`] places it.
 ///
 /// `own` are the exact hunks from the original text to the candidate, and `made`
 /// those from it to the result. Only ranges are compared. Two of them touch if
@@ -499,16 +554,21 @@ fn touching<'a>(hunks: &'a [Hunk], range: &Range<usize>, side: fn(&Hunk) -> &Ran
 }
 
 /// Where lines of the left buffer are in the right one, or `None` if a hunk
-/// touches them.
+/// changed them. The place between two lines is changed by what is added there,
+/// and not by an edit of the line above or below it.
 fn place(range: &Range<usize>, hunks: &[Hunk]) -> Option<Range<usize>> {
-    if !touching(hunks, range, |hunk| &hunk.old).is_empty() {
+    let changes = |hunk: &Hunk| !range.is_empty() || hunk.new.len() > hunk.old.len();
+    if touching(hunks, range, |hunk| &hunk.old).iter().any(changes) {
         return None;
     }
     // After a hunk, a line is as far from the hunk's end in both buffers.
     let before = hunks.partition_point(|hunk| hunk.old.end <= range.start);
-    let start = hunks[..before]
-        .last()
-        .map_or(range.start, |hunk| range.start - hunk.old.end + hunk.new.end);
+    let start = match hunks.get(before) {
+        Some(around) if around.old.start < range.start => {
+            around.new.end.min(around.new.start + range.start - around.old.start)
+        }
+        _ => hunks[..before].last().map_or(range.start, |hunk| range.start - hunk.old.end + hunk.new.end),
+    };
     Some(start..start + range.len())
 }
 

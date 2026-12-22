@@ -1568,7 +1568,7 @@ mod tests {
         for (modules, others, allowed) in never {
             assert!(!modules.is_empty() && !others.is_empty(), "a rule about {modules:?} and {others:?}");
             for module in modules {
-                let names = sources.names(&module).into_iter().filter(|name| others.iter().any(|other| sources.is_from(name, other)));
+                let names = sources.names(&module).filter(|name| others.iter().any(|other| sources.is_from(name, other)));
                 let names = names.map(|name| name.join("::")).filter(|name| {
                     !allowed.iter().any(|item| format!("{name}::").starts_with(&format!("delgui::{item}::")))
                 });
@@ -1579,7 +1579,7 @@ mod tests {
         let widgets = rule("- Widgets and painting are for ");
         let (painters, harmless) = widgets.split_once(". All that other modules use of `egui` is ").expect("what is no widget");
         let (painters, harmless) = ([quoted(painters), part("Application views")].concat(), quoted(harmless));
-        for module in sources.files().into_iter().filter(|module| !painters.iter().any(|painter| painter == module)) {
+        for module in sources.files().filter(|module| !painters.iter().any(|painter| painter == module)) {
             for name in sources.names(module) {
                 if let [first, item, ..] = &name[usize::from(name[0] == "eframe")..] && first == "egui" && !harmless.contains(item) {
                     broken.push(format!("{module} uses {}", name.join("::")));
@@ -1587,7 +1587,7 @@ mod tests {
             }
         }
 
-        let used = sources.files();
+        let used: Vec<&str> = sources.files().collect();
         for (module, text) in rows(map).into_iter().filter(|(module, _)| used.contains(module) && !["main", "app"].contains(module)) {
             let arrow = sources.arrow(module);
             if text.find("[->").map_or("", |at| &text[at..]) != arrow {
@@ -1607,11 +1607,8 @@ mod tests {
     #[test]
     fn a_forbidden_import_is_noticed_however_it_is_written() {
         let (page, manifest) = (read("ARCHITECTURE.md"), read("crates/delgui-core/Cargo.toml"));
-        let with = |module: &str, code: &str| {
-            let end = format!("/src/{module}.rs");
-            let sources = Sources::new(|path| if path.ends_with(&end) { format!("{}\n{code}\n", read(path)) } else { read(path) });
-            broken_rules(&page, &manifest, &sources)
-        };
+        let sources = Sources::new(read);
+        let with = |module: &str, code: &str| broken_rules(&page, &manifest, &sources.with(module, code, read));
         for (module, code, noticed) in [
             ("merge", "use crate::process::Cancel;", "merge uses delgui_core::process::Cancel"),
             ("ansi", "use crate::{\n    language,\n    watch::{self as files, FileWatcher},\n};", "ansi uses delgui_core::watch"),
@@ -1655,7 +1652,6 @@ mod tests {
             assert_eq!(with("merge", code), Vec::<String>::new(), "{code:?} names nothing that merge uses");
         }
 
-        let sources = Sources::new(read);
         for table in ["serde = \"1\"", "egui.workspace = true", "[dependencies.serde]\nversion = \"1\"",
             "[target.'cfg(unix)'.dependencies]\nclap = \"4\"", "[build-dependencies]\ndelgui = { path = \"../delgui\" }"] {
             let planted = manifest.replace("\n[lints]", &format!("{table}\n\n[lints]"));

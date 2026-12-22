@@ -15,6 +15,7 @@ rust-version = "1.95"
 [workspace.dependencies]
 delgui-core = { path = "crates/delgui-core" }
 anstyle-parse = "1.0"
+unicode-width = "0.2"
 
 # Keep file:line panic backtraces in workspace crates while stripping debuginfo
 # from third-party dependencies (substantially shrinks target/debug and speeds

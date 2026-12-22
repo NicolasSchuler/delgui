@@ -359,14 +359,20 @@ fn first_piece(text: &str) -> Option<(Kind, usize)> {
         return Some((Kind::Plain, plain));
     }
     let mut end = first.len_utf8();
+    // Where the last part begins that has a width. The next one can only join that,
+    // and measuring from the first would take minutes in a row of thousands.
+    let mut last = 0;
     for next in text[end..].chars() {
         let longer = end + next.len_utf8();
         // Two of these letters are one flag, and a third begins the next one.
         let flag = is_flag_letter(first) && is_flag_letter(next) && end == first.len_utf8();
         // A skin tone, or a person after a joiner, is part of the emoji before it
         // and does not make it any wider.
-        if !flag && !is_accent(next) && text[..longer].width() > text[..end].width() {
-            break;
+        if !is_accent(next) {
+            if !flag && text[last..longer].width() > text[last..end].width() {
+                break;
+            }
+            last = end;
         }
         end = longer;
     }
@@ -527,6 +533,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_row_of_joined_emoji_is_split_without_measuring_it_again_for_each() {
+        let row = "👩\u{200d}".repeat(100_000) + "🚀🇩🇪🇫🇷👍🏽";
+        let parts: Vec<&str> = pieces(&row).map(|piece| piece.text).collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[1..], ["🇩🇪", "🇫🇷", "👍🏽"]);
     }
 
     #[test]

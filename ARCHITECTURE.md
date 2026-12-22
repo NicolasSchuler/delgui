@@ -12,7 +12,7 @@ crates/delgui-core  (no GUI, serde or CLI crate)
                  one ancestor, what a result lacks of it, and what taking a hunk does [-> markers]
     markers      (private; re-exported via merge) maps --hunk-label rows -> hunks [-> ansi]
     language     prose-biased syntax heuristic
-    fit          rows and columns for long lines, chosen from the patch [-> merge]
+    fit          rows and columns for long lines, chosen from the patch [-> ansi, merge]
   Subprocess & OS adapters:
     process      (private) bounded child runner, /dev/fd pipes, Cancel, timeouts
     programs     (private) finds delta and git on PATH, then in INSTALL_FOLDERS
@@ -81,7 +81,7 @@ crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
 
 **Dependency rules**, checked against the sources by `docs::tests::the_modules_keep_to_the_dependency_rules`:
 
-- `delgui` depends on `delgui-core`, never the other way round. The only crates that `delgui-core` depends on are `anstyle-parse`, `libc`, `memchr` and `notify`.
+- `delgui` depends on `delgui-core`, never the other way round. The only crates that `delgui-core` depends on are `anstyle-parse`, `libc`, `memchr`, `notify` and `unicode-width`.
 - An arrow in the map names every other module that a module uses. `main` and `app` have none: they put the rest together. What `app` itself declares is there for every `app/*` module, and other modules take only constants from it.
 - Pure modules in `delgui-core` (`ansi`, `merge`, `markers`, `language`, `fit`) never use `process`, `programs`, `delta`, `config`, `watch`, `libc`, `notify`, `std::env`, `std::fs`, `std::io`, `std::net`, `std::os`, `std::process` or `std::thread`.
 - Leaf UI modules (`theme`, `ui`, `render`, `grid`, `keys`, `fonts`, `cli`) never use `app`.

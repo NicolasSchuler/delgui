@@ -845,6 +845,81 @@ fn changes_that_do_not_collide_are_taken_as_git_merges_them() {
     assert!(counted.0 > 100 && counted.1 > 30, "{counted:?}");
 }
 
+/// A file of steps that look alike, as configuration often does, and what each of
+/// two sides made of it. Everything below the edits is the same for kilobytes.
+fn versions_with_equal_lines(case: usize) -> [String; 3] {
+    let mut random = Random((case as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let step = ["  - name: build\n", "    run: make\n", "    retries: 3\n", "\n"];
+    let steps = 12 + random.below(60);
+    let base: Vec<&str> = std::iter::once("jobs:\n").chain((0..steps).flat_map(|_| step)).chain(["end: true\n"]).collect();
+    let mut side = base.clone();
+    // Most often both add or drop the same step, which each finds in its own way.
+    let at = 1 + 4 * random.below(steps);
+    let shared = random.below(3);
+    let change = |side: &mut Vec<&str>, kind: usize, at: usize| match kind {
+        0 => drop(side.splice(at..at, step)),
+        1 => drop(side.splice(at..at + 4, [])),
+        _ => side[at + 2] = "    retries: 5\n",
+    };
+    change(&mut side, shared, at);
+    let (mut ours, mut theirs) = (side.clone(), if random.below(4) == 0 { base.clone() } else { side });
+    for side in [&mut ours, &mut theirs] {
+        match random.below(3) {
+            0 => *side.last_mut().unwrap() = "end: false\n",
+            1 => change(side, random.below(3), 1 + 4 * random.below(steps - 2)),
+            _ => {}
+        }
+    }
+    [base, ours, theirs].map(|lines| lines.concat())
+}
+
+/// Git leaves out what two texts end with before it compares them, but only
+/// without context lines. A step added among equal ones then stood in another
+/// place than on the other side, and the merge had it twice or not at all.
+#[test]
+fn equal_lines_at_the_end_do_not_move_a_change() {
+    let row = "  - { name: worker, retries: 3 }\n";
+    let table = |rows: usize, end: &str| format!("pool:\n{}{end}\n", row.repeat(rows));
+    let base = table(60, "end: true");
+    let by_hand = [
+        [base.clone(), table(61, "end: true"), table(61, "end: false")],
+        [base.clone(), table(59, "end: true"), table(59, "end: false")],
+        [base.clone(), table(61, "end: true"), table(60, "end: false")],
+    ];
+    let cases: Vec<[String; 3]> = by_hand.into_iter().chain((0..80).map(versions_with_equal_lines)).collect();
+    let numbers: Vec<usize> = (0..cases.len()).collect();
+    par_for_each(&numbers, |&case| {
+        let [base, ours, theirs] = &cases[case];
+        let (changes, text) = seed(base, ours, theirs);
+        let (expected, conflicts) = merged_by_git(&format!("equal-{case}"), &cases[case]);
+        assert_eq!((changes.conflicts.len(), &text), (conflicts, &expected), "case {case}");
+    });
+}
+
+/// The same step added by the candidate alone is its own change, wherever among
+/// the equal ones the screen shows it.
+#[test]
+fn a_change_among_equal_lines_is_recognised_on_screen() {
+    let row = "  - { name: worker, retries: 3 }\n";
+    let table = |rows: usize| format!("pool:\n{}end: true\n", row.repeat(rows));
+    let (short, long) = (table(60), table(61));
+    let drawn = |left: &str, right: &str| hunks(left, right, &Mode::Merge.options(&options()));
+    for (original, result, candidate, expected) in [
+        (&short, &short, &long, Effect::OwnChange),
+        (&long, &long, &short, Effect::OwnChange),
+        (&short, &long, &short, Effect::RestoresOriginal),
+        (&long, &short, &long, Effect::RestoresOriginal),
+    ] {
+        let shown = drawn(result, candidate);
+        assert_ne!(shown, exact(result, candidate), "Git has both in one place, so this proves nothing");
+        let placed = merge::as_exact(&shown, result, candidate);
+        assert_eq!(placed, exact(result, candidate));
+        assert_eq!(merge::take(result, candidate, &placed[0]), merge::take(result, candidate, &shown[0]));
+        assert_eq!(merge::effect(&placed[0], &exact(original, candidate), &exact(original, result)), expected);
+    }
+    assert_eq!(merge::as_exact(&[], &short, &short), []);
+}
+
 /// Four changes on each side and one line that both changed: Git merges eight of
 /// them, and taking a side for the ninth completes the file.
 #[test]
@@ -877,6 +952,42 @@ fn a_merge_is_complete_once_its_one_conflict_is_decided() {
     let picks = merge::undisputed(sides.0, sides.1, &changes.conflicts);
     assert_eq!(picks.len(), 4);
     assert_eq!(merge::take_all(&ours, &[Side { text: &theirs, hunks: &picks }]), Some(decided));
+}
+
+/// Both sides added something else in one place, which leaves nothing there to
+/// mark. Work on the lines around it must not pass for a decision.
+#[test]
+fn an_edit_beside_an_undecided_addition_does_not_decide_it() {
+    let base = numbered(&[], "");
+    let added = |by: &str| base.replace("line 5\n", &format!("line 5\nadded by {by}\n"));
+    let (ours, theirs) = (added("ours"), added("theirs"));
+    let (changes, start) = seed(&base, &ours, &theirs);
+    assert_eq!((&changes.conflicts, &start), (&only(5..5), &base));
+    let left = |result: &str| changes.outstanding(&exact(&start, result), &exact(&base, result)).conflicts;
+
+    for (edit, place) in [
+        (base.replace("line 5\n", "line five\n"), 5..5),
+        (base.replace("line 6\n", "line six\n"), 5..5),
+        (base.replace("line 5\nline 6\n", "line five\nline six\n"), 5..5),
+        (base.replace("line 5\n", ""), 4..4),
+        (base.replace("line 6\n", ""), 5..5),
+        (base.replace("line 4\nline 5\nline 6\nline 7\n", ""), 3..3),
+        (base.replace("line 1\n", "a note\nline 1\n"), 6..6),
+    ] {
+        assert_eq!(left(&edit), only(place), "{:?}", exact(&start, &edit));
+    }
+    for decided in [&ours, &theirs, &base.replace("line 5\n", "line five\nadded by both\n")] {
+        assert_eq!(left(decided), []);
+    }
+
+    // The same for what one side added and somebody removed again.
+    let (changes, start) = seed(&base, &ours, &base);
+    assert_eq!(start, ours);
+    let without = base.replace("line 5\n", "line five\n");
+    let lost = changes.outstanding(&exact(&start, &without), &exact(&base, &without));
+    assert_eq!(lost, Outstanding { ours: only(5..5), ..Outstanding::default() });
+    let kept = start.replace("line 5\n", "line five\n").replace("added by ours", "added by our side");
+    assert_eq!(changes.outstanding(&exact(&start, &kept), &exact(&base, &kept)), Outstanding::default());
 }
 
 #[test]

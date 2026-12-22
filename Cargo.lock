@@ -743,6 +743,7 @@ dependencies = [
  "libc",
  "memchr",
  "notify",
+ "unicode-width",
 ]
 
 [[package]]

@@ -18,7 +18,7 @@ eframe = { version = "0.36", default-features = false, features = ["accesskit", 
 egui = "0.36"
 arboard = "3.6"
 rfd = "0.18"
-unicode-width = "0.2"
+unicode-width.workspace = true
 # Enumerating installed fonts. Pure Rust on every platform -- font-kit would drag
 # freetype and fontconfig C libraries in on Linux for the same answer.
 fontdb = { version = "0.24", default-features = false, features = ["fs", "memmap", "std"] }
