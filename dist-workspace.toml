@@ -7,11 +7,17 @@ members = ["cargo:."]
 cargo-dist-version = "0.34.0"
 ci = "github"
 # The shell installer downloads release assets anonymously, which works now
-# that the repository is public. The Homebrew formula is published to
-# NicolasSchuler/homebrew-tap using the HOMEBREW_TAP_TOKEN secret.
+# that the repository is public. "homebrew" and `tap` attach a generated
+# delgui.rb to the release and put the brew command in its notes.
 installers = ["shell", "homebrew"]
 tap = "NicolasSchuler/homebrew-tap"
-publish-jobs = ["homebrew"]
+# .github/workflows/homebrew-tap.yml opens a pull request on the tap. dist's own
+# "homebrew" job would push its generated formula over the maintained one, so it
+# stays off, and dist warns that it is disabled. That warning is expected.
+publish-jobs = ["./homebrew-tap"]
+# GITHUB_TOKEN only reads this repository there. The HOMEBREW_TAP_TOKEN secret
+# is what writes to the tap.
+github-custom-job-permissions = { "homebrew-tap" = { contents = "read" } }
 # No x86_64-pc-windows-msvc, which `dist init` offers by default: panel buffers
 # reach delta as /dev/fd/N pipes and the subprocess teardown kills a process
 # group, both of which are #[cfg(unix)]. Windows would not build, and a target
@@ -37,9 +43,10 @@ github-attestations = true
 global = "ubuntu-24.04"
 x86_64-unknown-linux-gnu = "ubuntu-24.04"
 
-# delta is a hard runtime dependency and git is part of the render pipeline,
-# so the formula declares both. `brew install NicolasSchuler/tap/delgui` then
-# cannot leave a user with an app whose first act is to report delta missing.
+# delta is a hard runtime dependency and git is part of the render pipeline, so
+# the delgui.rb attached to the release declares both. This affects that file
+# only: the tap's formula gets its dependencies from
+# scripts/render_homebrew_formula.py.
 [dist.dependencies.homebrew]
 git-delta = { stage = ["run"] }
 git = { stage = ["run"] }
