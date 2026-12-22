@@ -179,7 +179,7 @@ fn a_save_for_git_that_is_refused_in_the_prompt_says_why_and_offers_what_is_left
     let details = "Unsaved work details";
     request_close(&mut window);
     std::fs::write(&merged, "from another program\n").unwrap();
-    assert!(!closes(&mut window, "Save and return to Git ⌘S"));
+    assert!(!closes(&mut window, &format!("Save and return to Git {}", keys::save_label())));
     assert!(question_says(&window, details, "changed outside delgui"));
     assert!(!resolved.load(Ordering::Relaxed));
 

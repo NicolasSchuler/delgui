@@ -285,7 +285,7 @@ fn no_way_to_save_for_git_goes_round_the_question() {
     click(&mut window, "Go back");
     assert_ne!(result(&window), "", "the question that waited for the save is gone too");
     request_close(&mut window);
-    click(&mut window, "Save and return to Git ⌘S");
+    click(&mut window, &format!("Save and return to Git {}", keys::save_label()));
     untouched(&window);
     click(&mut window, "Go back");
     assert!(!window.state().modal_active());

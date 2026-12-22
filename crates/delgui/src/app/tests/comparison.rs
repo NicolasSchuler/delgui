@@ -760,9 +760,19 @@ fn replaced_fonts_drop_shaped_rows_and_measurements_once_they_are_live() {
     cache_long_diff(&mut app, 40, Vec::new());
     let ctx = diff_test_context(&app);
     ctx.enable_accesskit();
+    // Prevent warmup from spawning `/nonexistent/delta` and injecting an error
+    // banner (whose `request_discard` would advance an extra pass mid-check).
+    app.renders.simulate_running(app.current_key(), Duration::ZERO);
     for _ in 0..3 {
         app_ui_test_pass(&mut app, &ctx, Vec::new());
     }
+    let key = app.current_key();
+    if let Some(cached) = app.renders.cache.get_mut(&app.shown) {
+        cached.key = key;
+    }
+    app.pending_resize = None;
+    app.renders.requested = false;
+    app_ui_test_pass(&mut app, &ctx, Vec::new());
     assert!(!shaped_chunks(&app).is_empty());
     // Two things only a rebuilt layout and a fresh measurement replace.
     let stale = Probe { space: -1.0, fixed_pitch: false };
