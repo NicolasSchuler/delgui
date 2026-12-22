@@ -664,7 +664,7 @@ pub fn reference() -> String {
         "### Per-panel\n\n\
          Click the [language chip](appearance.md#the-language-chip) to choose a syntax. \
          The candidate’s language takes precedence, followed by the baseline’s. \
-         Use **Detect automatically** to return to the file extension or content guess.\n\n\
+         Use **Detect automatically** to return to the file name or content guess.\n\n\
          | Panel ⋯ menu | What it does |\n| --- | --- |\n\
          | Open… | Loads a file into this panel. |\n\
          | Make baseline | Compares every other panel with this one. |\n\
@@ -1004,7 +1004,7 @@ pub fn reference() -> String {
         describe_appearance(Appearance::Light)
     );
     d.push_str("| `--syntax-theme=NAME` | The Syntax theme setting, when one is chosen. |\n");
-    d.push_str("| `--default-language=EXT` | The syntax chip of the candidate on screen, or else the baseline's, when either has one. delta infers syntax from the right-hand file name, and panels reach it as `/dev/fd/N` snapshots with no name to infer from, so this is always what decides the syntax. |\n");
+    d.push_str("| `--default-language=NAME` | The syntax chip of the candidate on screen, or else the baseline's, when either has one. delta infers syntax from the right-hand file name, and panels reach it as `/dev/fd/N` snapshots with no name to infer from, so this is always what decides the syntax. |\n");
     d.push_str("| `--word-diff-regex=.` | The Highlight setting: `--word-diff-regex=.`, `--word-diff-regex=\\w+` or `--max-line-distance=0`. The two flags are independent in delta: `--max-line-distance` decides whether a removed and added pair is refined at all, `--word-diff-regex` what a token is. Each choice states only the one that defines it, so a `max-line-distance` set in your own gitconfig keeps working. |\n");
     d.push_str("| `--features=` | The ticked feature presets, separated by spaces. Passed even when empty, so that unticking everything genuinely disables them: without it, `delta.features` would apply. Left out when gitconfig is off and nothing is ticked. |\n");
     d.push_str("| `--no-gitconfig` | Use my `[delta]` gitconfig, when off. delta's output also depends on the folder it runs in, which picks up a repository's own `[delta]` section; this flag is the only way to rule both out, because delta ignores `GIT_CONFIG_GLOBAL`. |\n\n");
@@ -1405,8 +1405,10 @@ mod tests {
     }
 
     /// The modules a part of the map in `ARCHITECTURE.md` lists, one per row.
+    /// A row that needs a second line indents it further.
     fn rows(map: &str) -> Vec<&str> {
-        map.lines().filter_map(|row| row.strip_prefix("    ")?.split_whitespace().next()).collect()
+        let names = map.lines().filter_map(|row| row.strip_prefix("    ")?.split(' ').next());
+        names.filter(|name| !name.is_empty()).collect()
     }
 
     /// Changes are planned on the module map, so a module it leaves out or one

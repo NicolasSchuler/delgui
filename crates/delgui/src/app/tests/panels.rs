@@ -312,17 +312,174 @@ fn merge_mode_sends_both_sides_as_buffers() {
 fn an_edited_file_panel_still_knows_its_language() {
     let mut p = file_panel("fn main() {}\n");
     p.edited = true;
-    assert_eq!(p.language_hint().as_deref(), Some("rs"));
+    assert_eq!(p.language_hint(&[]).as_deref(), Some("rs"));
+}
+
+/// delta's rule for the name of a file, which it cannot see here.
+#[test]
+fn a_whole_file_name_that_delta_lists_beats_the_extension() {
+    let known = ["cargo.lock", "cmakelists.txt", "h.in", "make", "makefile", "rs"].map(String::from);
+    let hint = |name: &str, known: &[String]| {
+        let mut panel = file_panel("some words\n");
+        panel.path = Some(Path::new("/tmp").join(name));
+        panel.language_hint(known)
+    };
+    for (name, language) in [
+        ("Makefile", Some("Makefile")), ("Cargo.lock", Some("Cargo.lock")), ("CMakeLists.txt", Some("CMakeLists.txt")),
+        ("h.in", Some("h.in")), ("main.rs", Some("rs")), ("notes.txt", Some("txt")), ("README", None),
+        // Listed, but delta leaves so short a name plain if it has no extension.
+        ("make", None),
+    ] {
+        assert_eq!(hint(name, &known).as_deref(), language, "{name}");
+    }
+    // Until delta has answered there is only the extension.
+    assert_eq!(hint("Cargo.lock", &[]).as_deref(), Some("lock"));
+    assert_eq!(hint("Makefile", &[]), None);
+}
+
+/// The oracle is delta itself, which sees the names in a patch between files.
+#[test]
+fn files_known_by_their_whole_name_are_drawn_as_delta_draws_the_files() {
+    let delta = Delta::discover().expect("these tests require `delta` on PATH");
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in [
+        ("Makefile", "all: main.o\n\t$(CC) -o app main.o # link\n"),
+        ("Dockerfile", "FROM alpine:3 AS base\nRUN apk add git # tools\n"),
+        ("CMakeLists.txt", "project(demo VERSION 1.0)\nadd_executable(demo main.c) # app\n"),
+        ("Cargo.lock", "[[package]]\nname = \"demo\"\nversion = \"1.0.0\" # note\n"),
+        (".gitignore", "# build output\ntarget/\n!target/keep\n"),
+        ("go.mod", "module example.com/demo\n\ngo 1.22 // toolchain\n"),
+        ("make", "all: main.o\n\t$(CC) -o app main.o # link\n"),
+    ] {
+        let files = ["before", "after"].map(|side| dir.path().join(side).join(name));
+        for (path, text) in files.iter().zip([text.to_string(), format!("{text}{text}")]) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let settings = Settings { inherit_gitconfig: false, ..Settings::default() };
+        let launch = Launch { files: files.to_vec(), ..Launch::default() };
+        let mut app = test_app_with_launch(delta.clone(), settings, launch);
+        // Named, because the environment may name another one in BAT_THEME.
+        app.preferences.settings.syntax_theme = Some("Monokai Extended".into());
+        let ctx = diff_test_context(&app);
+        ctx.enable_accesskit();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !(matches!(app.known_languages, Languages::Ready(_)) && app.is_fresh()) {
+            app_ui_test_pass(&mut app, &ctx, Vec::new());
+            assert!(Instant::now() < deadline, "{name}: {:?} {:?}", app.renders.failure, app.notice);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let options = |language: Option<String>| Options { default_language: language, marked_hunks: false, ..app.effective_options() };
+        let drawn = |patch: &[u8], options: &Options| ansi::body(&ansi::parse(&delta.render_patch(patch, options).unwrap())).to_vec();
+        let between_files = std::process::Command::new("git")
+            .args(app.effective_options().git_diff_args()).args(&files)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output().unwrap().stdout;
+        let expected = drawn(&between_files, &options(None));
+        let shown = app.shown_diff().unwrap();
+        assert_eq!(*shown.lines, *expected, "{name} is drawn otherwise than by delta");
+
+        let whole_name = app.panels[1].language_hint(app.known_languages.known());
+        let extension = drawn(&shown.patch, &options(app.panels[1].language_hint(&[])));
+        if name == "make" {
+            assert_eq!((whole_name, extension), (None, expected));
+        } else {
+            assert_eq!(whole_name.as_deref(), Some(name));
+            assert_ne!(extension, expected, "{name} needs no whole name, so this proves nothing");
+            let window = app_ui_test_pass(&mut app, &ctx, Vec::new());
+            assert!(labelled_bounds(&window, &format!("Panel B language: {name}")).is_some(), "{:?}", node_texts(&window));
+        }
+    }
+}
+
+/// Git's copies keep the extension of the file but not its name.
+#[test]
+fn the_versions_of_a_merge_have_the_language_of_the_file_being_merged() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = ["BASE", "LOCAL", "REMOTE"].map(|side| dir.path().join(format!("Cargo_{side}_123.lock")));
+    for path in &files {
+        std::fs::write(path, "some words\n").unwrap();
+    }
+    let (mut app, _) = test_mergetool_app(&files, dir.path().join("Cargo.lock"));
+    assert_eq!(app.resolve_language().as_deref(), Some("lock"));
+    app.known_languages = Languages::Ready(vec!["cargo.lock".into()]);
+    assert_eq!(app.resolve_language().as_deref(), Some("Cargo.lock"));
+
+    // Another file in that panel is not a version of it any more.
+    let other = dir.path().join("notes.txt");
+    std::fs::write(&other, "some words\n").unwrap();
+    app.panels[app.shown].bind(other).unwrap();
+    assert_eq!(app.resolve_language().as_deref(), Some("txt"));
+}
+
+/// Most windows compare pasted text, and that has no name to look up.
+#[test]
+fn delta_is_asked_which_names_it_knows_once_a_panel_has_a_file() {
+    let mut app = test_app();
+    let ctx = diff_test_context(&app);
+    ctx.enable_accesskit();
+    app.panels[1].replace("fn main() {}\n".into());
+    app_ui_test_pass(&mut app, &ctx, Vec::new());
+    assert!(matches!(app.known_languages, Languages::Idle));
+    app.panels[1] = file_panel("fn main() {}\n");
+    app_ui_test_pass(&mut app, &ctx, Vec::new());
+    assert!(!matches!(app.known_languages, Languages::Idle));
+}
+
+/// delta's answer often comes after the first render, and must not leave the pair
+/// behind with the old colours. A large pair is otherwise rendered only on request.
+#[test]
+fn an_up_to_date_pair_is_rendered_once_more_when_its_file_name_turns_out_to_be_known() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Pair { NotCompared, UpToDate, EditedSince }
+    const SMALL: usize = 1_000;
+    const LARGE: usize = 2 * AUTO_RENDER_BYTES;
+    let ctx = egui::Context::default();
+    for (name, bytes, pair, again) in [
+        ("Makefile", SMALL, Pair::UpToDate, true),
+        ("Makefile", LARGE, Pair::UpToDate, true),
+        ("Makefile", SMALL, Pair::NotCompared, false),
+        ("Makefile", LARGE, Pair::NotCompared, false),
+        ("Makefile", LARGE, Pair::EditedSince, false),
+        ("notes.txt", SMALL, Pair::UpToDate, false),
+        ("notes.txt", LARGE, Pair::UpToDate, false),
+    ] {
+        let case = format!("{name}, {bytes} bytes, {pair:?}");
+        let mut app = test_app();
+        app.panels[1] = file_panel(&"all: main.o\n".repeat(bytes / 12));
+        app.panels[1].path = Some(Path::new("/tmp").join(name));
+        app.compared = pair != Pair::NotCompared;
+        if app.compared {
+            let key = app.current_key();
+            app.renders.cache.insert(app.shown, rendered_for(key));
+        }
+        if pair == Pair::EditedSince {
+            app.touch_panel(1);
+        }
+        let (answer, pending) = channel();
+        app.known_languages = Languages::Loading(pending);
+        app.look_up_languages(&ctx);
+        app.tick(&ctx);
+        assert!(app.renders.in_flight().is_none(), "{case}: delta has not answered yet");
+        answer.send(Ok(vec!["makefile".into()])).unwrap();
+        app.look_up_languages(&ctx);
+        app.tick(&ctx);
+        let wanted = app.current_key();
+        assert_eq!(app.renders.in_flight(), again.then_some(&wanted), "{case}");
+        app.look_up_languages(&ctx);
+        assert!(!app.renders.requested, "{case}: a request is left over");
+    }
 }
 
 #[test]
 fn an_explicit_language_beats_both_the_extension_and_the_sniffer() {
     let mut p = file_panel("fn main() {}\n");
     p.language = Some("py".into());
-    assert_eq!(p.language_hint().as_deref(), Some("py"));
+    assert_eq!(p.language_hint(&[]).as_deref(), Some("py"));
     p.language = Some("   ".into());
     assert_eq!(
-        p.language_hint().as_deref(),
+        p.language_hint(&[]).as_deref(),
         Some("rs"),
         "blank is not a choice"
     );
@@ -344,7 +501,7 @@ fn a_pasted_prose_panel_claims_no_language() {
     let mut p = Panel::empty();
     p.text = "The quick brown fox jumps over the lazy dog.\nIt did so twice.\n".into();
     p.resniff();
-    assert_eq!(p.language_hint(), None);
+    assert_eq!(p.language_hint(&[]), None);
 }
 
 /// Clearing a panel has to drop the watch with the path, or the watcher
@@ -639,7 +796,7 @@ fn a_language_delta_does_not_know_is_marked_and_still_accepted() {
     }
     let note = app.unknown_language_note(1).expect("a note about xtt");
     assert!(note.contains("“xtt”") && note.contains("does not know"), "{note}");
-    assert_eq!(app.panels[1].language_hint().as_deref(), Some("xtt"), "it is not blocked");
+    assert_eq!(app.panels[1].language_hint(&[]).as_deref(), Some("xtt"), "it is not blocked");
 
     for known in ["txt", "rs", "RS", "ipynb"] {
         app.panels[1].language = Some(known.into());

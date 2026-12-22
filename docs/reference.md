@@ -172,7 +172,7 @@ There is no width control. delta lays its output out to a number of columns, so 
 
 ### Per-panel
 
-Click the [language chip](appearance.md#the-language-chip) to choose a syntax. The candidate’s language takes precedence, followed by the baseline’s. Use **Detect automatically** to return to the file extension or content guess.
+Click the [language chip](appearance.md#the-language-chip) to choose a syntax. The candidate’s language takes precedence, followed by the baseline’s. Use **Detect automatically** to return to the file name or content guess.
 
 | Panel ⋯ menu | What it does |
 | --- | --- |
@@ -386,7 +386,7 @@ A and B reach Git through pipes (`/dev/fd/N`). delgui pipes the patch to delta a
 | `--hunk-label=␟` | One marked row per difference, so the app can say where each one was drawn. If the patch contains the marker, delgui leaves the original content intact and disables hunk actions. Otherwise Previous change, Next change and the "n of m" counter need it too. The marks are taken back out before drawing. With Hunk headers on, the kept header's decoration comes out as wide as the label made it. |
 | `--dark` or `--light` | The window's theme: Light, Dark, or under System whichever the OS currently is. delta picks its plus and minus backgrounds by querying the terminal, which a GUI does not have, so delgui states the answer. This is a separate axis from the syntax theme, and getting it wrong is how you end up with a light diff on dark chrome. |
 | `--syntax-theme=NAME` | The Syntax theme setting, when one is chosen. |
-| `--default-language=EXT` | The syntax chip of the candidate on screen, or else the baseline's, when either has one. delta infers syntax from the right-hand file name, and panels reach it as `/dev/fd/N` snapshots with no name to infer from, so this is always what decides the syntax. |
+| `--default-language=NAME` | The syntax chip of the candidate on screen, or else the baseline's, when either has one. delta infers syntax from the right-hand file name, and panels reach it as `/dev/fd/N` snapshots with no name to infer from, so this is always what decides the syntax. |
 | `--word-diff-regex=.` | The Highlight setting: `--word-diff-regex=.`, `--word-diff-regex=\w+` or `--max-line-distance=0`. The two flags are independent in delta: `--max-line-distance` decides whether a removed and added pair is refined at all, `--word-diff-regex` what a token is. Each choice states only the one that defines it, so a `max-line-distance` set in your own gitconfig keeps working. |
 | `--features=` | The ticked feature presets, separated by spaces. Passed even when empty, so that unticking everything genuinely disables them: without it, `delta.features` would apply. Left out when gitconfig is off and nothing is ticked. |
 | `--no-gitconfig` | Use my `[delta]` gitconfig, when off. delta's output also depends on the folder it runs in, which picks up a repository's own `[delta]` section; this flag is the only way to rule both out, because delta ignores `GIT_CONFIG_GLOBAL`. |

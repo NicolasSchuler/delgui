@@ -29,6 +29,9 @@ pub(super) struct Panel {
     /// Git's source when there is no editable file binding, including its
     /// `/dev/null` sentinel for an absent input.
     pub(super) git_diff_source: Option<PathBuf>,
+    /// The file this panel holds a version of, when `path` is a copy with a name
+    /// of its own: for `Cargo.lock`, `git mergetool` writes `Cargo_LOCAL_123.lock`.
+    pub(super) version_of: Option<PathBuf>,
     /// The buffer has drifted from the file it came from.
     pub(super) edited: bool,
     /// Syntax sniffed from the panel's own content, recomputed only on edit.
@@ -101,6 +104,7 @@ impl Panel {
             path: None,
             git_diff_label: None,
             git_diff_source: None,
+            version_of: None,
             edited: false,
             detected: None,
             language: None,
@@ -186,8 +190,10 @@ impl Panel {
     /// What this panel would tell delta about its own syntax, in order of how
     /// much we trust it. A path still speaks even once the buffer has been
     /// edited -- the bytes then travel as a pipe, so `--default-language` is
-    /// what carries the extension across.
-    pub(super) fn language_hint(&self) -> Option<String> {
+    /// what carries the file name across.
+    ///
+    /// `known` are the names delta lists, or none while it has not answered.
+    pub(super) fn language_hint(&self, known: &[String]) -> Option<String> {
         if let Some(explicit) = self
             .language
             .as_ref()
@@ -196,15 +202,26 @@ impl Panel {
         {
             return Some(explicit.to_string());
         }
-        for path in [self.path.as_ref(), self.saved_to.as_ref()]
-            .into_iter()
-            .flatten()
-        {
-            if let Some(ext) = path.extension() {
-                return Some(ext.to_string_lossy().into_owned());
+        self.language_of_file(known).or_else(|| self.detected.map(String::from))
+    }
+
+    /// The language a file name stands for, by delta's own rule: the whole name
+    /// if delta lists it, as it does `Makefile` and `Cargo.lock`, and else the
+    /// extension. delta leaves files with a bare name of up to four bytes plain
+    /// even if it lists the name, `make` for one.
+    pub(super) fn language_of_file(&self, known: &[String]) -> Option<String> {
+        [&self.version_of, &self.path, &self.saved_to].into_iter().flatten().find_map(|path| {
+            let (name, extension) = (path.file_name()?.to_string_lossy(), path.extension());
+            let looked_up = extension.is_some() || name.len() > 4;
+            if looked_up && known.binary_search(&name.to_lowercase()).is_ok() {
+                return Some(name.into_owned());
             }
-        }
-        self.detected.map(String::from)
+            Some(extension?.to_string_lossy().into_owned())
+        })
+    }
+
+    pub(super) fn has_file(&self) -> bool {
+        self.path.is_some() || self.saved_to.is_some()
     }
 
     /// Free to be filled by a paste or a dropped file.
@@ -272,6 +289,7 @@ impl Panel {
         self.path = Some(path);
         self.git_diff_label = None;
         self.git_diff_source = None;
+        self.version_of = None;
         self.edited = false;
         self.disk_stale = false;
         self.not_text = None;

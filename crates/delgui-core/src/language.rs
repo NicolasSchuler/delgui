@@ -1,13 +1,15 @@
 //! Guessing a syntax from pasted text.
 //!
 //! delta infers highlighting from a filename, and a pasted panel has none. A
-//! file panel can borrow its extension, but a paste has to be sniffed.
+//! file panel can borrow the file's name, but a paste has to be sniffed.
 //!
 //! The bias here is deliberately towards **returning `None`**. Prose is a normal
 //! thing to paste, and delta renders unhighlighted text perfectly well, whereas
 //! prose mistaken for code gets sprayed with meaningless colour. A wrong guess
 //! is worse than no guess, so every rule below demands positive evidence and
-//! ties are resolved as "don't know".
+//! ties are resolved as "don't know". Words are not enough evidence for most
+//! languages, because many keywords are everyday English: the text also has to
+//! contain the punctuation of code.
 
 use std::cmp::Reverse;
 
@@ -40,8 +42,9 @@ pub fn detect(text: &str) -> Option<&'static str> {
         return None;
     }
 
-    // Unambiguous openings first: these are structural, not statistical.
-    if let Some(rest) = trimmed.strip_prefix("#!") {
+    // Unambiguous openings first: these are structural, not statistical. Rust
+    // files may begin with an attribute, `#![allow(…)]`, which is no shebang.
+    if let Some(rest) = trimmed.strip_prefix("#!").filter(|rest| !rest.starts_with('[')) {
         let line = rest.lines().next().unwrap_or_default();
         for (needle, lang) in [
             ("python", "py"),
@@ -65,7 +68,7 @@ pub fn detect(text: &str) -> Option<&'static str> {
             "html"
         });
     }
-    if looks_like_json(trimmed) {
+    if looks_like_json(trimmed, text) {
         return Some("json");
     }
     if sample
@@ -87,17 +90,12 @@ pub fn detect(text: &str) -> Option<&'static str> {
         .collect();
     scores.sort_by_key(|(_, score)| Reverse(*score));
 
-    match scores.as_slice() {
-        // A clear winner, or a tie we refuse to break.
-        [(lang, best), rest @ ..] if *best >= THRESHOLD => {
-            if rest.first().is_some_and(|(_, second)| *second == *best) {
-                None
-            } else {
-                Some(lang)
-            }
-        }
-        _ => None,
-    }
+    // A clear winner, or a tie we refuse to break.
+    let [(lang, best), rest @ ..] = scores.as_slice() else { return None };
+    let clear = *best >= THRESHOLD && rest.first().is_none_or(|(_, second)| second < best);
+    // YAML and SQL are mostly words, and their needles are not English ones.
+    let is_code = || matches!(*lang, "yaml" | "sql") || has_code_punctuation(&sample);
+    (clear && is_code()).then_some(*lang)
 }
 
 /// Copy a representative prefix without splitting a UTF-8 code point.
@@ -128,7 +126,10 @@ fn sample(text: &str) -> String {
 }
 
 /// Match a needle only when it stands alone, so that "in" inside "point" or
-/// "fn" inside "info" does not count. This is what keeps prose scoring at zero.
+/// "fn" inside "info" does not count.
+///
+/// Prose still scores with needles that are words of their own: "new", "public"
+/// and "class" are three for Java. [`has_code_punctuation`] is what rejects it.
 fn contains_token(haystack: &str, needle: &str) -> bool {
     let boundary = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric() && c != '_');
     let mut from = 0;
@@ -147,14 +148,29 @@ fn contains_token(haystack: &str, needle: &str) -> bool {
     false
 }
 
-fn looks_like_json(t: &str) -> bool {
-    let starts = t.starts_with('{') || t.starts_with('[');
-    let ends = t.trim_end().ends_with('}') || t.trim_end().ends_with(']');
-    starts && ends && t.contains("\":")
+/// Whether at least two in a hundred visible characters are ones that code is
+/// full of and prose is not.
+///
+/// A long line counts with its beginning only. Otherwise one line of minified
+/// data would outweigh all the lines around it.
+fn has_code_punctuation(sample: &str) -> bool {
+    let (mut marks, mut all) = (0usize, 0usize);
+    for c in sample.lines().flat_map(|line| line.chars().take(200)).filter(|c| !c.is_whitespace()) {
+        all += 1;
+        marks += usize::from("{}()[];=<>_$&|#@".contains(c));
+    }
+    marks * 100 >= all * 2
 }
 
-/// Tokens that are rare in prose and common in the language. Kept small on
-/// purpose: more needles means more ways for an English paragraph to score.
+/// `whole` is the text that `sample` begins: the bracket that closes a document
+/// is at the end of it, however long it is.
+fn looks_like_json(sample: &str, whole: &str) -> bool {
+    sample.starts_with(['{', '[']) && whole.trim_end().ends_with(['}', ']']) && sample.contains("\":")
+}
+
+/// Tokens that are common in the language. Kept small on purpose, because many
+/// of them are English words as well: more needles means more ways for a
+/// paragraph to score.
 #[rustfmt::skip]
 const RULES: &[(&str, &[&str])] = &[
     ("rs",   &["fn", "let", "impl", "pub", "->", "::", "match", "mut", "use", "&str", "Vec<"]),
@@ -175,7 +191,7 @@ const RULES: &[(&str, &[&str])] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_SAMPLE_BYTES, detect, sample};
+    use super::{MAX_SAMPLE_BYTES, MAX_SAMPLE_LINES, detect, sample};
 
     /// The case that matters most: prose must not be mistaken for code.
     #[test]
@@ -190,6 +206,15 @@ mod tests {
              writing them to disk. Our approach lets the user paste directly, and\n\
              defers rendering to an existing tool.",
             "shopping list\nmilk\nbread\nsomething for dinner\n",
+            // Enough keywords of Java, JavaScript or Rust for a clear winner, in plain sentences.
+            "The new policy is open to the public and extends to every class of customer.",
+            "The tenant shall return the keys. This contract is null and void if the parties\n\
+             let the term lapse. The function room is excluded.",
+            "Dear all,\n\nPlease let us know which seats you want to use. The match starts at\n\
+             eight; the pub next door is open before the game.\n\nThanks",
+            "This License does not grant the public a new class of rights: it extends the ones\n\
+             you have. The covered work must carry prominent notices (see section 5), and any\n\
+             import into a static archive is void.",
             "",
             "   \n\n  ",
         ];
@@ -228,6 +253,24 @@ mod tests {
             detect("diff --git a/x b/x\n@@ -1 +1 @@\n-a\n+b\n"),
             Some("diff")
         );
+    }
+
+    #[test]
+    fn a_rust_attribute_is_not_a_shebang() {
+        let code = "#![allow(dead_code)]\nuse std::fs;\n\nfn main() {\n    let mut x: Vec<u8> = Vec::new();\n    x.push(1);\n}\n";
+        assert_eq!(detect(code), Some("rs"));
+        assert_eq!(detect("#!/usr/bin/unknown\nx\n"), Some("sh"));
+    }
+
+    /// The closing bracket lies outside the sample in both of the long ones.
+    #[test]
+    fn json_is_recognised_whatever_its_length() {
+        for (entries, value) in [(1, "1".to_string()), (MAX_SAMPLE_LINES, "1".into()), (3, format!("\"{}\"", "x".repeat(MAX_SAMPLE_BYTES)))] {
+            let lines: Vec<String> = (0..entries).map(|n| format!("  \"key {n}\": {value}")).collect();
+            let text = format!("{{\n{}\n}}\n\n", lines.join(",\n"));
+            assert_eq!(detect(&text), Some("json"), "{entries} entries, {} bytes", text.len());
+            assert_eq!(detect(&format!("{text}and a remark")), None, "{entries} entries and more text");
+        }
     }
 
     /// Markdown is mostly prose, and delta highlights it very lightly. Guessing

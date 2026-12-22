@@ -22,6 +22,12 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   buffer (see [Panels](#panels) below), every render needs `--default-language`. In delta it is only a
   fallback that cannot override a real file extension, which is why a buffer, having none, lets
   the panel's language chip decide.
+- **delta knows some files by their whole name** — `Makefile`, `Cargo.lock`, `CMakeLists.txt` — and
+  looks a name up before its extension. `Panel::language_of_file` does the same with the names from
+  `--list-languages`, so such a file gets the colours it has in the terminal. delta leaves a file
+  plain if its name is up to four bytes long and has no extension, even one it lists (`make`,
+  measured with 0.25.0), and so does delgui. The list comes from a worker once a panel has a file; a
+  pair rendered before it arrives is rendered once more if its language turns out differently.
 - **`COLORTERM=truecolor` is injected** in `Options::apply_env`. A GUI process has none, and
   without it delta silently drops to 256 colours — invisible until someone compares with their
   terminal.
@@ -209,8 +215,10 @@ For day-to-day agent rules see [AGENTS.md](../AGENTS.md); for module boundaries 
   a scrollbar appears. `TextWrapMode::Extend` is not optional.
 - **The language detector is biased towards `None`.** Prose is a normal thing to paste and delta
   renders it fine unhighlighted; prose sprayed with syntax colour is worse than plain. Ties resolve
-  to "don't know". Adding needles to `RULES` makes false positives more likely — the prose tests
-  are the guardrail.
+  to "don't know". Keywords alone are no evidence, since "new", "public", "class" and "extends" are
+  everyday English: except for YAML and SQL, two in a hundred visible characters must be punctuation
+  of the kind code is full of (`has_code_punctuation`). Adding needles to `RULES` makes false
+  positives more likely — the prose tests are the guardrail.
 
 ## Adding a keybinding
 
@@ -245,8 +253,8 @@ Two by default, up to `MAX_PANELS` (6). delta is two-way: one panel is the **ref
 rest are diffed against it, one tab per pair. There is no N-way diff and there is not meant to be.
 
 A panel is a **buffer that may be backed by a file**, and `Panel::edited` is the difference.
-The GUI always hands delta a buffer snapshot (`Panel::snapshot()`) and passes the path's extension
-as `--default-language`: a live path could change between building the render key and delta
+The GUI always hands delta a buffer snapshot (`Panel::snapshot()`) and passes the file's name or
+extension as `--default-language`: a live path could change between building the render key and delta
 opening it, giving output that belongs to neither. Typing sets `edited`, meaning the buffer has
 diverged from the file: Compare re-reads an untouched file-backed panel from disk first, and an
 edited one offers "reload"/"discard my edits" instead. Without that flag, typing into a
@@ -268,4 +276,6 @@ One thing that list used to hold and no longer should:
   matches, walks them with Previous/Next, and scrolls to the matching line with
   `PreparedLayout::row_top` — arithmetic, so the row need never have been shaped. It
   does not highlight the match, and it has no regex or case toggle. Being able to do this at all is
-  half of why the architecture parses ANSI rather than embedding a terminal.
+  half of why the architecture parses ANSI rather than embedding a terminal. Text that delta wrapped
+  over several rows is in none of them: `merge::hunks_containing` finds its hunk in the patch, which
+  the find bar does not use yet.

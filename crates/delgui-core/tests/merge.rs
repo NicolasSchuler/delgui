@@ -7,13 +7,14 @@
 //! inspection, and all of them produce output that looks plausible in a buffer
 //! the user is about to write to disk.
 
+use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use delgui_core::ansi::{self, Line};
-use delgui_core::comparison::{Comparison, HunkUnavailable, Mode, compare};
-use delgui_core::delta::{Cancel, Delta, Input, Options, Whitespace};
-use delgui_core::merge::{self, Hunk};
+use delgui_core::comparison::{Comparison, HunkUnavailable, HunksError, Mode, compare, exact_hunks};
+use delgui_core::delta::{Cancel, Delta, DeltaError, Input, Options, Whitespace};
+use delgui_core::merge::{self, Changes, Effect, Hunk, Outstanding, Side};
 
 fn delta() -> &'static Delta {
     static DELTA: OnceLock<Delta> = OnceLock::new();
@@ -289,6 +290,43 @@ fn a_kept_marked_row_is_the_header_without_its_mark() {
     }
 }
 
+/// Two changes far apart, read as one reads any diff: with lines around them.
+fn two_changes(opts: &Options) -> Comparison {
+    let text = |word: &str| -> String {
+        (0..60).map(|n| if n == 5 || n == 45 { format!("line {n} {word}\n") } else { format!("line {n}\n") }).collect()
+    };
+    comparison(&text("old"), &text("new"), opts, Mode::Read)
+}
+
+/// delta puts an empty row between two hunks, which belongs to neither.
+#[test]
+fn a_hunk_ends_with_its_last_line_and_not_with_the_separator() {
+    let drawn = two_changes(&Options { inherit_gitconfig: false, hunk_headers: false, ..Options::default() });
+    let hunks = drawn.hunks.unwrap();
+    assert_eq!(hunks.len(), 2);
+    for (_, rows) in hunks {
+        let last = drawn.lines[rows.end - 1].plain_text();
+        assert!(last.contains("line"), "{last:?}");
+    }
+}
+
+/// With headers on, a jump to a hunk has to show its header, and the mark must
+/// not leave a gap in front of it.
+#[test]
+fn a_kept_header_is_the_first_row_of_its_hunk() {
+    for line_numbers in [true, false] {
+        let opts = Options { inherit_gitconfig: false, hunk_headers: true, line_numbers, ..Options::default() };
+        let drawn = two_changes(&opts);
+        let hunks = drawn.hunks.unwrap();
+        assert_eq!(hunks.len(), 2);
+        for (hunk, rows) in hunks {
+            let first = drawn.lines[rows.start].plain_text();
+            assert!(first.contains(&hunk.context) && first.contains('│'), "{first:?} is not the header of {hunk:?}");
+            assert!(!first.starts_with(' '), "{first:?}");
+        }
+    }
+}
+
 /// Each hunk has to be findable on screen, or the control row lands beside lines
 /// it does not act on. This is the one thing still read out of the rendering, so
 /// it is where a delta upgrade should draw blood.
@@ -397,31 +435,6 @@ fn side_by_side_and_unified_agree_on_the_hunks() {
     assert_eq!(unified, side);
 }
 
-/// Every render pipes our own `git diff` into delta now, so this no longer
-/// guards a seam between two modes -- `patch_path_matches_two_file_mode` covers
-/// that. What it still pins is the case merge mode is hardest on: a marked,
-/// zero-context, side-by-side render of the fixture with the most hunks.
-/// (research.md §7)
-#[test]
-fn piping_our_own_diff_renders_exactly_as_deltas_two_file_mode_does() {
-    let delta = delta();
-    let opts = Options {
-        inherit_gitconfig: false,
-        default_language: Some("rs".into()),
-        side_by_side: true,
-        ..Options::default()
-    };
-    let (base, cand) = (CASES[16].1, CASES[16].2);
-    let (left, right) = (
-        Input::Buffer(base.as_bytes().to_vec()),
-        Input::Buffer(cand.as_bytes().to_vec()),
-    );
-    let direct = delta.render(&left, &right, &opts).expect("delta");
-    let patch = delta.diff(&left, &right, &opts).expect("git diff");
-    let piped = delta.render_patch(&patch, &opts).expect("delta");
-    assert_eq!(direct, piped);
-}
-
 /// Context is what decides how coarse a take is, and the default is far too
 /// coarse to pick from: four independent edits in a thirteen-line file arrive as
 /// one hunk covering the whole file.
@@ -527,6 +540,17 @@ fn a_blank_line_is_a_displayable_and_takeable_change() {
     assert_eq!(merge::take("", "\n", hunk).as_deref(), Some("\n"));
 }
 
+/// Without a background or line numbers, delta draws an added empty line like the
+/// blank row between two hunks. A take would then have no row to stand beside.
+#[test]
+fn takes_are_not_offered_when_a_hunk_has_no_row_of_its_own() {
+    let opts = Options { line_numbers: false, extra_args: vec!["--plus-style=syntax".into()], ..options() };
+    let diff = comparison("a\nb\nc\nd\n", "a\n\nb\nc\nD\n", &opts, Mode::Merge);
+    assert_eq!(merge::parse(&diff.patch).len(), 2);
+    assert_eq!(diff.hunks, Err(HunkUnavailable::Unmapped));
+    assert!(diff.lines.iter().any(|row| row.plain_text() == "D"), "the difference is still shown");
+}
+
 #[test]
 fn equality_respects_filters_only_when_reading() {
     let opts = Options {
@@ -546,6 +570,32 @@ fn equality_respects_filters_only_when_reading() {
     assert_eq!(merging.hunks.unwrap().len(), 2);
     assert_eq!(opts.context, 3);
     assert!(opts.ignoring().is_some());
+}
+
+/// `diff.algorithm` and `diff.indentHeuristic` in a gitconfig move hunks, and the
+/// same take would then mean different lines on two computers.
+#[test]
+fn merging_does_not_leave_the_shape_of_hunks_to_the_gitconfig() {
+    for opts in [Options::default(), Options { pin_hunk_structure: false, ..options() }] {
+        let args = Mode::Merge.options(&opts).git_diff_args();
+        for pinned in ["--diff-algorithm=myers", "--no-indent-heuristic", "--unified=0", "--inter-hunk-context=0"] {
+            assert!(args.iter().any(|arg| arg == pinned), "{pinned} is not in {args:?}");
+        }
+    }
+}
+
+/// delta breaks a long line where its column ends, so a text can be in the diff
+/// and in none of its rows.
+#[test]
+fn text_that_delta_wraps_over_several_rows_is_found_in_its_hunk() {
+    let long = "0123456789".repeat(6);
+    let opts = Options { width: 80, side_by_side: true, wrap: true, ..options() };
+    let diff = comparison("one\ntwo\nthree\n", &format!("ONE\ntwo\n{long}\n"), &opts, Mode::Merge);
+    assert!(!diff.lines.iter().any(|row| row.plain_text().contains(&long)), "delta did not wrap it, so this proves nothing");
+    let [hunk] = merge::hunks_containing(&diff.patch, &long)[..] else { panic!("expected one hunk") };
+    let (_, rows) = &diff.hunks.unwrap()[hunk];
+    let drawn: String = diff.lines[rows.clone()].iter().map(Line::plain_text).collect();
+    assert!(drawn.contains("0123456789"), "{drawn:?}");
 }
 
 #[test]
@@ -572,4 +622,302 @@ fn comparison_keeps_ordered_presets_and_extra_delta_options() {
         let result = comparison("old\n", "new\n", &opts, mode);
         assert_eq!(result.hunks.unwrap().len(), 1);
     }
+}
+
+// ---- two versions made from one text ----------------------------------------
+
+/// Git's hunks as the rules for two versions take them.
+fn exact(from: &str, to: &str) -> Vec<Hunk> {
+    exact_hunks(delta(), &Input::Buffer(from.into()), &Input::Buffer(to.into()), &options(), &Cancel::default())
+        .unwrap_or_else(|error| panic!("{error}: {from:?} to {to:?}"))
+}
+
+/// The changes of two sides, and the ancestor with those that can be taken at once.
+fn seed(base: &str, ours: &str, theirs: &str) -> (Changes, String) {
+    let (a, b) = (exact(base, ours), exact(base, theirs));
+    let changes = merge::independent(Side { text: ours, hunks: &a }, Side { text: theirs, hunks: &b });
+    let sides = [Side { text: ours, hunks: &changes.ours }, Side { text: theirs, hunks: &changes.theirs }];
+    let text = merge::take_all(base, &sides).expect("independent changes are apart");
+    (changes, text)
+}
+
+/// A list of one range, which Clippy takes for a mistyped `a..b` if written as `[a..b]`.
+fn only(range: std::ops::Range<usize>) -> Vec<std::ops::Range<usize>> {
+    std::iter::once(range).collect()
+}
+
+/// Sixty lines, some of them changed by one side.
+fn numbered(changed: &[usize], by: &str) -> String {
+    (1..=60)
+        .map(|n| if changed.contains(&n) { format!("line {n} changed by {by}\n") } else { format!("line {n}\n") })
+        .collect()
+}
+
+/// The same sequence in every run.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+
+/// An ancestor and two edited copies.
+///
+/// Every other one is made of a few lines that repeat, which leaves Git a choice
+/// of where a change is. Every third one is so short that the changes sit at the
+/// ends of the file. Any of the three texts may lack its final newline.
+fn three_versions(case: usize) -> [String; 3] {
+    const REPEATED: [&str; 6] = ["}\n", "\n", "    }\n", "    return x;\n", "    x += 1;\n", "fn f() {\n"];
+    let mut random = Random((case as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let line = |random: &mut Random, name: &str, n: usize| {
+        if case % 2 == 1 { REPEATED[random.below(REPEATED.len())].to_string() } else { format!("{name} {n}\n") }
+    };
+    let count = if case.is_multiple_of(3) { random.below(5) } else { 30 };
+    let base: Vec<String> = (0..count).map(|n| line(&mut random, "line", n)).collect();
+    let mut texts = ["", "ours", "theirs"].map(|name| {
+        let mut lines = base.clone();
+        let edits = if name.is_empty() { 0 } else { 1 + random.below(4) };
+        for n in 0..edits {
+            let new = line(&mut random, name, n);
+            let at = random.below(lines.len() + 1);
+            match random.below(3) {
+                0 if at < lines.len() => lines[at] = new,
+                1 if at < lines.len() => drop(lines.remove(at)),
+                _ => lines.insert(at, new),
+            }
+        }
+        lines.concat()
+    });
+    for text in &mut texts {
+        if random.below(4) == 0 {
+            text.pop();
+        }
+    }
+    texts
+}
+
+/// What `git merge-file` writes, with the ancestor's lines in the place of every
+/// conflict, and the number of conflicts.
+fn merged_by_git(name: &str, texts: &[String; 3]) -> (String, usize) {
+    let dir = std::env::temp_dir().join(format!("delgui-merge-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (file, text) in ["base", "ours", "theirs"].iter().zip(texts) {
+        std::fs::write(dir.join(file), text).unwrap();
+    }
+    let out = Command::new("git")
+        .args(["merge-file", "-p", "--diff3", "-L", "ours", "-L", "base", "-L", "theirs", "ours", "base", "theirs"])
+        .current_dir(&dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .expect("git");
+    std::fs::remove_dir_all(&dir).unwrap();
+    let out = String::from_utf8(out.stdout).unwrap();
+    let (mut text, mut conflicts, mut in_a_side) = (String::new(), 0, false);
+    for line in out.split_inclusive('\n') {
+        match line {
+            "<<<<<<< ours\n" => (conflicts, in_a_side) = (conflicts + 1, true),
+            "=======\n" => in_a_side = true,
+            "||||||| base\n" | ">>>>>>> theirs\n" => in_a_side = false,
+            _ if in_a_side => {}
+            _ => text.push_str(line),
+        }
+    }
+    // Git ends the last line of the ancestor, so that its marker has a line of its own.
+    let base = &texts[0];
+    if out.ends_with(">>>>>>> theirs\n") && !base.is_empty() && !base.ends_with('\n') {
+        assert_eq!(text.pop(), Some('\n'));
+    }
+    (text, conflicts)
+}
+
+#[test]
+fn changes_that_do_not_collide_are_taken_as_git_merges_them() {
+    let cases: Vec<usize> = (0..120).collect();
+    let (clean, conflicts) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    par_for_each(&cases, |&case| {
+        let texts = three_versions(case);
+        let [base, ours, theirs] = &texts;
+        let (changes, text) = seed(base, ours, theirs);
+        let expected = merged_by_git(&case.to_string(), &texts);
+        assert_eq!((&text, changes.conflicts.len()), (&expected.0, expected.1), "case {case}: {texts:?}");
+
+        let mut one_by_one: Vec<(&str, &Hunk)> = changes.ours.iter().map(|hunk| (ours.as_str(), hunk)).collect();
+        one_by_one.extend(changes.theirs.iter().map(|hunk| (theirs.as_str(), hunk)));
+        one_by_one.sort_by_key(|(_, hunk)| std::cmp::Reverse(hunk.old.start));
+        let taken = one_by_one.iter().fold(base.clone(), |text, (side, hunk)| merge::take(&text, side, hunk).unwrap());
+        assert_eq!(taken, text, "case {case}: {texts:?}");
+
+        clean.fetch_add(one_by_one.len(), Ordering::Relaxed);
+        conflicts.fetch_add(changes.conflicts.len(), Ordering::Relaxed);
+    });
+    // Merges that hold nothing to decide or nothing to take would prove little.
+    let counted = (clean.into_inner(), conflicts.into_inner());
+    assert!(counted.0 > 100 && counted.1 > 30, "{counted:?}");
+}
+
+/// Four changes on each side and one line that both changed: Git merges eight of
+/// them, and taking a side for the ninth completes the file.
+#[test]
+fn a_merge_is_complete_once_its_one_conflict_is_decided() {
+    let base = numbered(&[], "");
+    let ours = numbered(&[5, 15, 25, 35, 50], "ours");
+    let theirs = numbered(&[10, 20, 35, 45, 55], "theirs");
+    let (changes, start) = seed(&base, &ours, &theirs);
+    assert_eq!((changes.ours.len(), changes.theirs.len()), (4, 4));
+    assert_eq!(changes.conflicts, only(34..35));
+
+    let what_is_left = |result: &str| changes.outstanding(&exact(&start, result), &exact(&base, result));
+    assert_eq!(what_is_left(&start), Outstanding { conflicts: only(34..35), ..Outstanding::default() });
+    // Lines are counted in the result, which may have moved on.
+    let noted = format!("a note\n{start}");
+    assert_eq!(what_is_left(&noted), Outstanding { conflicts: only(35..36), ..Outstanding::default() });
+
+    let decide = exact(&start, &ours).into_iter().find(|hunk| changes.conflict_at(hunk, &exact(&base, &ours)) == Some(0));
+    let decided = merge::take(&start, &ours, &decide.expect("ours differs in line 35")).unwrap();
+    assert_eq!(what_is_left(&decided), Outstanding::default());
+    let line_35 = "line 35 changed by ours\n";
+    assert_eq!(decided, start.replace("line 35\n", line_35));
+
+    // One side as it is has decided the conflict and lacks what only the other did.
+    let lost = what_is_left(&ours);
+    assert_eq!(lost, Outstanding { theirs: vec![9..10, 19..20, 44..45, 54..55], ..Outstanding::default() });
+    // With all that is theirs alone, and nothing that is in dispute, it is the merge as well.
+    let (own, made) = (exact(&base, &theirs), exact(&base, &ours));
+    let sides = (Side { text: &ours, hunks: &made }, Side { text: &theirs, hunks: &own });
+    let picks = merge::undisputed(sides.0, sides.1, &changes.conflicts);
+    assert_eq!(picks.len(), 4);
+    assert_eq!(merge::take_all(&ours, &[Side { text: &theirs, hunks: &picks }]), Some(decided));
+}
+
+#[test]
+fn two_files_added_under_one_name_are_one_conflict() {
+    let (changes, text) = seed("", "one\ntwo\n", "one\nthree\n");
+    assert_eq!((changes.conflicts.clone(), text.as_str()), (only(0..0), ""));
+    let taken = "one\ntwo\n";
+    assert_eq!(changes.outstanding(&[], &[]).conflicts, only(0..0));
+    assert_eq!(changes.outstanding(&exact("", taken), &exact("", taken)), Outstanding::default());
+
+    let (changes, text) = seed("", "same", "same");
+    assert_eq!((changes.conflicts.len(), text.as_str()), (0, "same"));
+    let (changes, text) = seed("", "", "theirs\n");
+    assert_eq!((changes.conflicts.len(), text.as_str()), (0, "theirs\n"));
+}
+
+#[test]
+fn conflicts_at_both_ends_of_a_file_are_found() {
+    let base = "first\na\nb\nc\nlast";
+    let (changes, text) = seed(base, "FIRST\na\nb\nc\nLAST", "a\nB\nc\nlast\nmore\n");
+    assert_eq!(changes.conflicts, [0..1, 4..5]);
+    assert_eq!(text, "first\na\nb\nc\nlast".replace('b', "B"));
+    let undecided = changes.outstanding(&[], &exact(base, &text));
+    assert_eq!(undecided, Outstanding { conflicts: vec![0..1, 4..5], ..Outstanding::default() });
+
+    // Both added something before the first line, and after the last one.
+    let (changes, text) = seed("a\nb\n", "x\na\nb\ny\n", "X\na\nb\nY\n");
+    assert_eq!((changes.conflicts.as_slice(), text.as_str()), (&[0..0, 2..2][..], "a\nb\n"));
+}
+
+/// A statement changed by one side and a function added below it by the other are
+/// a single hunk for Git once both are in one text, because the new function ends
+/// like the old one. Neither may count as missing or be removed unannounced.
+#[test]
+fn a_function_added_below_a_changed_line_is_neither_missing_nor_removed_unseen() {
+    let base = "fn a() {\n    one();\n}\n\nfn z() {\n}\n";
+    let ours = "fn a() {\n    one();\n}\n\nfn b() {\n    two();\n}\n\nfn z() {\n}\n";
+    let theirs = "fn a() {\n    ONE();\n}\n\nfn z() {\n}\n";
+    let (changes, start) = seed(base, ours, theirs);
+    assert_eq!(start, ours.replace("one", "ONE"));
+    let (made, back) = (exact(base, &start), exact(ours, theirs));
+    assert_eq!((made.len(), back.len()), (1, 1), "Git shows them apart, so this proves nothing");
+
+    assert_eq!(changes.outstanding(&[], &made), Outstanding::default());
+    let without_theirs = changes.outstanding(&exact(&start, ours), &exact(base, ours));
+    assert_eq!(without_theirs, Outstanding { theirs: only(1..2), ..Outstanding::default() });
+    assert_eq!(merge::effect(&back[0], &exact(base, theirs), &exact(base, ours)), Effect::Mixed);
+}
+
+#[test]
+fn changes_that_the_result_has_or_contradicts_are_not_taken_with_the_others() {
+    let original = numbered(&[], "");
+    let result = numbered(&[10, 20, 30], "one").replace("line 40\n", "line 40\nadded\n");
+    let candidate = numbered(&[21, 30, 50], "one").replace("line 10\n", "").replace("line 40\n", "line 40\nadded\n");
+    let (made, own) = (exact(&original, &result), exact(&original, &candidate));
+    let sides = (Side { text: &result, hunks: &made }, Side { text: &candidate, hunks: &own });
+    // The candidate lacks line 10 and changed line 21, right below one that the result changed.
+    // Line 30 and the addition below line 40 are the same in both, and line 50 is free.
+    let picks = merge::undisputed(sides.0, sides.1, &[]);
+    let taken = merge::take_all(&result, &[Side { text: &candidate, hunks: &picks }]);
+    assert_eq!(taken, Some(result.replace("line 50\n", "line 50 changed by one\n")));
+    assert_eq!(merge::undisputed(sides.0, sides.1, &only(49..50)), []);
+}
+
+/// What each hunk from `result` to `candidate` does if both were made from
+/// `original`.
+fn effects(original: &str, result: &str, candidate: &str) -> Vec<Effect> {
+    let (own, made) = (exact(original, candidate), exact(original, result));
+    exact(result, candidate).iter().map(|hunk| merge::effect(hunk, &own, &made)).collect()
+}
+
+#[test]
+fn a_change_is_told_apart_from_the_original_text() {
+    use Effect::{Contested, Mixed, OwnChange, RestoresOriginal};
+    let original = "a\nb\nc\nd\ne\n";
+    let cases: &[(&str, &str, &[Effect])] = &[
+        ("A\nb\nc\nd\ne\n", "a\nb\nc\nd\nE\n", &[RestoresOriginal, OwnChange]),
+        ("a\nb\nC\nd\ne\n", "a\nb\nX\nd\ne\n", &[Contested]),
+        // One hunk over a line that only the result changed and one that only the candidate did.
+        ("a\nB\nc\nd\ne\n", "a\nb\nC\nd\ne\n", &[Mixed]),
+        // The final newline is part of its line: the candidate brings a line and puts the newline back.
+        ("a\nb\nc\nd\ne", "a\nb\nc\nd\ne\nf\n", &[Mixed]),
+        ("a\nx\nc\nd\ne\n", "a\nc\nd\ne\n", &[Contested]),
+    ];
+    for (result, candidate, expected) in cases {
+        assert_eq!(effects(original, result, candidate), *expected, "{result:?} to {candidate:?}");
+    }
+}
+
+/// Lines only one version has or lacks make a range empty, which has no line to
+/// share with another. The ends of a file are where that is easiest to miss.
+#[test]
+fn additions_and_deletions_are_told_apart_at_both_ends_of_a_file() {
+    let original = "a\nb\nc\n";
+    for changed in ["x\na\nb\nc\n", "a\nb\nc\nx\n", "a\nx\nb\nc\n", "b\nc\n", "a\nb\n", "a\nc\n", "", "a\nb\nc"] {
+        assert_eq!(effects(original, original, changed), [Effect::OwnChange], "{changed:?} in the candidate");
+        assert_eq!(effects(original, changed, original), [Effect::RestoresOriginal], "{changed:?} in the result");
+    }
+    assert_eq!(effects("", "", "x\n"), [Effect::OwnChange]);
+    assert_eq!(effects("", "x\n", ""), [Effect::RestoresOriginal]);
+    assert_eq!(effects("", "x\n", "y\n"), [Effect::Contested]);
+    // Both ends at once, one by each version.
+    assert_eq!(effects(original, "b\nc\n", "a\nb\n"), [Effect::RestoresOriginal, Effect::OwnChange]);
+    assert_eq!(effects(original, "a\nb\n", "b\nc\n"), [Effect::OwnChange, Effect::RestoresOriginal]);
+}
+
+#[test]
+fn exact_hunks_leave_out_nothing_that_the_screen_ignores() {
+    let ignoring = Options { whitespace: Whitespace::All, ignore_matching: Some(".*".into()), context: 3, ..options() };
+    let (left, right) = (Input::Buffer("a\nb\nc\n".into()), Input::Buffer(" a\nb\n c\n".into()));
+    let hunks = exact_hunks(delta(), &left, &right, &ignoring, &Cancel::default()).unwrap();
+    assert_eq!(hunks.iter().map(|hunk| hunk.old.clone()).collect::<Vec<_>>(), [0..1, 2..3]);
+    assert_eq!(exact_hunks(delta(), &left, &left, &ignoring, &Cancel::default()).unwrap(), []);
+}
+
+#[test]
+fn exact_hunks_are_refused_for_inputs_they_cannot_be_checked_against() {
+    let text = Input::Buffer("a\n".into());
+    let file = Input::Path(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"));
+    let others = [("a file", file), ("not UTF-8", Input::Buffer(b"\xff\n".to_vec())), ("binary", Input::Buffer(b"a\0b\n".to_vec()))];
+    for (name, other) in others {
+        let answer = exact_hunks(delta(), &text, &other, &options(), &Cancel::default());
+        assert!(matches!(answer, Err(HunksError::Unverified)), "{name}: {answer:?}");
+    }
+    let cancel = Cancel::default();
+    cancel.cancel();
+    let answer = exact_hunks(delta(), &text, &text, &options(), &cancel);
+    assert!(matches!(answer, Err(HunksError::Git(DeltaError::Cancelled))), "{answer:?}");
 }

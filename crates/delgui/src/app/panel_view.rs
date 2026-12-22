@@ -359,8 +359,9 @@ impl App {
             .language
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
-        let from_path = !explicit && panel.path.as_deref().and_then(Path::extension).is_some();
-        let (label, colour) = match panel.language_hint() {
+        let known = self.known_languages.known();
+        let from_file = !explicit && panel.language_of_file(known).is_some();
+        let (label, colour) = match panel.language_hint(known) {
             Some(l) => (l, t.text_secondary),
             None => ("prose".to_string(), t.text_muted),
         };
@@ -380,10 +381,10 @@ impl App {
             )
             .ui(ui, |ui| {
                 ui.label(ui::micro("syntax").color(t.text_muted));
-                if from_path {
+                if from_file {
                     ui.label(
                         RichText::new(
-                            "The file extension supplies this language hint. Rendering uses a \
+                            "The file name supplies this language hint. Rendering uses a \
                              buffer snapshot, so typing a language below overrides it.",
                         )
                         .color(t.text_muted),
@@ -421,12 +422,12 @@ impl App {
                 // syntax colours, which is also what a deliberate `txt` looks
                 // like, so a slip -- `xtt` -- was invisible.
                 if self.panels[i].language.is_some() {
-                    self.known_languages.request(&self.delta, ui.ctx());
+                    self.look_up_languages(ui.ctx());
                     if matches!(self.known_languages, Languages::Failed) {
                         ui.label("Could not check delta language extensions.");
                         if ui.button("Retry language lookup").clicked() {
                             self.known_languages = Languages::Idle;
-                            self.known_languages.request(&self.delta, ui.ctx());
+                            self.look_up_languages(ui.ctx());
                         }
                     }
                 }
@@ -444,8 +445,8 @@ impl App {
         });
         response.on_hover_text(if explicit {
             "Language override — click to change or clear"
-        } else if from_path {
-            "Derived from the file's extension — click to override"
+        } else if from_file {
+            "Derived from the file's name — click to override"
         } else {
             "Sniffed from the content — click to set it yourself"
         });
@@ -454,9 +455,9 @@ impl App {
     /// What to say under panel `i`'s language field when delta does not know
     /// the name typed there.
     ///
-    /// The list is asked of delta the first time a chip menu with an override
-    /// in it is drawn, and kept: it is one subprocess, and most sessions never
-    /// open that menu. A delta that lists nothing marks nothing.
+    /// The list is asked of delta once, for the first file or the first chip menu
+    /// with an override in it, and kept: it is one subprocess. A delta that lists
+    /// nothing marks nothing.
     pub(super) fn unknown_language_note(&self, i: usize) -> Option<String> {
         let typed = self.panels[i].language.as_deref()?.trim();
         if typed.is_empty() {

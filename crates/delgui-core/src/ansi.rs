@@ -396,4 +396,14 @@ mod tests {
             assert_eq!(lines[0].spans[1].style, Style { fg: Some(Color::Indexed(7)), ..original });
         }
     }
+
+    /// A changed empty line is drawn as background and nothing else. As the last
+    /// line of the output it may lack its newline.
+    #[test]
+    fn an_unterminated_row_that_is_only_background_is_kept() {
+        let lines = parse(b"\x1b[41m\x1b[0K");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].fill_to_eol, Some(Color::Indexed(1)));
+        assert!(parse(b"\x1b[41m").is_empty(), "a colour alone draws nothing");
+    }
 }

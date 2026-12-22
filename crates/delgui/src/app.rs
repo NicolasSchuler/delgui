@@ -613,6 +613,7 @@ impl App {
                 mergetool_load_failed |= mergetool.is_some();
                 error.get_or_insert(e);
             }
+            panels[slot].version_of = mergetool.as_ref().map(|tool| tool.merged.clone());
             panels[slot].watch = watch && panels[slot].path.is_some();
         }
         // `git difftool --dir-diff` hands over two folders. Each would be
@@ -749,10 +750,29 @@ impl App {
     /// delta infers from the right-hand path only, so the shown panel is
     /// consulted first: whatever it says is what delta would conclude alone.
     fn resolve_language(&self) -> Option<String> {
+        let known = self.known_languages.known();
         self.panels
             .get(self.shown)
-            .and_then(Panel::language_hint)
-            .or_else(|| self.panels[self.reference].language_hint())
+            .and_then(|panel| panel.language_hint(known))
+            .or_else(|| self.panels[self.reference].language_hint(known))
+    }
+
+    /// Ask delta which names it knows, or take its answer.
+    ///
+    /// The answer to a file opened at launch usually comes after the first
+    /// render. A small pair is then rendered again by itself, because its options
+    /// have changed. A large one waits for Compare, and if it was up to date
+    /// until now the user has chosen that already, so ask for it here.
+    fn look_up_languages(&mut self, ctx: &egui::Context) {
+        if matches!(self.known_languages, Languages::Ready(_) | Languages::Failed) {
+            return;
+        }
+        let before = self.current_key();
+        let up_to_date = self.renders.current(&before).is_some() || self.renders.in_flight() == Some(&before);
+        self.known_languages.request(&self.delta, ctx);
+        if up_to_date && self.current_key() != before {
+            self.renders.requested = true;
+        }
     }
 
     /// Whether the diff on screen is "my result against a candidate".
@@ -2624,6 +2644,10 @@ impl eframe::App for App {
         }
         self.poll();
         self.poll_catalog(ctx);
+        // Only delta can say whether a file name is one it knows as a whole.
+        if self.panels.iter().any(Panel::has_file) {
+            self.look_up_languages(ctx);
+        }
         self.poll_watches();
         // Consume shortcuts before widgets see Enter, then dispatch after the
         // editors have applied this frame's text. Save must include an edit

@@ -8,7 +8,8 @@
 crates/delgui-core  (zero GUI, serde, or CLI dependencies)
   Pure domain (no I/O, no subprocesses):
     ansi         ANSI byte stream -> styled Line / Span / Color
-    merge        unified diff Hunk parsing, verification, byte-slice splicing
+    merge        unified diff Hunk parsing, verification and splicing; what two sides changed in
+                 one ancestor, what a result lacks of it, and what taking a hunk does
     markers      (private; re-exported via merge) maps --hunk-label rows -> hunks [-> ansi]
     language     prose-biased syntax heuristic
   Subprocess & OS adapters:
@@ -17,7 +18,8 @@ crates/delgui-core  (zero GUI, serde, or CLI dependencies)
     config       local Git/delta config and ordered presets [-> delta, process]
     watch        parent-directory FileWatcher with rename rebinding (notify)
   Core facade:
-    comparison   single compare() entry point -> Comparison [-> delta, ansi, markers, merge]
+    comparison   compare() -> Comparison, the entry point for everything drawn; exact_hunks() ->
+                 verified Hunks without a rendering [-> delta, ansi, markers, merge]
 
 crates/delgui  (depends on delgui-core + egui/eframe + OS crates)
   Composition root & CLI:

@@ -18,15 +18,15 @@ background, **Switch to light** or **Switch to dark** changes the window to matc
 
 ## The language chip
 
-Look beside **⋯** in the panel header. A file extension such as `rs` or `py` tells you
-which language delta will use. For pasted text, delgui makes a guess. **prose** leaves
-the text plain.
+Look beside **⋯** in the panel header. A file extension such as `rs`, or a whole file name
+such as `Makefile`, tells you which language delta will use. For pasted text, delgui makes
+a guess. **prose** leaves the text plain.
 
 Click the chip and type an extension such as `json` to override it, including for a file
 with a different extension. **Detect automatically** restores the guess. The candidate’s
 language takes precedence. If it has none, delgui uses the baseline’s language.
 
-If delta cannot list the extensions, use **Retry language lookup**.
+If delta cannot list the languages it knows, use **Retry language lookup**.
 If the extension is unknown, check the installed delta’s `--list-languages`.
 
 ## Use your delta presets

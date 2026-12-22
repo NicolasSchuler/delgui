@@ -157,6 +157,56 @@ pub fn compare(
     })
 }
 
+/// Why [`exact_hunks`] has no answer.
+#[derive(Debug)]
+pub enum HunksError {
+    /// Git did not deliver a patch, or the caller abandoned the comparison.
+    Git(DeltaError),
+    /// Git's ranges do not turn the left input into the right one.
+    Unverified,
+}
+
+impl std::fmt::Display for HunksError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Git(error) => error.fmt(f),
+            Self::Unverified => f.write_str("The differences could not be verified against these inputs."),
+        }
+    }
+}
+
+impl std::error::Error for HunksError {}
+
+impl From<DeltaError> for HunksError {
+    fn from(error: DeltaError) -> Self {
+        Self::Git(error)
+    }
+}
+
+/// Git's hunks between two buffers, exact and verified, without a rendering.
+///
+/// These are the hunks [`compare`] offers in [`Mode::Merge`]: one for each
+/// difference, whatever the preferences ignore on screen. The rules in
+/// [`merge`] take them, for an ancestor and a side as well as for an ancestor
+/// and a result.
+///
+/// # Errors
+///
+/// - [`HunksError::Git`] with the error from [`Delta::diff_cancellable`].
+/// - [`HunksError::Unverified`] if [`merge::verify`] refuses the ranges, as it
+///   must for a file path or for a buffer that is not UTF-8.
+pub fn exact_hunks(
+    delta: &Delta,
+    left: &Input,
+    right: &Input,
+    preferences: &Options,
+    cancel: &Cancel,
+) -> Result<Vec<Hunk>, HunksError> {
+    let patch = delta.diff_cancellable(left, right, &Mode::Merge.options(preferences), cancel)?;
+    let hunks = merge::parse(&patch);
+    if verified(left, right, &hunks) { Ok(hunks) } else { Err(HunksError::Unverified) }
+}
+
 fn verified(left: &Input, right: &Input, hunks: &[Hunk]) -> bool {
     fn text(input: &Input) -> Option<&str> {
         std::str::from_utf8(input.as_bytes()?).ok()

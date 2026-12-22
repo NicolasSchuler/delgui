@@ -64,7 +64,8 @@ pub(crate) fn render_options(settings: &Settings, merging: bool) -> Options {
     options
 }
 
-/// Only ask delta for the extension list once the user types a language.
+/// The extensions and whole file names delta knows, in lower case and sorted.
+/// Only asked for once there is a name to look up: see `App::look_up_languages`.
 /// Failed discovery is sticky until the user explicitly retries.
 #[derive(Default)]
 pub(super) enum Languages {
@@ -76,6 +77,14 @@ pub(super) enum Languages {
 }
 
 impl Languages {
+    /// None while delta has not answered, or could not.
+    pub(super) fn known(&self) -> &[String] {
+        match self {
+            Self::Ready(names) => names,
+            Self::Idle | Self::Loading(_) | Self::Failed => &[],
+        }
+    }
+
     pub(super) fn request(&mut self, delta: &Delta, ctx: &egui::Context) {
         if matches!(self, Self::Idle) {
             let (tx, rx) = channel();
