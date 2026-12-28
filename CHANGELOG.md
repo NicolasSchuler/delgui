@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-28
+
 ### Changed
 
 - When context joins several differences into fewer blocks, navigation labels them **Previous
@@ -538,7 +540,8 @@ repository at the commit linked below.
 - Rust 1.87 to build (`std::io::pipe`).
 - macOS and Linux. Windows is not supported.
 
-[Unreleased]: https://github.com/NicolasSchuler/delgui/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/NicolasSchuler/delgui/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/NicolasSchuler/delgui/releases/tag/v0.4.1
 [0.4.0]: https://github.com/NicolasSchuler/delgui/releases/tag/v0.4.0
 [0.3.1]: https://github.com/NicolasSchuler/delgui/releases/tag/v0.3.1
 [0.3.0]: https://github.com/NicolasSchuler/delgui/releases/tag/v0.3.0
