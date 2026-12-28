@@ -250,7 +250,7 @@ fn a_text_that_delta_has_broken_is_found_like_any_other() {
     assert!(after.contains(&query) && !rows(window.state().shown_diff().unwrap()).iter().any(|row| row.contains(&query)), "{query:?}");
 
     find(&mut window, &query);
-    assert!(says(&window, "1 of 1 · Some context"), "{query:?} is in rows {broken:?}");
+    assert!(says(&window, "1 of 1 · shown context"), "{query:?} is in rows {broken:?}");
     assert!(!says(&window, "Search whole file"));
     assert_eq!(found(&window), [(broken.clone(), false)]);
     // The outline goes around both rows.
@@ -309,8 +309,8 @@ fn the_whole_file_is_offered_only_for_a_text_that_no_difference_has() {
     let (_dir, files) = versions(&lines("old"), &lines("new"));
     let mut window = open(plain(), launch(&files));
     for (query, says_so, offers) in [
-        ("line 28", "1 of 2 · Some context", false), ("line 5", "No matches · Some context", true),
-        ("nowhere", "No matches · Some context", true),
+        ("line 28", "1 of 2 · shown context", false), ("line 5", "No matches in shown context", true),
+        ("nowhere", "No matches in shown context", true),
     ] {
         find(&mut window, query);
         assert!(says(&window, says_so), "{query}");
@@ -318,7 +318,7 @@ fn the_whole_file_is_offered_only_for_a_text_that_no_difference_has() {
     }
     find(&mut window, "line 5");
     click(&mut window, "Search whole file");
-    assert!(says(&window, "1 of 22 · Whole file"), "line 5 and lines 50 to 59, on both sides");
+    assert!(says(&window, "1 of 22 · whole file"), "line 5 and lines 50 to 59, on both sides");
 }
 
 /// delta draws a tab as spaces. Both ways of writing it find it, also where the line is broken.
@@ -343,7 +343,7 @@ fn a_tab_is_found_as_the_spaces_on_screen_and_as_the_tab_in_the_file() {
     }
     assert!(whole > 10 && broken > 3, "{whole} in one row, {broken} in two");
     find(&mut window, "cell000\tcell001");
-    assert!(says(&window, "1 of 1 · Some context"));
+    assert!(says(&window, "1 of 1 · shown context"));
 }
 
 /// In one column a line goes on past the edge of the view, and an outline around its row alone

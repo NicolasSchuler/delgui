@@ -464,6 +464,7 @@ impl App {
             };
             let mut close_find = false;
             let mut copy = false;
+            let mut show_differences_only = false;
             let context = prepared.render_key.context;
             hunk_cursor = self.navigation.hunk_cursor;
             let options = self.effective_options();
@@ -471,30 +472,20 @@ impl App {
             let side_by_side = self.preferences.settings.side_by_side;
             let cut = self.shown_diff().map_or(0, |c| c.fit.cut);
             let cut = (cut > 0).then(|| cut_lines_note(cut, side_by_side, self.preferences.settings.wrap));
-            const PREVIOUS: &str = "Previous difference";
-            const NEXT: &str = "Next difference";
+            let (previous_label, next_label, unit) = if joined.is_some() {
+                ("Previous block", "Next block", "Block")
+            } else {
+                ("Previous difference", "Next difference", "Difference")
+            };
             const COPY: &str = "Copy diff";
             const ONE_COLUMN: &str = "Show in one column";
+            const SHOW_DIFFERENCES_ONLY: &str = "Show differences only";
             let small_width = |text: &str| ui::text_width(ui, ui::small(text));
             let digits = hunk_count.to_string().len();
             let count_width = ('0'..='9')
                 .map(|digit| digit.to_string().repeat(digits))
                 .map(|count| small_width(&format!("{count} of {count}")))
                 .fold(0.0, f32::max);
-            // The least important thing in this row, so it is left out where the buttons would
-            // have to be scrolled to.
-            let columns = format!("{} columns", self.columns);
-            let mut wanted = vec![ui::button_width(ui, COPY), small_width(&columns)];
-            if hunk_count > 0 {
-                wanted.extend([ui::button_width(ui, PREVIOUS), count_width, ui::button_width(ui, NEXT)]);
-            }
-            let cut_note = cut.as_ref().map(|(note, _)| note);
-            wanted.extend([joined.as_ref(), cut_note, ignoring.as_ref()].into_iter().flatten().map(|note| small_width(note)));
-            if cut.is_some() && side_by_side {
-                wanted.push(ui::button_width(ui, ONE_COLUMN));
-            }
-            let gaps = ui.spacing().item_spacing.x * wanted.len() as f32;
-            let has_room_for_columns = wanted.iter().sum::<f32>() + gaps <= ui.available_width();
             if has_room_for_navigation {
                 egui::containers::Sides::new().shrink_left().height(ui::strip_height(ui)).show(
                     ui,
@@ -514,8 +505,10 @@ impl App {
                                         // difference these wrapped to the same one, so they were
                                         // full-strength controls that visibly did nothing.
                                         let walkable = hunk_count > 1;
-                                        let previous = ui::ghost_enabled(ui, PREVIOUS, walkable)
-                                        .on_disabled_hover_text(&unwalkable);
+                                        let previous = ui::disabled_reason(
+                                            ui::ghost_enabled(ui, previous_label, walkable),
+                                            &unwalkable,
+                                        );
                                         if previous.gained_focus() {
                                             previous.scroll_to_me(Some(Align::Center));
                                         }
@@ -544,10 +537,12 @@ impl App {
                                         ui.ctx().accesskit_node_builder(count.id, |node| {
                                             node.set_role(egui::accesskit::Role::Status);
                                             node.set_live(egui::accesskit::Live::Polite);
-                                            node.set_label(format!("Difference {} of {}: {}", current + 1, hunk_count, position));
+                                            node.set_label(format!("{unit} {} of {}: {}", current + 1, hunk_count, position));
                                         });
-                                        let next = ui::ghost_enabled(ui, NEXT, walkable)
-                                            .on_disabled_hover_text(&unwalkable);
+                                        let next = ui::disabled_reason(
+                                            ui::ghost_enabled(ui, next_label, walkable),
+                                            &unwalkable,
+                                        );
                                         if next.gained_focus() {
                                             next.scroll_to_me(Some(Align::Center));
                                         }
@@ -559,6 +554,17 @@ impl App {
                                                 "Previous and Next step through the blocks. Differences \
                                                  close to each other share one.",
                                             );
+                                            if !self.merging() {
+                                                let tight = ui::ghost(ui, SHOW_DIFFERENCES_ONLY)
+                                                    .on_hover_text(
+                                                        "Switch Show to Differences only so Previous and Next \
+                                                         stop at every difference.",
+                                                    );
+                                                if tight.gained_focus() {
+                                                    tight.scroll_to_me(Some(Align::Center));
+                                                }
+                                                show_differences_only = tight.clicked();
+                                            }
                                         }
                                     }
                                     if let Some((note, advice)) = &cut {
@@ -580,23 +586,14 @@ impl App {
                             });
                     },
                     |ui| {
-                    if ui::ghost_enabled(ui, COPY, fresh)
-                        .on_hover_text("Copy the unified diff with panel names and signed lines.")
-                        .on_disabled_hover_text(
-                            "The diff is out of date. Choose Compare first.",
-                        )
+                    if ui::disabled_reason(
+                        ui::ghost_enabled(ui, COPY, fresh)
+                            .on_hover_text("Copy the unified diff with panel names and signed lines."),
+                        "The diff is out of date. Choose Compare first.",
+                    )
                         .clicked()
                     {
                         copy = true;
-                    }
-                    // Beside the diff, which is the only thing it describes. In the
-                    // toolbar it would be shown even with both panels empty and
-                    // nothing laid out to any width at all.
-                    if has_room_for_columns {
-                        ui.label(ui::small(&columns).color(t.text_muted)).on_hover_text(format!(
-                            "The diff is {} characters wide. That follows the width of the window and the size of the diff font.",
-                            self.columns,
-                        ));
                     }
                     if let Some(remaining) = copied_remaining {
                         ui::status(ui, "Diff copied", t.success);
@@ -664,10 +661,17 @@ impl App {
                     }
                     let places = self.find_matches.as_ref().map_or(&[][..], |matches| &matches.places);
                     let walkable_matches = places.len() > 1;
-                    if ui::ghost_enabled(ui, "Previous", walkable_matches).clicked() {
+                    let unwalkable_match = if self.find_query.is_empty() {
+                        "Type to search first"
+                    } else if places.is_empty() {
+                        "No matches"
+                    } else {
+                        "Only one match"
+                    };
+                    if ui::disabled_reason(ui::ghost_enabled(ui, "Previous", walkable_matches), unwalkable_match).clicked() {
                         move_find = -1;
                     }
-                    if ui::ghost_enabled(ui, "Next", walkable_matches).clicked() {
+                    if ui::disabled_reason(ui::ghost_enabled(ui, "Next", walkable_matches), unwalkable_match).clicked() {
                         move_find = 1;
                     }
                     self.navigation.find_cursor = self.navigation.find_cursor.min(places.len().saturating_sub(1));
@@ -685,15 +689,20 @@ impl App {
                     }
                     let place = places.get(self.navigation.find_cursor);
                     let cut_off = place.is_some_and(|place| place.cut_off);
-                    let feedback = if self.find_query.is_empty() {
-                        "Type to search".to_string()
+                    let scope = match context {
+                        Context::Tight => "differences only",
+                        Context::Normal => "shown context",
+                        Context::Whole => "whole file",
+                    };
+                    let status_text = if self.find_query.is_empty() {
+                        format!("Type to search · {scope}")
                     } else if places.is_empty() {
-                        "No matches".to_string()
+                        format!("No matches in {scope}")
                     } else {
                         let note = if cut_off { ", in a cut-off line" } else { "" };
-                        format!("{} of {}{note}", self.navigation.find_cursor + 1, places.len())
+                        format!("{} of {}{note} · {scope}", self.navigation.find_cursor + 1, places.len())
                     };
-                    let status = ui::status(ui, &format!("{feedback} · {}", context.label()), t.text_muted);
+                    let status = ui::status(ui, &status_text, t.text_muted);
                     if cut_off {
                         status.on_hover_text(
                             "A long line of this difference is not drawn to its end, and the text is in the rest \
@@ -735,6 +744,11 @@ impl App {
             }
             if one_column {
                 self.flip_view(|settings| &mut settings.side_by_side);
+            }
+            if show_differences_only {
+                self.preferences.settings.context = Context::Tight;
+                self.touch();
+                self.renders.requested = true;
             }
             if std::mem::take(&mut self.navigation.reveal_hunk)
                 && let Some(&(top, _)) = self.hunk_boxes.get(self.navigation.hunk_cursor)
@@ -872,7 +886,14 @@ impl App {
                                         return;
                                     };
                                     let taking = c.effects.as_ref().and_then(|effects| effects.takes.get(n));
-                                    let (control, button, clicked) = self.hunk_control(ui, &t, hunk, taking, !stale);
+                                    let (control, button, clicked) = self.hunk_control(
+                                        ui,
+                                        &t,
+                                        hunk,
+                                        taking,
+                                        !stale,
+                                        n == self.navigation.hunk_cursor,
+                                    );
                                     if let Some(clicked) = clicked {
                                         click = Some((n, clicked));
                                     }
@@ -1063,9 +1084,12 @@ impl App {
         hunk: &Hunk,
         taking: Option<&Taking>,
         live: bool,
+        is_current: bool,
     ) -> (egui::Rect, egui::Response, Option<HunkClick>) {
         let mut clicked = None;
         let offer = self.offer(taking);
+        // The shortcut only takes own changes (never Restore, Contested, or Mixed).
+        let shortcut_applies = taking.is_none_or(|t| t.effect == Effect::OwnChange);
         let rule_width = ui.available_width();
         let control = Frame::new()
             .inner_margin(Margin::symmetric(0, 4))
@@ -1073,9 +1097,12 @@ impl App {
                 ui.set_min_width(rule_width);
                 ui.horizontal(|ui| {
                     let label = ui::small(&offer.label);
-                    let button = egui::Button::new(if offer.restores { label.color(t.text_secondary) } else { label })
+                    let mut button = egui::Button::new(if offer.restores { label.color(t.text_secondary) } else { label })
                         .corner_radius(radius::CHIP)
                         .min_size(Vec2::new(0.0, 22.0));
+                    if is_current && shortcut_applies && live {
+                        button = button.shortcut_text(ui::small(keys::take_label()).color(t.text_muted));
+                    }
                     let add = |ui: &mut egui::Ui| render::take_button(ui, button, live);
                     let response = if offer.restores {
                         // Nothing is gained by it, so it does not look like the next thing to do.
@@ -1085,8 +1112,6 @@ impl App {
                     } else {
                         ui::ringed(ui, radius::CHIP, add)
                     };
-                    // The shortcut only takes own changes (never Restore, Contested, or Mixed).
-                    let shortcut_applies = taking.is_none_or(|t| t.effect == Effect::OwnChange);
                     let shortcut = if shortcut_applies {
                         format!("  {}", keys::take_label())
                     } else {
@@ -1104,13 +1129,13 @@ impl App {
                     } else {
                         "The diff is out of date. Choose Compare first."
                     };
+                    ui.ctx().accesskit_node_builder(response.id, |node| {
+                        node.set_label(format!("{} at {} — {}", offer.label, location(hunk), self.panel_label(self.shown)));
+                        node.set_description(if live { offer.details.as_str() } else { disabled_reason });
+                    });
                     let response = response
                         .on_hover_text(offer.details.clone() + &shortcut)
                         .on_disabled_hover_text(disabled_reason);
-                    ui.ctx().accesskit_node_builder(response.id, |node| {
-                        node.set_label(format!("{} at {} — {}", offer.label, location(hunk), self.panel_label(self.shown)));
-                        node.set_description(offer.details.as_str());
-                    });
                     if response.clicked() {
                         clicked = Some(HunkClick::Take);
                     }
@@ -1226,6 +1251,8 @@ impl App {
         // At the bottom, because the top right corner says when the diff is out of date.
         if let Some(label) = ui::pill(ui, t, "note", egui::Align2::CENTER_BOTTOM, &note) {
             ui::announce(&label, &note, Tone::Info);
+        } else {
+            ui::announce_hidden(ui, "note-fallback", &note, Tone::Info);
         }
     }
 

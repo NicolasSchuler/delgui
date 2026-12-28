@@ -6,6 +6,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- When context joins several differences into fewer blocks, navigation labels them **Previous
+  block** / **Next block** and offers an inline **Show differences only** action to step through
+  individual changes.
+- Disabled buttons now publish their explanation as an AccessKit description (not hover-only),
+  Find **Previous** / **Next** explain why they are disabled, navigation shortcuts explain no-ops,
+  and shortcut notes still announce to assistive technology when the diff viewport is too small to
+  paint a pill.
+- **No differences** and **Take** actions announce outcomes politely to assistive technology, the
+  current difference's Take button displays its shortcut inline, and a reveal-only Take shortcut
+  explains that a second press will take it.
+- Editor reveal scrolling preserves top padding so rows align cleanly to whole lines without
+  clipping the bottom row mid-glyph.
+- Find status uses plain language (`No matches in shown context`), unrecognized pasted text is
+  labeled `Plain text` instead of `prose`, inactive baseline letter chips show a subtle resting
+  outline, **Start over from** is grouped into a submenu in Result options, diff column width
+  moved into Settings › Diagnostics, and Help includes a brief overview above the shortcut list.
+
 ## [0.4.0] - 2026-12-22
 
 ### Added

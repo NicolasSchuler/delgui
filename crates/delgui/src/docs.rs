@@ -709,15 +709,15 @@ pub fn reference() -> String {
     for tag in app::Tag::ALL {
         let _ = writeln!(d, "| {} | {} |", tag.label().to_uppercase(), tag.meaning());
     }
-    d.push_str("\nWhen unsure, delgui leaves pasted text as `prose` without syntax highlighting.\n\n");
+    d.push_str("\nWhen unsure, delgui leaves pasted text as `Plain text` without syntax highlighting.\n\n");
     d.push_str(
         "### Result panel\n\n\
          The result sits in its own band, with **Save** (**Save…** before the first save) and \
          **Copy**. Its ⋯ menu holds:\n\n\
          - **Save as…**, once the result has a file (**Export copy…** under `--mergetool`)\n\
          - the placement, below\n\
-         - the panels to start over from, and **Start empty**. Under `--mergetool`, also **What Git \
-         merged by itself**\n\
+         - **Start over from**, a submenu of the panels and **Start empty** (and under `--mergetool`, \
+         **What Git merged by itself**)\n\
          - **Stop building**, which puts the take controls away and keeps the text\n\
          - **Remove the result panel**, when there are more than two panels outside a Git merge\n\n\
          Under `--mergetool` there is also **Save and return to Git**, in the menu if the window is \

@@ -990,6 +990,17 @@ impl App {
                 .fold(0.0, f32::max)
                 .ceil();
             ui.spacing_mut().item_spacing = Vec2::new(GAP, 8.0);
+            ui.add(
+                egui::Label::new(
+                    ui::small(
+                        "Click a panel's letter (or use ⋯ → Make baseline) to compare other panels against it. \
+                         Choose Combine… to build a merged result by taking differences from any panel.",
+                    )
+                    .color(t.text_muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(10.0);
             let mut group = "";
             for row in rows {
                 if row.group != group {

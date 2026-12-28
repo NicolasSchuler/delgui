@@ -405,7 +405,12 @@ impl App {
             if ui::ghost(ui, "Copy pipeline shape").clicked() {
                 let _ = self.copy_to_clipboard(ui.ctx(), argv);
             }
+            let width_note = format!(
+                "{} columns — follows the width of the window and the size of the diff font.",
+                self.columns,
+            );
             for note in [
+                width_note.as_str(),
                 "/dev/fd/N marks private in-memory snapshots; this diagnostic shape is not a directly runnable command.",
                 "Comparisons use private snapshots. Only an explicit Save writes a result to disk.",
                 concat!("delgui ", env!("CARGO_PKG_VERSION")),
@@ -440,8 +445,10 @@ impl App {
                 }
             }
             let changes = self.preferences.changes_of_reset();
-            let reset = ui::ghost_enabled(ui, "Reset to defaults…", !changes.is_empty())
-                .on_disabled_hover_text("Everything here is at its default");
+            let reset = ui::disabled_reason(
+                ui::ghost_enabled(ui, "Reset to defaults…", !changes.is_empty()),
+                "Everything here is at its default",
+            );
             if reset.clicked() {
                 reset.request_focus();
                 self.dialog = Some(Dialog::ResetSettings { changes });

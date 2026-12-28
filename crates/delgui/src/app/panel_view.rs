@@ -369,11 +369,11 @@ impl App {
     }
 
     /// What the language chip of panel `i` says, unless the panel has none:
-    /// "prose" is not a useful thing to say about nothing.
+    /// "Plain text" is not a useful thing to say about nothing.
     fn language_label(&self, i: usize) -> Option<String> {
         let panel = &self.panels[i];
         (!panel.text.is_empty() || panel.path.is_some())
-            .then(|| panel.language_hint(self.known_languages.known()).unwrap_or_else(|| "prose".to_owned()))
+            .then(|| panel.language_hint(self.known_languages.known()).unwrap_or_else(|| "Plain text".to_owned()))
     }
 
     /// The syntax delta will use for this panel, shown rather than hidden in a
@@ -733,9 +733,11 @@ impl App {
                         {
                             stop = true;
                         }
-                        if ui::ghost_enabled(ui, "Undo", can_undo)
-                            .on_hover_text("Put the result back as it was before the last take")
-                            .on_disabled_hover_text(self.result.undo_unavailable_reason())
+                        if ui::disabled_reason(
+                            ui::ghost_enabled(ui, "Undo", can_undo)
+                                .on_hover_text("Put the result back as it was before the last take"),
+                            self.result.undo_unavailable_reason(),
+                        )
                             .clicked()
                         {
                             undo = true;
@@ -760,7 +762,7 @@ impl App {
                             .corner_radius(radius::CONTROL)
                             .min_size(Vec2::new(0.0, 26.0));
                         if let Some(reason) = self.combine_unavailable_reason() {
-                            ui.add_enabled(false, button).on_disabled_hover_text(reason);
+                            ui::disabled_reason(ui.add_enabled(false, button), reason);
                         } else {
                             let menu = egui::containers::menu::MenuButton::from_button(button);
                             let response = ui::ringed(ui, radius::CONTROL, |ui| menu.ui(ui, |ui| {

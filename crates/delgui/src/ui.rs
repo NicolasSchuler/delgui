@@ -407,11 +407,21 @@ pub fn disclosure(ui: &mut Ui, label: &str, expanded: bool) -> egui::Response {
 
 /// The mutually exclusive baseline choice, visually identified by its letter.
 pub fn baseline_chip(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
+    let t = tokens(ui);
     let button = Button::selectable(selected, strong(label))
         .frame_when_inactive(true)
         .corner_radius(radius::CHIP)
         .min_size(Vec2::new(24.0, 22.0));
-    let response = quiet(ui, selected, |ui| ui.add(button));
+    let response = if selected {
+        quiet(ui, true, |ui| ui.add(button))
+    } else {
+        // A quiet outline at rest tells an inactive chip from a static badge
+        // without competing with the filled baseline.
+        dressed(ui, |widgets| {
+            widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            widgets.inactive.bg_stroke = Stroke::new(1.0, t.border_subtle);
+        }, |ui| ui.add(button))
+    };
     focus_ring(ui, &response, radius::CHIP);
     response.ctx.accesskit_node_builder(response.id, |node| {
         node.set_role(egui::accesskit::Role::RadioButton);
@@ -447,6 +457,17 @@ pub fn ghost_enabled(ui: &mut Ui, label: impl Into<RichText>, enabled: bool) -> 
     let response = quiet(ui, false, |ui| ui.add_enabled(enabled, button));
     focus_ring(ui, &response, radius::CONTROL);
     response
+}
+
+/// Explain why a disabled control cannot be used, both on pointer hover and as
+/// its AccessKit description so assistive technology can read it without hovering.
+pub fn disabled_reason(response: egui::Response, reason: &str) -> egui::Response {
+    if !response.enabled() {
+        response.ctx.accesskit_node_builder(response.id, |node| {
+            node.set_description(reason);
+        });
+    }
+    response.on_disabled_hover_text(reason)
 }
 
 /// A square, label-less button for a single glyph.
@@ -1094,10 +1115,10 @@ fn identical_scroll(
                     .add(egui::Label::new(heading(t, "No differences").color(t.success)).wrap())
                     .rect;
                 ui.add_space(6.0);
-                let body = ui
-                    .add(egui::Label::new(RichText::new(body).color(t.text_secondary)).wrap())
-                    .rect;
-                (title, body)
+                let body_response = ui
+                    .add(egui::Label::new(RichText::new(body).color(t.text_secondary)).wrap());
+                announce(&body_response, &format!("No differences. {body}"), Tone::Info);
+                (title, body_response.rect)
             })
             .inner;
             let bounds = ui.clip_rect().intersect(ui.min_rect());
@@ -1376,6 +1397,18 @@ pub fn announce(label: &egui::Response, text: &str, tone: Tone) {
         node.set_value(text);
         node.set_live(live);
     });
+}
+
+/// Announce a status message to assistive technology without taking layout space,
+/// used when a visual overlay pill cannot fit in the viewport.
+pub fn announce_hidden(ui: &mut Ui, salt: &str, text: &str, tone: Tone) {
+    let id = ui.make_persistent_id(salt);
+    let response = ui.interact(
+        egui::Rect::from_min_size(ui.clip_rect().min, Vec2::ZERO),
+        id,
+        egui::Sense::hover(),
+    );
+    announce(&response, text, tone);
 }
 
 #[cfg(test)]

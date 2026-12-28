@@ -45,9 +45,13 @@ fn bar(window: &Window) -> Option<egui::Rect> {
     bar
 }
 
-/// The number of the current difference, how many there are, and its first line, as the counter says them.
+/// The number of the current difference or block, how many there are, and its first line, as the counter says them.
 fn counter(window: &Window) -> (usize, usize, usize) {
-    let name = names(window, "Difference ").into_iter().find(|name| name.contains(" of ")).expect("a counter");
+    let name = names(window, "Difference ")
+        .into_iter()
+        .chain(names(window, "Block "))
+        .find(|name| name.contains(" of "))
+        .expect("a counter");
     let numbers: Vec<_> = name.split(|c: char| !c.is_ascii_digit()).filter_map(|number| number.parse().ok()).collect();
     (numbers[0], numbers[1], numbers[2])
 }

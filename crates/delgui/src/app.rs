@@ -1738,6 +1738,7 @@ impl App {
         self.navigation.moving_on = true;
         self.write_result(reference, text, ctx);
         self.mark_places(hunk.old.start..hunk.old.start + hunk.new.len(), hunk.new);
+        self.flash = Some((format!("Took {}'s version", title(shown)), Instant::now()));
         self.renders.requested = true;
         self.schedule(ctx);
     }
@@ -1751,12 +1752,21 @@ impl App {
         }
         let (reference, shown) = self.pair();
         let Some(effects) = self.renders.cache.get(&shown).and_then(|cached| cached.effects.as_ref()) else { return };
+        let taken = effects.undisputed.len();
         match self.result.take_all(&self.panels[reference], &self.panels[shown], &effects.undisputed) {
             Ok(text) => {
                 // What is left begins at the top.
                 self.navigation.hunk_cursor = 0;
                 self.navigation.pending_offset = Some(0.0);
                 self.write_result(reference, text, ctx);
+                self.flash = Some((
+                    format!(
+                        "Took {taken} change{} from {}",
+                        if taken == 1 { "" } else { "s" },
+                        title(shown),
+                    ),
+                    Instant::now(),
+                ));
                 self.renders.requested = true;
                 self.schedule(ctx);
             }
@@ -2444,6 +2454,22 @@ impl App {
             }
             Action::ToggleWrap if !self.preferences.settings.side_by_side => ONE_COLUMN_NEVER_WRAPS.into(),
             Action::GoToDiff if !self.navigation.is_drawn() => "There is no diff to go to".into(),
+            Action::NextChange | Action::PreviousChange if !self.navigation.is_drawn() => {
+                "There is no diff to step through".into()
+            }
+            Action::NextChange | Action::PreviousChange
+                if self.shown_diff().is_none_or(|diff| diff.hunks.len() <= 1) =>
+            {
+                match self.shown_diff() {
+                    Some(diff) if diff.hunks.is_empty() => "No differences".into(),
+                    Some(diff) if diff.changes > diff.hunks.len() => format!(
+                        "All {} differences are in one block. Choose {} to step through them.",
+                        diff.changes,
+                        Context::Tight.label(),
+                    ),
+                    _ => "Only one difference".into(),
+                }
+            }
             Action::TakeCurrentDifference if !self.merging() => {
                 "Differences are taken into a result. Choose Combine… to start one.".into()
             }
@@ -2566,6 +2592,10 @@ impl App {
                             // Nobody has seen yet what would be taken. The next press takes it.
                             Some(n) => {
                                 self.go_to_difference(n);
+                                self.key_note = Some((
+                                    format!("Scrolled to difference — press {} again to take", keys::take_label()),
+                                    self.now,
+                                ));
                                 ctx.request_repaint();
                             }
                             None => {}
@@ -3006,8 +3036,10 @@ impl App {
                     Vec2::new(utility_width, strip_height),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        if ui::ghost_enabled(ui, ADD_PANEL, can_add_panel)
-                            .on_disabled_hover_text(PANELS_FULL.as_str())
+                        if ui::disabled_reason(
+                            ui::ghost_enabled(ui, ADD_PANEL, can_add_panel),
+                            PANELS_FULL.as_str(),
+                        )
                             .clicked()
                         {
                             add_panel = true;

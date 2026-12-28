@@ -629,7 +629,11 @@ fn a_question_about_a_result_recommends_only_saving_it_and_is_left_unharmed() {
     let mut window = open(plain(), Launch { files: three_files(dir.path()), combine: true, ..Launch::default() });
     click(&mut window, "Use B's version");
     let save = keys::save_label();
-    ask_and_leave(&mut window, dir.path(), |w| choose(w, "Result options", "Start empty"),
+    ask_and_leave(&mut window, dir.path(), |w| {
+        click(w, "Result options");
+        click(w, "Start over from");
+        click(w, "Start empty");
+    },
         &[("Save result, then continue", Drawn::Blue), ("Start over", Drawn::Red), CANCEL]);
     ask_and_leave(&mut window, dir.path(), request_close,
         &[(&format!("Save and quit {save}"), Drawn::Blue), ("Discard and quit", Drawn::Red), KEEP]);

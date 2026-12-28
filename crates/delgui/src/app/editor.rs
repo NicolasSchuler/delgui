@@ -436,11 +436,14 @@ fn outline_found(ui: &egui::Ui, t: &Tokens, galley: &egui::Galley, galley_pos: e
 fn go_to(ui: &egui::Ui, view_height: f32, top: f32) {
     let scale = ui.ctx().pixels_per_point();
     let row = (ui.text_style_height(&TextStyle::Monospace) * scale).round() / scale;
-    let before = ((view_height / row - 1.0) / 2.0).floor().clamp(0.0, 3.0);
-    // egui leaves its usual gap over what it scrolls to, which would cut a row in half.
+    let visible = ((view_height - EDITOR_PAD) / row).floor().max(1.0);
+    let before = ((visible - 1.0) / 2.0).floor().clamp(0.0, 3.0);
+    // Keep `EDITOR_PAD` above the first visible row so the viewport (`whole_rows`)
+    // ends on a whole row instead of exposing the top sliver of the next line.
+    // egui leaves its usual gap over what it scrolls to, so add `gap.y` to cancel it.
     let gap = ui.spacing().item_spacing;
     let view = ui.clip_rect();
-    let start = egui::pos2(view.left() + gap.x, top - before * row + gap.y);
+    let start = egui::pos2(view.left() + gap.x, top - before * row - EDITOR_PAD + gap.y);
     ui.scroll_to_rect(egui::Rect::from_min_size(start, view.size()), Some(Align::Min));
 }
 

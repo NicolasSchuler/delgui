@@ -41,6 +41,7 @@ fn result(window: &Window) -> &str {
 /// names as the entries of the menu, and come first.
 fn start_over(window: &mut Window, from: &str) {
     click(window, "Result options");
+    click(window, "Start over from");
     start_from(window, from);
     if window.state().modal_active() {
         click(window, "Start over");
@@ -279,6 +280,7 @@ fn no_way_to_save_for_git_goes_round_the_question() {
     click(&mut window, "Use B's version at line 35");
     click(&mut window, "Undo");
     click(&mut window, "Result options");
+    click(&mut window, "Start over from");
     click(&mut window, "Start empty");
     click(&mut window, "Save result, then continue");
     untouched(&window);

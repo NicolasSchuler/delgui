@@ -149,6 +149,7 @@ fn save_then_continue_waits_with_the_reason_until_the_save_works() {
     let saved = dir.path().join("new folder/final.txt");
     let details = "Destructive action details";
     click(&mut window, "Result options");
+    click(&mut window, "Start over from");
     click(&mut window, "Start empty");
 
     click(&mut window, "Save result, then continue");

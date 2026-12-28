@@ -210,7 +210,7 @@ The header tells you which version delgui is comparing.
 | RELOAD FAILED | The file could not be read again. The text here stays as it was; Reload from disk tries again. |
 | NOT TEXT | Git handed over a file that is not text, so there is nothing to show on this side. |
 
-When unsure, delgui leaves pasted text as `prose` without syntax highlighting.
+When unsure, delgui leaves pasted text as `Plain text` without syntax highlighting.
 
 ### Result panel
 
@@ -218,7 +218,7 @@ The result sits in its own band, with **Save** (**Save…** before the first sav
 
 - **Save as…**, once the result has a file (**Export copy…** under `--mergetool`)
 - the placement, below
-- the panels to start over from, and **Start empty**. Under `--mergetool`, also **What Git merged by itself**
+- **Start over from**, a submenu of the panels and **Start empty** (and under `--mergetool`, **What Git merged by itself**)
 - **Stop building**, which puts the take controls away and keeps the text
 - **Remove the result panel**, when there are more than two panels outside a Git merge
 

@@ -568,3 +568,32 @@ fn what_egui_keeps_for_an_editor_goes_with_its_document() {
     app_ui_test_output(&mut app, &ctx, Vec::new());
     assert!(b() && !c(), "removed panel C");
 }
+
+/// Reveal scrolling in a compact editor keeps `EDITOR_PAD` above the top row so
+/// the bottom row is never sliced mid-glyph.
+#[test]
+fn reveal_scroll_keeps_whole_rows_unclipped() {
+    use super::window::{click, names, paste_into, texts};
+    let mut window = open(plain(), Launch::default());
+    let [a, b] = crate::docs::tutorial_inputs();
+    paste_into(&mut window, "Panel A editor", a);
+    paste_into(&mut window, "Panel B editor", b);
+    click(&mut window, "Combine…");
+    click(&mut window, "A · ");
+    click(&mut window, "Use B's version");
+    let panel_b = window.state().panel_rects[1];
+    for line in texts(&window).into_iter().filter(|t| panel_b.contains(t.row.center())) {
+        let overlaps = line.seen.height() > 0.5;
+        if overlaps {
+            assert!(
+                line.seen.expand(0.5).contains_rect(line.row),
+                "panel B line {:?} ({:?}) is clipped by {:?}",
+                line.says,
+                line.row,
+                line.seen,
+            );
+        }
+    }
+    // Unrecognized pasted text is labeled Plain text rather than prose.
+    assert!(!names(&window, "Panel A language: Plain text").is_empty());
+}

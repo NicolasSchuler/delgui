@@ -1048,20 +1048,24 @@ fn next_difference_stays_where_it_is_while_the_counter_grows() {
     }
 }
 
-/// The least important thing in its row gives way first.
+/// Column telemetry lives in Diagnostics rather than crowding the navigation row,
+/// and the navigation controls stay clear of Copy diff even in a narrow window.
 #[test]
-fn the_width_of_the_diff_is_said_in_words_where_there_is_room() {
+fn the_width_of_the_diff_is_said_in_diagnostics_and_nav_stays_clear_of_copy() {
     let dir = tempfile::tempdir().unwrap();
     let files = versions(dir.path());
-    // What is ignored stands in the same row, and in the small window it is too much for it.
-    for (size, ui_pt, ignore, said) in [(WIDE, 13.0, false, true), (SMALL, 20.0, true, false)] {
-        let settings = Settings { ui_pt, ignore_blank_lines: ignore, ignore_cr_at_eol: ignore, ..plain() };
-        let window = open_sized(size, settings, comparison(&files[..2]));
+    for (size, ui_pt, ignore) in [(WIDE, 13.0, false), (SMALL, 20.0, true)] {
+        let settings = Settings { ui_pt, ignore_blank_lines: ignore, ignore_cr_at_eol: ignore, settings_open: true, ..plain() };
+        let mut window = open_sized(size, settings, comparison(&files[..2]));
         let columns = format!("{} columns", window.state().columns);
-        assert_eq!(texts(&window).iter().any(|text| text.says == columns), said, "{columns:?} at {ui_pt} pt in {size:?}");
-        let (next, copy) = (place_of(&window, "Next difference"), place_of(&window, "Copy diff"));
+        assert!(!texts(&window).iter().any(|text| text.says == columns), "{columns:?} should not crowd the nav row");
+        let next = if names(&window, "Next block").is_empty() { "Next difference" } else { "Next block" };
+        let (next, copy) = (place_of(&window, next), place_of(&window, "Copy diff"));
         assert!(next.right() <= copy.left(), "{next:?} runs into {copy:?}");
         assert!((copy.right() - window.state().panel_rects[1].right()).abs() <= 0.5);
+        window.get_by_label("Diagnostics").focus();
+        press(&mut window, egui::Modifiers::NONE, egui::Key::Enter);
+        assert!(says(&window, &columns), "{columns:?} missing in Diagnostics");
     }
 }
 

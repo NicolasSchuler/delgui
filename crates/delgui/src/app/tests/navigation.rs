@@ -89,7 +89,7 @@ fn find_can_expand_a_miss_to_whole_file_without_retyping() {
     let delta = Delta::discover().expect("the test suite needs delta");
     render_test_pair(&mut app, &delta);
     let tree = pass(&mut app, screen_input(screen));
-    assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("No matches · Differences only")));
+    assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("No matches in differences only")));
     let button = tree.nodes.iter().find(|(_, n)| n.label() == Some("Search whole file")).unwrap().0;
     let mut input = screen_input(screen);
     input.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
@@ -100,18 +100,18 @@ fn find_can_expand_a_miss_to_whole_file_without_retyping() {
     assert!(app.renders.requested);
     assert_eq!(app.preferences.settings.context, Context::Whole);
     let waiting = pass(&mut app, screen_input(screen));
-    assert!(waiting.nodes.iter().any(|(_, n)| n.label() == Some("No matches · Differences only")));
+    assert!(waiting.nodes.iter().any(|(_, n)| n.label() == Some("No matches in differences only")));
     render_test_pair(&mut app, &delta);
     let whole = pass(&mut app, screen_input(screen));
     assert_eq!(app.find_query, "retry_delay");
-    assert!(whole.nodes.iter().any(|(_, n)| n.label() == Some("1 of 2 · Whole file")));
+    assert!(whole.nodes.iter().any(|(_, n)| n.label() == Some("1 of 2 · whole file")));
 
     // The stored Whole file preference cannot expand a take's zero-context diff.
     app.panels[app.reference].result = true;
     app.result.building = true;
     render_test_pair(&mut app, &delta);
     let merge = pass(&mut app, screen_input(screen));
-    assert!(merge.nodes.iter().any(|(_, n)| n.label() == Some("No matches · Differences only")));
+    assert!(merge.nodes.iter().any(|(_, n)| n.label() == Some("No matches in differences only")));
     assert!(!merge.nodes.iter().any(|(_, n)| n.label() == Some("Search whole file")));
 }
 
@@ -231,7 +231,7 @@ fn find_feedback_is_a_polite_accessibility_status() {
     output.textures_delta.clear();
     assert!(update.nodes.iter().any(|(_, node)| {
         node.role() == egui::accesskit::Role::Status
-            && node.label() == Some("No matches · Some context")
+            && node.label() == Some("No matches in shown context")
             && node.live() == Some(egui::accesskit::Live::Polite)
     }));
 }
@@ -414,4 +414,129 @@ fn a_take_above_the_viewport_keeps_the_rows_on_screen_in_place() {
     app.renders.cache.get_mut(&1).unwrap().key = app.current_key();
     app.take_hunk(100, &ctx);
     assert_eq!(app.navigation.pending_offset, Some((offset - height).max(top)));
+}
+
+#[test]
+fn joined_blocks_label_navigation_honestly_and_offer_differences_only_inline() {
+    let mut app = test_app();
+    app.panels[0].replace("a\nb\nc\nd\n".into());
+    app.panels[1].replace("A\nb\nc\nD\n".into());
+    app.preferences.settings.context = Context::Normal;
+    let ctx = diff_test_context(&app);
+    ctx.enable_accesskit();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 480.0));
+    let pass = |app: &mut App, input| {
+        let mut output = ctx.run_ui(input, |ui| app.diff_area(ui, &ctx, 8.0));
+        output.textures_delta.clear();
+        output.platform_output.accesskit_update.unwrap()
+    };
+    pass(&mut app, screen_input(screen));
+    let delta = Delta::discover().expect("the test suite needs delta");
+    render_test_pair(&mut app, &delta);
+    let tree = pass(&mut app, screen_input(screen));
+    let next_block = tree.nodes.iter().find(|(_, n)| n.label() == Some("Next block")).expect("Next block button");
+    assert!(next_block.1.is_disabled());
+    assert!(
+        next_block.1.description().is_some_and(|d| d.contains("Differences only")),
+        "disabled block nav publishes AccessKit description: {:?}",
+        next_block.1.description(),
+    );
+    // Navigation chord explains the no-op instead of doing nothing silently.
+    assert!(app.why_nothing_happens(Action::NextChange, false).is_some_and(|why| why.contains("one block")));
+    let show_tight = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("Show differences only"))
+        .expect("inline Show differences only action")
+        .0;
+    let mut input = screen_input(screen);
+    input.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: show_tight,
+        data: None,
+    }));
+    pass(&mut app, input);
+    assert_eq!(app.preferences.settings.context, Context::Tight);
+    render_test_pair(&mut app, &delta);
+    let split = pass(&mut app, screen_input(screen));
+    let next_diff = split.nodes.iter().find(|(_, n)| n.label() == Some("Next difference")).expect("Next difference");
+    assert!(!next_diff.1.is_disabled());
+}
+
+#[test]
+fn disabled_find_buttons_identical_status_and_tiny_note_pill_are_accessible() {
+    let mut app = test_app();
+    app.panels[0].replace("same\n".into());
+    app.panels[1].replace("same\n".into());
+    app.show_find = true;
+    app.find_query = "missing".into();
+    let ctx = diff_test_context(&app);
+    ctx.enable_accesskit();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 480.0));
+    let mut output = ctx.run_ui(screen_input(screen), |ui| app.diff_area(ui, &ctx, 8.0));
+    output.textures_delta.clear();
+    let delta = Delta::discover().expect("the test suite needs delta");
+    render_test_pair(&mut app, &delta);
+    let mut output = ctx.run_ui(screen_input(screen), |ui| app.diff_area(ui, &ctx, 8.0));
+    output.textures_delta.clear();
+    let update = output.platform_output.accesskit_update.unwrap();
+    assert!(
+        update.nodes.iter().any(|(_, n)| {
+            n.role() == egui::accesskit::Role::Status
+                && n.live() == Some(egui::accesskit::Live::Polite)
+                && n.label().is_some_and(|l| l.starts_with("No differences."))
+        }),
+        "identical comparison should emit a polite status announcement"
+    );
+
+    // Tiny viewport cannot paint the note pill, yet must still announce `key_note`.
+    app.key_note = Some(("Only one difference".into(), app.now));
+    let tiny = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 12.0));
+    let mut output = ctx.run_ui(screen_input(tiny), |ui| app.diff_area(ui, &ctx, 8.0));
+    output.textures_delta.clear();
+    let update = output.platform_output.accesskit_update.unwrap();
+    assert!(
+        update.nodes.iter().any(|(_, n)| {
+            n.role() == egui::accesskit::Role::Status
+                && n.live() == Some(egui::accesskit::Live::Polite)
+                && n.label() == Some("Only one difference")
+        }),
+        "key_note should still be announced when the pill cannot fit"
+    );
+}
+
+#[test]
+fn find_disabled_buttons_publish_reason_and_take_shortcut_explains_reveal_and_flashes() {
+    let mut app = merging_many(40);
+    app.show_find = true;
+    app.find_query = "absent".into();
+    let ctx = diff_test_context(&app);
+    ctx.enable_accesskit();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 480.0));
+    let mut output = ctx.run_ui(screen_input(screen), |ui| app.diff_area(ui, &ctx, 8.0));
+    output.textures_delta.clear();
+    let update = output.platform_output.accesskit_update.unwrap();
+    let prev = update.nodes.iter().find(|(_, n)| n.label() == Some("Previous")).expect("Find Previous");
+    assert!(prev.1.is_disabled());
+    assert_eq!(prev.1.description(), Some("No matches"));
+
+    // Reveal-only Take press on an out-of-view hunk explains why it scrolled instead of taking.
+    app.renders.cache.get_mut(&1).unwrap().key = app.current_key();
+    app.navigation.hunk_cursor = 35;
+    app.navigation.in_view = 0..0;
+    app.handle_keys(&ctx, vec![Action::TakeCurrentDifference]);
+    assert!(
+        app.key_note.as_ref().is_some_and(|(why, _)| why.contains("Scrolled to difference")),
+        "reveal-only take press should explain itself: {:?}",
+        app.key_note,
+    );
+
+    // Taking a hunk flashes a polite confirmation.
+    app.take_hunk(0, &ctx);
+    assert!(
+        app.flash.as_ref().is_some_and(|(text, _)| text == "Took B's version"),
+        "take_hunk should set a confirmation flash: {:?}",
+        app.flash,
+    );
 }

@@ -212,7 +212,7 @@ fn walk_with_tab(windows: &[(egui::Vec2, bool, f32)], settings_open: bool) {
 fn a_ring_marks_the_line_of_a_menu_that_has_the_keyboard() {
     let (_dir, files) = pair();
     for (combine, menu, least) in [
-        (false, "Panel B options", 5), (false, "Panel B language: ", 2), (false, "Combine…", 3), (true, "Result options", 8),
+        (false, "Panel B options", 5), (false, "Panel B language: ", 2), (false, "Combine…", 3), (true, "Result options", 6),
         (false, "Syntax theme", 3),
     ] {
         let launch = Launch { files: files.clone(), combine, ..Launch::default() };
@@ -259,7 +259,7 @@ fn a_line_to_type_in_is_as_high_as_the_controls_beside_it() {
         };
         same(&window, "Ignore lines matching", "App theme");
         press(&mut window, egui::Modifiers::COMMAND, Key::F);
-        same(&window, "Find in rendered diff", "Next difference");
+        same(&window, "Find in rendered diff", "Next block");
         click(&mut window, "Panel B language: ");
         same(&window, "Language of panel B", "Detect automatically");
     }

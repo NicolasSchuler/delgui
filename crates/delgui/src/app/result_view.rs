@@ -178,9 +178,11 @@ impl App {
         if beside && ui::framed(ui, t, RETURN, "").on_hover_text(RETURN_DOES).clicked() {
             act.return_to_git = true;
         }
-        if ui::ghost_enabled(ui, "Copy", has_text)
-            .on_hover_text("Copy the whole result to the clipboard")
-            .on_disabled_hover_text("The result is empty.")
+        if ui::disabled_reason(
+            ui::ghost_enabled(ui, "Copy", has_text)
+                .on_hover_text("Copy the whole result to the clipboard"),
+            "The result is empty.",
+        )
             .clicked()
         {
             act.copy = true;
@@ -207,28 +209,30 @@ impl App {
                 }
             }
             ui.separator();
-            // Re-seeding lives here because `Combine…` is gone from the strip
+            // Re-seeding lives in a submenu because `Combine…` is gone from the strip
             // once a result exists, and starting over from a different panel is a
-            // normal thing to want half way through.
-            ui.label(ui::micro(ui, "start over from").color(t.text_muted));
-            if self.versions().is_some() && ui::menu_item(ui, "What Git merged by itself").clicked() {
-                act.seed = Some(Seed::Merge);
-                ui.close();
-            }
-            for j in 0..self.panels.len() {
-                if self.panels[j].result || self.panels[j].text.is_empty() {
-                    continue;
-                }
-                let label = format!("{} · {}", title(j), self.panel_label(j));
-                if ui::menu_item(ui, label).clicked() {
-                    act.seed = Some(Seed::Panel(j));
+            // normal thing to want half way through without crowding the top-level menu.
+            let sub = ui.menu_button("Start over from", |ui| {
+                if self.versions().is_some() && ui::menu_item(ui, "What Git merged by itself").clicked() {
+                    act.seed = Some(Seed::Merge);
                     ui.close();
                 }
-            }
-            if ui::menu_item(ui, "Start empty").clicked() {
-                act.seed = Some(Seed::Empty);
-                ui.close();
-            }
+                for j in 0..self.panels.len() {
+                    if self.panels[j].result || self.panels[j].text.is_empty() {
+                        continue;
+                    }
+                    let label = format!("{} · {}", title(j), self.panel_label(j));
+                    if ui::menu_item(ui, label).clicked() {
+                        act.seed = Some(Seed::Panel(j));
+                        ui.close();
+                    }
+                }
+                if ui::menu_item(ui, "Start empty").clicked() {
+                    act.seed = Some(Seed::Empty);
+                    ui.close();
+                }
+            });
+            ui::focus_ring(ui, &sub.response, radius::CONTROL);
             ui.separator();
             if self.result.building && ui::menu_item(ui, "Stop building").clicked() {
                 act.stop = true;

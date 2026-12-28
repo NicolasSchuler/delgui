@@ -398,6 +398,7 @@ fn a_result_can_be_put_away_brought_back_and_started_over() {
     assert!(taken.contains("typed ") && taken.contains("six, theirs"));
 
     click(&mut window, "Result options");
+    click(&mut window, "Start over from");
     window.get_all_by(|node| node.label().as_deref() == Some("B · b.txt")).last().unwrap().click();
     settle(&mut window);
     assert_eq!(text(&window, result), taken, "started over without asking");
@@ -437,6 +438,7 @@ fn a_failed_save_stops_the_question_that_waits_for_it() {
     let mine = text(&window, result).to_owned();
     std::fs::write(&merged, "changed by another program\n").unwrap();
     click(&mut window, "Result options");
+    click(&mut window, "Start over from");
     click(&mut window, "Start empty");
     click(&mut window, "Save result, then continue");
     assert_eq!(text(&window, result), mine, "the unsaved result is gone");
@@ -483,6 +485,9 @@ fn a_confirmed_question_leaves_the_keyboard_on_something_that_exists() {
             assert_eq!(window.state().panels.len(), 3);
         }
         click(&mut window, menu);
+        if item == "Start empty" {
+            click(&mut window, "Start over from");
+        }
         click(&mut window, item);
         assert!(window.state().modal_active(), "{item} did not ask");
         click(&mut window, verb);

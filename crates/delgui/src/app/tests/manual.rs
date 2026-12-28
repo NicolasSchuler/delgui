@@ -9,16 +9,15 @@ fn painted(window: &Window) -> Vec<String> {
     texts(window).into_iter().filter(|text| text.seen.expand(0.5).contains_rect(text.row)).map(|text| text.says).collect()
 }
 
-/// What a side placement costs is a count the window shows, so the reference
-/// quotes that count rather than an estimate.
+/// What a side placement costs is a count the window shows in Diagnostics, so
+/// the reference quotes that count rather than an estimate.
 #[test]
 fn the_reference_states_the_columns_a_side_placement_costs() {
     let columns = |placement| {
         let launch = Launch { preload: Some("one\ntwo\n".into()), combine: true, ..Launch::default() };
         let mut window = open_sized(Vec2::new(1600.0, 900.0), Settings { result_placement: placement, ..plain() }, launch);
         click(&mut window, "Compare");
-        let count = painted(&window).iter().find_map(|text| text.strip_suffix(" columns")?.parse::<usize>().ok());
-        count.expect("a column count")
+        window.state().columns
     };
     let [bottom, left, right] = ResultPlacement::ALL.map(columns);
     assert_eq!(left, right, "the two sides cost the same");
